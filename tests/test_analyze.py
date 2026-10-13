@@ -600,6 +600,24 @@ class AnalyzeDatasetTest(unittest.TestCase):
             analyze_module.main(["--db", str(self.db), "--correlate", "x", "--method", "spearman"])
         self.assertIn("Corrélations de Spearman", out.getvalue())
 
+    def test_analyze_quantiles_computes_percentiles_and_skewness(self):
+        # Distribution fortement asymétrique à droite (longue traîne positive)
+        vals = [1.0, 1.0, 1.0, 2.0, 2.0, 2.0, 3.0, 3.0, 10.0, 50.0]
+        self.storage.insert_samples([
+            {"ts": 1000 * (i + 1), "boot_id": "a", "temp_c": v}
+            for i, v in enumerate(vals)
+        ])
+        res = analyze_module.analyze_quantiles(self.db, columns=["temp_c"])
+        m = res["metrics"][0]
+        self.assertEqual(m["present"], 10)
+        self.assertAlmostEqual(m["p50"], 2.0)
+        self.assertGreater(m["p95"], m["p50"])
+        self.assertGreater(m["skewness"], 2.0)
+
+        with redirect_stdout(io.StringIO()) as out:
+            analyze_module.main(["--db", str(self.db), "--quantiles", "--columns", "temp_c"])
+        self.assertIn("Quantiles étendus", out.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

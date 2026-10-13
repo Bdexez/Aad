@@ -310,38 +310,78 @@ database:
   between two labelled experiments, reporting `delta_mean`, standardized shift
   `z_shift = (target_mean - baseline_mean) / baseline_std`, and
   `overlap_samples` so mixed windows are visible immediately.
-- **Pairwise Pearson correlation (`--correlate COLUMN`)**: computes exact
-  pairwise `r` and `r_squared` inside SQLite over non-NULL intersections
-  (`--min-pairs`, default 3), ranked by `|r|`.
+- **Pairwise Pearson / Spearman correlation (`--correlate COLUMN`)**: computes
+  pairwise `r` and `r_squared` over non-NULL intersections (`--min-pairs`,
+  default 3), ranked by `|r|`. Supports `--method pearson` (default, 2-pass SQL)
+  and `--method spearman` (average-rank correlation for non-linear monotonic
+  curves).
 - **Robust outlier diagnostics (`--outliers`)**: computes `p25`, `median`, `p75`,
   `iqr`, `mad` and flags values exceeding `--z-threshold` (default 3.5) under
   the Iglewicz-Hoaglin modified z-score (`--columns` restricts the check).
+- **Extended quantiles & skewness (`--quantiles`)**: computes `p05`, `p25`,
+  `p50`, `p75`, `p95`, `p99`, `iqr` and sample Fisher-Pearson `skewness` per
+  numeric metric.
 - **Label quality audit (`--check-labels`)**: lists empty windows, open windows,
   windows with zero matching samples, window overlaps (distinguishing same-label
   from cross-label overlaps) and multi-label sample counts.
 - **Temporal drift (`--drift`)**: splits the observed time span into `--slices`
   equal windows (default 2) and ranks numeric metrics by standardized shift
   between the first and last slices.
+- **Additional diagnostics**: context grouping (`--by COLUMN`), physical bounds
+  (`--check-bounds`), frozen sensors (`--stuck-runs`), contiguous NULL blocks
+  (`--missing-blocks`), O(N) Welch changepoints (`--changepoints COLUMN`),
+  collinearity (`--collinear`, supports `--method`), lagged cross-correlation
+  (`--lag-correlate TARGET SOURCE`), sensor clipping (`--clipping`), effective
+  thermal resistance OLS (`--thermal-profile TEMP POWER`), boot comparison
+  (`--compare-boots A B`), pre/post event impact (`--event-impact KIND`),
+  per-core CPU skew (`--core-skew`), event burst clustering (`--event-bursts`),
+  and data dictionary (`--describe-schema`). All read-only tools also accept
+  `--latest-boot` and `--last-minutes`.
 
 ### Baseline anomaly detector
 
 ```bash
 python -m collector.detector --db data/metrics.db --baseline-label normal --since 1794300000000
-python -m collector.detector --db data/metrics.db --baseline-label normal --control-for cpu_util --save-model baseline.json
+python -m collector.detector --db data/metrics.db --baseline-label normal --control-for cpu_util --group-by is_gaming --save-model baseline.json
 python -m collector.detector --db data/metrics.db --load-model baseline.json --eval-label airflow_blocked --json
+python -m collector.detector --db data/metrics.db --baseline-label normal --eval-label airflow_blocked --tune-threshold
+python -m collector.detector --db data/metrics.db --baseline-label normal --control-for cpu_util --group-by is_gaming --eval-label airflow_blocked --benchmark
+python -m collector.detector --load-model baseline.json --inspect-model
 ```
 
 `collector.detector` fits a per-metric robust reference (`median` / `MAD`,
 falling back to `mean` / `std`, skipping constant sensors) on a baseline label
 or time/boot window, streams target samples from a read-only snapshot, and
-groups consecutive excursions (`max |z| >= --threshold` for at least
-`--min-samples` ticks) into episodes annotated with their top contributing
-sensors and nearby `events` within `--event-margin-ms` (default 5000 ms).
-Passing `--control-for COLUMN` fits a linear baseline per sensor against the
-selected workload/context metric and scores residuals instead of raw values.
-Models can be saved and reused via `--save-model` / `--load-model`. Passing
-`--eval-label` computes sample-level `tp`, `fp`, `fn`, `tn`, `precision`,
-`recall` and `f1`.
+groups consecutive excursions (`--threshold`, `--min-samples`, `--score-mode
+{max,rms}`, `--direction {both,high,low}`, optional moving-average `--smooth N`)
+into episodes annotated with their top contributing sensors and nearby `events`
+within `--event-margin-ms` (default 5000 ms). Passing `--control-for COLUMN`
+fits a linear baseline per sensor against the selected workload/context metric
+and scores residuals instead of raw values; `--group-by COLUMN` conditions on a
+discrete context regime. Models can be saved, reused, audited and inspected via
+`--save-model`, `--load-model`, `--check-model` and `--inspect-model`. Passing
+`--eval-label` computes sample-level and episode-level precision/recall/F1 plus
+threshold-free `roc_auc` and `pr_auc`; `--tune-threshold` calibrates the optimal
+threshold, `--benchmark` compares conditioning strategies, and `--export-scores`,
+`--export-curve` and `--export-labels` export diagnostics without mutating the DB.
+
+### Campaign summary, HTML report, feature export & maintenance
+
+- **Campaign summary**: `python -m collector.summary --db data/metrics.db [--latest-boot] [--markdown|--json]`
+  combines read-only integrity & index checks, completeness, physical bounds,
+  label audit and disk growth projections (MiB/day, 14d, 30d).
+- **Offline HTML report**: `python -m collector.html_report --db data/metrics.db --output report.html`
+  generates a self-contained HTML5 report with inline SVG sparklines, bounds
+  violations and optional embedded anomaly episodes (`--baseline-label`).
+- **ML feature export**: `python -m collector.features --db data/metrics.db --deltas --rolling 30 --decode-throttle --split-ratios 0.7 0.15 0.15 --output features.csv`
+  streams per-boot deltas, rates (`dX/dt`), rolling mean/std and decoded NVML
+  throttle flags.
+- **Database maintenance**: `python -m collector.backup --verify --json` checks
+  SQLite `quick_check`, tables, expected indexes and disk usage;
+  `python -m collector.retention --keep-days 30` prunes old data (dry-run by
+  default, `--apply` to delete); `python -m collector.merge --output merged.db a.db b.db`
+  consolidates multiple databases with schema union and deduplication. All tools
+  are also reachable through the unified `python -m collector <command>` CLI.
 
 ### Backing up during collection
 

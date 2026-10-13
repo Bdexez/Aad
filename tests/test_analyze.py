@@ -618,6 +618,23 @@ class AnalyzeDatasetTest(unittest.TestCase):
             analyze_module.main(["--db", str(self.db), "--quantiles", "--columns", "temp_c"])
         self.assertIn("Quantiles étendus", out.getvalue())
 
+    def test_audit_labels_flags_single_boot_labels_when_multiple_boots_exist(self):
+        self.storage.insert_samples([
+            {"ts": 1000, "boot_id": "boot-1", "temp_c": 40.0},
+            {"ts": 2000, "boot_id": "boot-1", "temp_c": 41.0},
+            {"ts": 5000, "boot_id": "boot-2", "temp_c": 42.0},
+            {"ts": 6000, "boot_id": "boot-2", "temp_c": 75.0},
+        ])
+        self.storage.start_label(1000, "normal")
+        self.storage.end_label(5500)
+        self.storage.start_label(5500, "anomaly")
+        self.storage.end_label(7000)
+
+        audit = audit_labels(self.db)
+        self.assertEqual(audit["label_boot_coverage"]["normal"], {"boot-1": 2, "boot-2": 1})
+        self.assertEqual(audit["label_boot_coverage"]["anomaly"], {"boot-2": 1})
+        self.assertEqual(audit["single_boot_labels"], ["anomaly"])
+
 
 if __name__ == "__main__":
     unittest.main()

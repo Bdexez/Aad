@@ -113,6 +113,26 @@ def audit_labels(
             params,
         ).fetchone()[0]
 
+        distinct_boots = conn.execute(
+            "SELECT COUNT(DISTINCT s.boot_id) FROM samples AS s" + where, params
+        ).fetchone()[0]
+        boot_rows = conn.execute(
+            "SELECT l.label, s.boot_id, COUNT(DISTINCT s.rowid)"
+            " FROM labels AS l JOIN samples AS s"
+            " ON l.ts_start <= s.ts AND (l.ts_end IS NULL OR s.ts < l.ts_end)"
+            + where
+            + " GROUP BY l.label, s.boot_id ORDER BY l.label, s.boot_id",
+            params,
+        ).fetchall()
+        label_boot_coverage: dict[str, dict[str, int]] = {}
+        for lbl, b_id, cnt in boot_rows:
+            label_boot_coverage.setdefault(lbl, {})[b_id] = cnt
+        single_boot_labels = (
+            sorted(lbl for lbl, bmap in label_boot_coverage.items() if len(bmap) == 1)
+            if distinct_boots >= 2
+            else []
+        )
+
     return {
         "boot_id": boot_id,
         "window": {"since": since, "until": until},
@@ -122,6 +142,8 @@ def audit_labels(
         "sampleless_windows": sampleless_windows,
         "overlaps": overlaps,
         "cross_label_overlap_samples": cross_label_overlap_samples,
+        "label_boot_coverage": label_boot_coverage,
+        "single_boot_labels": single_boot_labels,
     }
 
 

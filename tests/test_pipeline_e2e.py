@@ -10,14 +10,18 @@ import unittest
 
 from collector.analyze import (
     analyze_by_group,
+    analyze_core_skew,
     analyze_dataset,
     analyze_drift,
+    analyze_quantiles,
     audit_labels,
     check_physical_bounds,
     compare_labels,
     correlate_metric,
+    describe_schema,
     detect_clipping,
     detect_collinearity,
+    detect_event_bursts,
     detect_missing_blocks,
     detect_outliers,
     detect_stuck_runs,
@@ -167,6 +171,12 @@ class EndToEndPipelineTest(unittest.TestCase):
             self.assertEqual(detect_missing_blocks(db1)["missing_blocks"], [])
             self.assertEqual(detect_clipping(db1)["clipped_metrics"], [])
             self.assertEqual(detect_collinearity(db1)["collinear_pairs"], [])
+            self.assertEqual(detect_collinearity(db1, method="spearman")["collinear_pairs"], [])
+            self.assertEqual(correlate_metric(db1, "cpu_util", method="spearman")["correlations"][0]["pairs"], 0)
+            self.assertEqual(analyze_quantiles(db1)["metrics"][0]["present"], 0)
+            self.assertEqual(analyze_core_skew(db1)["cores_found"], 0)
+            self.assertEqual(detect_event_bursts(db1)["bursts"], [])
+            self.assertEqual(describe_schema(db1)["samples"], 0)
             self.assertEqual(analyze_drift(db1)["metrics"], [])
             self.assertIn("<!DOCTYPE html>", render_html_report(db1))
             self.assertEqual(export_csv(db1, io.StringIO()), 0)

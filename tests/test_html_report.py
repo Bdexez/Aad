@@ -70,6 +70,17 @@ class HtmlReportTest(unittest.TestCase):
         self.assertIn("Violations de bornes physiques (1)", doc)
         self.assertIn("cpu_util", doc)
 
+    def test_renders_quality_alerts_for_single_boot_labels(self):
+        self.storage.insert_samples([
+            {"ts": 1000, "boot_id": "boot-1", "temp_c": 40.0},
+            {"ts": 5000, "boot_id": "boot-2", "temp_c": 85.0},
+        ])
+        wid = self.storage.start_label(4500, "only_boot2")
+        self.storage.end_label(6000, wid)
+        doc = render_html_report(self.db)
+        self.assertIn("Alertes qualité", doc)
+        self.assertIn("only_boot2", doc)
+
 
 if __name__ == "__main__":
     unittest.main()

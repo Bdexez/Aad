@@ -14,6 +14,7 @@ import pathlib
 import sqlite3
 
 from .analyze import _numeric_metrics, analyze_dataset, audit_labels, check_physical_bounds
+from .backup import verify_database
 from .database import read_snapshot, resolve_boot_id, resolve_last_minutes, sample_filter_sql, validate_time_range
 from .detector import detect_anomalies
 from .report import dataset_report
@@ -101,6 +102,7 @@ def render_html_report(
 ) -> str:
     """Produit le document HTML complet depuis une base existante en lecture seule."""
     validate_time_range(since, until)
+    integrity = verify_database(db)
     rep = dataset_report(db, boot_id=boot_id, since=since, until=until)
     ana = analyze_dataset(db, boot_id=boot_id, since=since, until=until)
     aud = audit_labels(db, boot_id=boot_id, since=since, until=until)
@@ -141,6 +143,23 @@ def render_html_report(
         f"<td>{esc(str(e['severity'] or ''))}</td><td>{e['count']}</td></tr>"
         for e in rep["events"]
     ) or '<tr><td colspan="4">Aucun événement</td></tr>'
+
+    alerts: list[str] = []
+    if integrity.get("missing_indexes"):
+        alerts.append(
+            f"Index SQLite manquants : {', '.join(f'<code>{esc(i)}</code>' for i in integrity['missing_indexes'])}"
+        )
+    if aud.get("single_boot_labels"):
+        alerts.append(
+            "Labels concentrés sur un seul boot (risque de fuite inter-boots) : "
+            + ", ".join(f"<code>{esc(lbl)}</code>" for lbl in aud["single_boot_labels"])
+        )
+    if aud.get("empty_windows"):
+        alerts.append(f"{len(aud['empty_windows'])} fenêtre(s) de label vide(s)")
+    alerts_section = ""
+    if alerts:
+        items = "".join(f"<li>{a}</li>" for a in alerts)
+        alerts_section = f"<h2>Alertes qualité &amp; schéma</h2><ul>{items}</ul>"
 
     bounds_section = ""
     if bounds["violations"]:
@@ -217,6 +236,7 @@ def render_html_report(
 <h2>Événements</h2>
 <table><thead><tr><th>Source</th><th>Genre</th><th>Gravité</th><th>Total</th></tr></thead>
 <tbody>{event_rows}</tbody></table>
+{alerts_section}
 {bounds_section}
 {episodes_section}
 </body>

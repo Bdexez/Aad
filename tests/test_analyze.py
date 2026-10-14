@@ -635,6 +635,20 @@ class AnalyzeDatasetTest(unittest.TestCase):
         self.assertEqual(audit["label_boot_coverage"]["anomaly"], {"boot-2": 1})
         self.assertEqual(audit["single_boot_labels"], ["anomaly"])
 
+    def test_lag_correlate_spearman_finds_nonlinear_delayed_response(self):
+        # target[t] = source[t - 2]^3 : retard exact de 2 ticks, relation monotone non linéaire
+        self.storage.ensure_columns(["src", "tgt"])
+        src_vals = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]
+        rows = []
+        for i, sv in enumerate(src_vals):
+            tv = (src_vals[i - 2] ** 3) if i >= 2 else 1.0
+            rows.append({"ts": 1000 * (i + 1), "boot_id": "a", "src": sv, "tgt": tv})
+        self.storage.insert_samples(rows)
+        res = lag_correlate(self.db, "tgt", "src", max_lag=3, min_pairs=4, method="spearman")
+        self.assertEqual(res["method"], "spearman")
+        self.assertEqual(res["best"]["lag"], 2)
+        self.assertAlmostEqual(res["best"]["r"], 1.0)
+
 
 if __name__ == "__main__":
     unittest.main()

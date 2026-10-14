@@ -17,6 +17,7 @@ from .analysis_core import (
     _numeric_metrics,
     _pearson_lists,
     _percentage,
+    _spearman_lists,
 )
 from .database import read_snapshot, sample_filter_sql, validate_time_range
 from .storage import quote_identifier
@@ -204,17 +205,20 @@ def lag_correlate(
     until: int | None = None,
     max_lag: int = 10,
     min_pairs: int = 3,
+    method: str = "pearson",
 ) -> dict:
     """Corrélation croisée décalée entre `source[t - lag]` et `target[t]` par boot.
 
     Mesure le temps de réponse physique (ex. inertie thermique entre puissance
     `rapl_pkg_watts` et température `k10temp_tctl`), sans jamais apparier entre
-    deux boots distincts.
+    deux boots distincts. Supporte `pearson` et `spearman`.
     """
     if max_lag < 0:
         raise ValueError("--max-lag doit être >= 0")
     if min_pairs < 2:
         raise ValueError("--min-pairs doit être >= 2")
+    if method not in {"pearson", "spearman"}:
+        raise ValueError("--method doit valoir 'pearson' ou 'spearman'")
     validate_time_range(since, until)
     where, params = sample_filter_sql(boot_id=boot_id, since=since, until=until, alias="s")
     with read_snapshot(db) as conn:
@@ -234,6 +238,7 @@ def lag_correlate(
         for b, t_val, s_val in cursor:
             per_boot.setdefault(b, []).append((t_val, s_val))
 
+    corr_fn = _spearman_lists if method == "spearman" else _pearson_lists
     lags: list[dict] = []
     for lag in range(max_lag + 1):
         xs: list[float] = []
@@ -246,7 +251,7 @@ def lag_correlate(
                     xs.append(float(x))
                     ys.append(float(y))
         n = len(xs)
-        r = _pearson_lists(xs, ys) if n >= min_pairs else None
+        r = corr_fn(xs, ys) if n >= min_pairs else None
         lags.append({
             "lag": lag,
             "pairs": n,
@@ -261,6 +266,7 @@ def lag_correlate(
         "window": {"since": since, "until": until},
         "target": target_column,
         "source": source_column,
+        "method": method,
         "max_lag": max_lag,
         "min_pairs": min_pairs,
         "best": best,

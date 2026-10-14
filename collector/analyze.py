@@ -936,7 +936,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             result = lag_correlate(
                 args.db, args.lag_correlate[0], args.lag_correlate[1],
                 boot_id=boot_id, since=since, until=until,
-                max_lag=args.max_lag, min_pairs=args.min_pairs,
+                max_lag=args.max_lag, min_pairs=args.min_pairs, method=args.method,
             )
         elif args.clipping:
             result = detect_clipping(

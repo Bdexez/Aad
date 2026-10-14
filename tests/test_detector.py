@@ -449,6 +449,36 @@ class BaselineDetectorTest(unittest.TestCase):
         )
         self.assertEqual(tuned_high["best"]["threshold"], 4.0)
 
+    def test_leave_one_boot_out_evaluates_cross_boot_generalization(self):
+        # Deux boots indépendants portant chacun du normal et une anomalie
+        rows = []
+        for b_idx, b_name in enumerate(("boot-1", "boot-2")):
+            base_ts = (b_idx + 1) * 100_000
+            for i in range(6):
+                rows.append({"ts": base_ts + i * 1000, "boot_id": b_name, "temp_c": 49.0 + (i % 3)})
+            for i in range(4):
+                rows.append({"ts": base_ts + 10_000 + i * 1000, "boot_id": b_name, "temp_c": 90.0})
+            n_id = self.storage.start_label(base_ts, "normal")
+            self.storage.end_label(base_ts + 6000, n_id)
+            a_id = self.storage.start_label(base_ts + 10_000, "overheat")
+            self.storage.end_label(base_ts + 14_000, a_id)
+        self.storage.insert_samples(rows)
+
+        cv = detector_module.leave_one_boot_out(
+            self.db, baseline_label="normal", eval_label="overheat",
+            columns=["temp_c"], threshold=4.0, min_samples=3,
+        )
+        self.assertEqual(cv["folds_evaluated"], 2)
+        self.assertAlmostEqual(cv["summary"]["mean_f1"], 1.0)
+        self.assertAlmostEqual(cv["summary"]["mean_episode_f1"], 1.0)
+
+        with redirect_stdout(io.StringIO()) as out:
+            detector_module.main([
+                "--db", str(self.db), "--baseline-label", "normal", "--eval-label", "overheat",
+                "--columns", "temp_c", "--leave-one-boot-out",
+            ])
+        self.assertIn("Validation leave-one-boot-out", out.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

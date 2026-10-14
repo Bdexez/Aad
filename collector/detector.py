@@ -134,11 +134,15 @@ def _label_exists_clause(label: str) -> tuple[str, list[str]]:
 def _scoped_where(
     *,
     boot_id: str | None = None,
+    exclude_boot: str | None = None,
     since: int | None = None,
     until: int | None = None,
     label: str | None = None,
 ) -> tuple[str, list[str | int]]:
     where, params = sample_filter_sql(boot_id=boot_id, since=since, until=until, alias="s")
+    if exclude_boot is not None:
+        where = (where + " AND s.boot_id != ?") if where else " WHERE s.boot_id != ?"
+        params.append(exclude_boot)
     if label is not None:
         clause, l_params = _label_exists_clause(label)
         where = (where + " AND " + clause) if where else (" WHERE " + clause)
@@ -292,6 +296,7 @@ def detect_anomalies(
     *,
     baseline_label: str | None = None,
     baseline_boot: str | None = None,
+    baseline_exclude_boot: str | None = None,
     baseline_since: int | None = None,
     baseline_until: int | None = None,
     boot_id: str | None = None,
@@ -353,7 +358,8 @@ def detect_anomalies(
             raise ValueError("--eval-label ne peut pas être vide")
 
     base_where, base_params = _scoped_where(
-        boot_id=baseline_boot, since=baseline_since, until=baseline_until, label=baseline_label,
+        boot_id=baseline_boot, exclude_boot=baseline_exclude_boot,
+        since=baseline_since, until=baseline_until, label=baseline_label,
     )
     target_where, target_params = _scoped_where(
         boot_id=boot_id, since=since, until=until, label=target_label,
@@ -653,10 +659,14 @@ def detect_anomalies(
 
         episode_eval = None
         if eval_label is not None:
+            t_prefix = (target_where + " AND ") if target_where else " WHERE "
             gt_rows = conn.execute(
-                "SELECT id, ts_start, ts_end FROM labels WHERE label = ?"
-                " AND (ts_end IS NULL OR ts_start < ts_end) ORDER BY ts_start, id",
-                (eval_label,),
+                "SELECT l.id, l.ts_start, l.ts_end FROM labels AS l WHERE l.label = ?"
+                " AND (l.ts_end IS NULL OR l.ts_start < l.ts_end)"
+                f" AND EXISTS (SELECT 1 FROM samples AS s{t_prefix}"
+                "l.ts_start <= s.ts AND (l.ts_end IS NULL OR s.ts < l.ts_end))"
+                " ORDER BY l.ts_start, l.id",
+                [eval_label, *target_params],
             ).fetchall()
             matched_gt: set[int] = set()
             matched_ep = 0
@@ -791,6 +801,7 @@ def tune_threshold(
     eval_label: str,
     baseline_label: str | None = None,
     baseline_boot: str | None = None,
+    baseline_exclude_boot: str | None = None,
     baseline_since: int | None = None,
     baseline_until: int | None = None,
     boot_id: str | None = None,
@@ -827,7 +838,8 @@ def tune_threshold(
     validate_time_range(since, until)
 
     base_where, base_params = _scoped_where(
-        boot_id=baseline_boot, since=baseline_since, until=baseline_until, label=baseline_label,
+        boot_id=baseline_boot, exclude_boot=baseline_exclude_boot,
+        since=baseline_since, until=baseline_until, label=baseline_label,
     )
     target_where, target_params = _scoped_where(
         boot_id=boot_id, since=since, until=until, label=target_label,
@@ -988,6 +1000,7 @@ def benchmark_configs(
     eval_label: str,
     baseline_label: str | None = None,
     baseline_boot: str | None = None,
+    baseline_exclude_boot: str | None = None,
     baseline_since: int | None = None,
     baseline_until: int | None = None,
     boot_id: str | None = None,
@@ -1133,6 +1146,94 @@ def inspect_model(model_path: str | pathlib.Path) -> dict:
     }
 
 
+def leave_one_boot_out(
+    db: str | pathlib.Path,
+    *,
+    baseline_label: str,
+    eval_label: str,
+    columns: Sequence[str] | None = None,
+    exclude_columns: Sequence[str] | None = None,
+    control_for: str | None = None,
+    group_by: str | None = None,
+    score_mode: str = "max",
+    direction: str = "both",
+    smooth: int = 1,
+    threshold: float = 4.0,
+    min_samples: int = 3,
+) -> dict:
+    """Validation croisée temporelle leave-one-boot-out sans fuite inter-boots.
+
+    Pour chaque boot `b`, ajuste la référence strictement sur les autres boots
+    (`boot_id != b`) portant `baseline_label`, puis évalue la détection sur le
+    boot `b` face à `eval_label`.
+    """
+    baseline_label = baseline_label.strip()
+    eval_label = eval_label.strip()
+    if not baseline_label or not eval_label:
+        raise ValueError("--baseline-label et --eval-label sont requis pour --leave-one-boot-out")
+    with read_snapshot(db) as conn:
+        boots = [
+            r[0]
+            for r in conn.execute("SELECT DISTINCT boot_id FROM samples ORDER BY boot_id")
+        ]
+    folds: list[dict] = []
+    skipped_boots: list[str] = []
+    for test_boot in boots:
+        try:
+            res = detect_anomalies(
+                db,
+                baseline_label=baseline_label,
+                baseline_exclude_boot=test_boot,
+                boot_id=test_boot,
+                eval_label=eval_label,
+                columns=columns,
+                exclude_columns=exclude_columns,
+                control_for=control_for,
+                group_by=group_by,
+                score_mode=score_mode,
+                direction=direction,
+                smooth=smooth,
+                threshold=threshold,
+                min_samples=min_samples,
+            )
+        except ValueError:
+            skipped_boots.append(test_boot)
+            continue
+        ev = res.get("evaluation") or {}
+        folds.append({
+            "boot_id": test_boot,
+            "baseline_samples": res["baseline"]["samples"],
+            "target_samples": res["target"]["samples"],
+            "episodes": len(res["episodes"]),
+            "precision": ev.get("precision"),
+            "recall": ev.get("recall"),
+            "f1": ev.get("f1"),
+            "episode_f1": ev.get("episode_f1"),
+            "roc_auc": ev.get("roc_auc"),
+            "pr_auc": ev.get("pr_auc"),
+        })
+
+    def _mean_key(key: str) -> float | None:
+        vals = [f[key] for f in folds if f[key] is not None]
+        return (sum(vals) / len(vals)) if vals else None
+
+    return {
+        "baseline_label": baseline_label,
+        "eval_label": eval_label,
+        "threshold": threshold,
+        "min_samples": min_samples,
+        "folds_evaluated": len(folds),
+        "skipped_boots": skipped_boots,
+        "summary": {
+            "mean_f1": _mean_key("f1"),
+            "mean_episode_f1": _mean_key("episode_f1"),
+            "mean_roc_auc": _mean_key("roc_auc"),
+            "mean_pr_auc": _mean_key("pr_auc"),
+        },
+        "folds": folds,
+    }
+
+
 def main(argv: Sequence[str] | None = None) -> None:
     parser = argparse.ArgumentParser(
         description="Détecteur statistique d'anomalies AAD (z-score robuste / MAD)"
@@ -1179,6 +1280,8 @@ def main(argv: Sequence[str] | None = None) -> None:
                         help="calibrer le seuil optimal (F1) sur --eval-label")
     parser.add_argument("--benchmark", action="store_true",
                         help="comparer plusieurs stratégies (raw/control-for/group-by × max/rms) sur --eval-label")
+    parser.add_argument("--leave-one-boot-out", action="store_true",
+                        help="validation croisée leave-one-boot-out (nécessite --baseline-label et --eval-label)")
     parser.add_argument("--check-model", action="store_true",
                         help="vérifier la compatibilité de --load-model avec la base cible")
     parser.add_argument("--inspect-model", action="store_true",
@@ -1201,6 +1304,10 @@ def main(argv: Sequence[str] | None = None) -> None:
         parser.error("--check-model et --inspect-model nécessitent --load-model")
     if args.tune_threshold and args.benchmark:
         parser.error("--tune-threshold et --benchmark sont mutuellement exclusifs")
+    if args.leave_one_boot_out and (args.tune_threshold or args.benchmark or args.load_model is not None):
+        parser.error("--leave-one-boot-out ne se combine pas avec --tune-threshold, --benchmark ou --load-model")
+    if args.leave_one_boot_out and (not args.baseline_label or not args.eval_label):
+        parser.error("--leave-one-boot-out nécessite --baseline-label et --eval-label")
     if (args.tune_threshold or args.benchmark) and not args.eval_label:
         parser.error("--tune-threshold et --benchmark nécessitent --eval-label")
     if args.benchmark and args.load_model is not None:
@@ -1218,6 +1325,21 @@ def main(argv: Sequence[str] | None = None) -> None:
         elif args.check_model:
             result = check_model_compatibility(
                 args.db, args.load_model, boot_id=boot_id, since=since, until=until,
+            )
+        elif args.leave_one_boot_out:
+            result = leave_one_boot_out(
+                args.db,
+                baseline_label=args.baseline_label,
+                eval_label=args.eval_label,
+                columns=args.columns,
+                exclude_columns=args.exclude_columns,
+                control_for=args.control_for,
+                group_by=args.group_by,
+                score_mode=args.score_mode,
+                direction=args.direction,
+                smooth=args.smooth,
+                threshold=args.threshold,
+                min_samples=args.min_samples,
             )
         elif args.benchmark:
             result = benchmark_configs(
@@ -1323,6 +1445,23 @@ def main(argv: Sequence[str] | None = None) -> None:
             )
             if result["unseen_groups"]:
                 print(f"  régimes non vus à l'apprentissage : {', '.join(result['unseen_groups'])}", file=stream)
+            return
+
+        if args.leave_one_boot_out:
+            fmt = lambda v: "n/a" if v is None else f"{v:.3f}"
+            s = result["summary"]
+            print(
+                f"Validation leave-one-boot-out ({result['folds_evaluated']} boot(s), "
+                f"mean_f1={fmt(s['mean_f1'])}, mean_ep_f1={fmt(s['mean_episode_f1'])}, "
+                f"mean_pr_auc={fmt(s['mean_pr_auc'])}) :",
+                file=stream,
+            )
+            for f in result["folds"]:
+                print(
+                    f"  boot {f['boot_id']} (n={f['target_samples']}, ep={f['episodes']}) : "
+                    f"f1={fmt(f['f1'])}, ep_f1={fmt(f['episode_f1'])}, pr_auc={fmt(f['pr_auc'])}",
+                    file=stream,
+                )
             return
 
         if args.benchmark:

@@ -475,9 +475,9 @@ class BaselineDetectorTest(unittest.TestCase):
         with redirect_stdout(io.StringIO()) as out:
             detector_module.main([
                 "--db", str(self.db), "--baseline-label", "normal", "--eval-label", "overheat",
-                "--columns", "temp_c", "--leave-one-boot-out",
+                "--columns", "temp_c", "--leave-one-boot-out", "--markdown",
             ])
-        self.assertIn("Validation leave-one-boot-out", out.getvalue())
+        self.assertIn("| Boot | Mesures | Épisodes | F1 |", out.getvalue())
 
 
 if __name__ == "__main__":

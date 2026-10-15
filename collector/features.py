@@ -19,6 +19,7 @@ import sqlite3
 import sys
 from typing import TextIO
 
+from .analysis_core import _compute_numeric_stats
 from .database import read_snapshot, resolve_boot_id, resolve_last_minutes, sample_filter_sql, validate_time_range
 from .export import _output
 from .storage import quote_identifier
@@ -66,6 +67,7 @@ def export_features(
     exclude_columns: Sequence[str] | None = None,
     rolling: int | None = None,
     deltas: bool = False,
+    per_boot_zscore: bool = False,
     decode_throttle: bool = False,
     split_ratios: tuple[float, float, float] | None = None,
 ) -> int:
@@ -125,6 +127,23 @@ def export_features(
         if split_ratios is not None:
             total_for_split = conn.execute("SELECT COUNT(*) FROM samples AS s" + where, params).fetchone()[0]
 
+        boot_norm: dict[str, dict[str, tuple[float | None, float | None]]] = {}
+        if per_boot_zscore and selected_metrics:
+            col_types = {field[1]: field[2] for field in fields}
+            sel_pairs = [(c, col_types[c]) for c in selected_metrics]
+            boot_ids = [
+                r[0]
+                for r in conn.execute(
+                    "SELECT DISTINCT s.boot_id FROM samples AS s" + where + " ORDER BY s.boot_id",
+                    params,
+                )
+            ]
+            for b in boot_ids:
+                bw, bp = sample_filter_sql(boot_id=b, since=since, until=until, alias="s")
+                cnt = conn.execute("SELECT COUNT(*) FROM samples AS s" + bw, bp).fetchone()[0]
+                stats = _compute_numeric_stats(conn, sel_pairs, cnt, bw, bp)
+                boot_norm[b] = {m["column"]: (m["mean"], m["std"]) for m in stats}
+
         cursor = conn.execute(
             f"SELECT {key}, {projection}, l.id, l.ts_start, l.ts_end, l.label, l.notes"
             " FROM samples AS s LEFT JOIN labels AS l"
@@ -143,6 +162,8 @@ def export_features(
             if rolling is not None:
                 out_cols.append(f"{col}_roll{rolling}_mean")
                 out_cols.append(f"{col}_roll{rolling}_std")
+            if per_boot_zscore:
+                out_cols.append(f"{col}_z_boot")
         has_throttle = decode_throttle and "gpu_throttle_mask" in selected_metrics
         if has_throttle:
             out_cols.extend(name for name, _ in THROTTLE_FLAGS)
@@ -198,6 +219,12 @@ def export_features(
                     r_mean, r_std = _rolling_stats(win)
                     row_out.append(r_mean)
                     row_out.append(r_std)
+                if per_boot_zscore:
+                    b_mean, b_std = boot_norm.get(boot, {}).get(col, (None, None))
+                    if val is None or b_mean is None or b_std is None or b_std <= 0.0:
+                        row_out.append(None)
+                    else:
+                        row_out.append((val - b_mean) / b_std)
             if has_throttle:
                 decoded = decode_throttle_mask(throttle_val)
                 row_out.extend(decoded[name] for name, _ in THROTTLE_FLAGS)
@@ -259,6 +286,8 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser.add_argument("--exclude-columns", nargs="+", help="métriques numériques à exclure")
     parser.add_argument("--rolling", type=int, help="taille de fenêtre glissante (moyenne + écart-type)")
     parser.add_argument("--deltas", action="store_true", help="ajouter delta et vitesse par seconde")
+    parser.add_argument("--per-boot-zscore", action="store_true",
+                        help="ajouter la normalisation centrée-réduite par boot (<col>_z_boot)")
     parser.add_argument("--decode-throttle", action="store_true",
                         help="décomposer gpu_throttle_mask en flags binaires NVML")
     parser.add_argument("--split-ratios", nargs=3, type=float, metavar=("TRAIN", "VAL", "TEST"),
@@ -273,6 +302,7 @@ def main(argv: Sequence[str] | None = None) -> None:
                 since=since, until=until, columns=args.columns,
                 exclude_columns=args.exclude_columns,
                 rolling=args.rolling, deltas=args.deltas,
+                per_boot_zscore=args.per_boot_zscore,
                 decode_throttle=args.decode_throttle,
                 split_ratios=tuple(args.split_ratios) if args.split_ratios else None,
             )

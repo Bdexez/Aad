@@ -98,6 +98,24 @@ class FeatureEngineeringTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             export_features(self.db, io.StringIO(), columns=["temp_c"], exclude_columns=["gpu_throttle_mask"])
 
+    def test_per_boot_zscore_normalizes_each_boot_independently(self):
+        self.storage.insert_samples([
+            {"ts": 1000, "boot_id": "a", "temp_c": 40.0},
+            {"ts": 2000, "boot_id": "a", "temp_c": 50.0},
+            {"ts": 3000, "boot_id": "a", "temp_c": 60.0},
+            {"ts": 1000, "boot_id": "b", "temp_c": 80.0},
+            {"ts": 2000, "boot_id": "b", "temp_c": 90.0},
+            {"ts": 3000, "boot_id": "b", "temp_c": 100.0},
+        ])
+        out = io.StringIO()
+        export_features(self.db, out, fmt="jsonl", columns=["temp_c"], per_boot_zscore=True)
+        rows = [json.loads(line) for line in out.getvalue().splitlines()]
+        # 50°C dans boot a et 90°C dans boot b sont tous deux exactement à z = 0.0
+        self.assertAlmostEqual(rows[1]["temp_c_z_boot"], 0.0)
+        self.assertAlmostEqual(rows[4]["temp_c_z_boot"], 0.0)
+        self.assertAlmostEqual(rows[0]["temp_c_z_boot"], -1.0)
+        self.assertAlmostEqual(rows[5]["temp_c_z_boot"], 1.0)
+
 
 if __name__ == "__main__":
     unittest.main()

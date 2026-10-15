@@ -38,6 +38,7 @@ from .analysis_quality import (
 from .analysis_temporal import (
     _CORE_UTIL_RE,
     _fit_ols_sql,
+    analyze_boot_stability,
     analyze_core_skew,
     analyze_drift,
     compare_boots,
@@ -860,6 +861,8 @@ def main(argv: Sequence[str] | None = None) -> None:
                       help="produire le dictionnaire de données (types, unités, complétude)")
     mode.add_argument("--quantiles", action="store_true",
                       help="calculer les quantiles étendus (p05..p99), l'IQR et l'asymétrie (skewness)")
+    mode.add_argument("--boot-stability", action="store_true",
+                      help="comparer la variance inter-boots vs intra-boot (rapport F ANOVA)")
     output_fmt = parser.add_mutually_exclusive_group()
     output_fmt.add_argument("--json", action="store_true", help="sortie JSON pour les scripts")
     output_fmt.add_argument("--markdown", action="store_true",
@@ -870,7 +873,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         args.drift, args.by, args.check_bounds, args.stuck_runs, args.changepoints,
         args.collinear, args.missing_blocks, args.lag_correlate, args.clipping,
         args.thermal_profile, args.compare_boots, args.event_impact, args.core_skew,
-        args.event_bursts, args.describe_schema, args.quantiles,
+        args.event_bursts, args.describe_schema, args.quantiles, args.boot_stability,
     )):
         parser.error("--markdown s'applique uniquement au mode exploratoire par défaut")
 
@@ -976,6 +979,10 @@ def main(argv: Sequence[str] | None = None) -> None:
             result = analyze_quantiles(
                 args.db, boot_id=boot_id, since=since, until=until, columns=args.columns,
             )
+        elif args.boot_stability:
+            result = analyze_boot_stability(
+                args.db, since=since, until=until, columns=args.columns,
+            )
         else:
             result = analyze_dataset(
                 args.db, boot_id=boot_id, since=since,
@@ -997,6 +1004,16 @@ def main(argv: Sequence[str] | None = None) -> None:
         for b in result["bursts"]:
             kinds = ", ".join(f"{k}×{v}" for k, v in sorted(b["kinds"].items()))
             print(f"  [{b['ts_start']}..{b['ts_end']}] n={b['count']} ({b['duration_ms']} ms) — {kinds}")
+        return
+
+    if args.boot_stability:
+        print(f"Stabilité inter-boots ({result['boots']} boots) :")
+        for m in result["metrics"]:
+            print(
+                f"  {m['column']} (boots={m['boots_present']}) : "
+                f"inter_std={_fmt(m['between_std'])}, intra_std={_fmt(m['within_std'])}, "
+                f"F={_fmt(m['f_ratio'])}"
+            )
         return
 
     if args.quantiles:

@@ -659,3 +659,90 @@ def detect_event_bursts(
         "min_events": min_events,
         "bursts": bursts,
     }
+
+
+def analyze_boot_stability(
+    db: str | pathlib.Path,
+    *,
+    since: int | None = None,
+    until: int | None = None,
+    columns: Sequence[str] | None = None,
+) -> dict:
+    """Compare la variance inter-boots vs intra-boot (rapport F ANOVA) par métrique.
+
+    Un `f_ratio` élevé signale une sonde dont la ligne de base dérive d'un boot
+    à l'autre (température ambiante, décalage hwmon, profil BIOS) et qui gagne à
+    être normalisée par boot plutôt que globalement.
+    """
+    validate_time_range(since, until)
+    where, params = sample_filter_sql(boot_id=None, since=since, until=until, alias="s")
+    with read_snapshot(db) as conn:
+        metrics, _ = _numeric_metrics(conn)
+        numeric_names = [name for name, _ in metrics]
+        if columns is not None:
+            selected = list(columns)
+            if not selected:
+                raise ValueError("aucune colonne sélectionnée")
+            unknown = set(selected) - set(numeric_names)
+            if unknown:
+                raise ValueError(f"métriques numériques introuvables: {', '.join(sorted(unknown))}")
+            sel_metrics = [(c, dict(metrics)[c]) for c in selected]
+        else:
+            sel_metrics = metrics
+
+        boots = [
+            r[0]
+            for r in conn.execute(
+                "SELECT DISTINCT s.boot_id FROM samples AS s" + where + " ORDER BY s.boot_id",
+                params,
+            )
+        ]
+        per_boot_stats: dict[str, dict[str, dict]] = {}
+        for b in boots:
+            bw, bp = sample_filter_sql(boot_id=b, since=since, until=until, alias="s")
+            cnt = conn.execute("SELECT COUNT(*) FROM samples AS s" + bw, bp).fetchone()[0]
+            per_boot_stats[b] = {
+                m["column"]: m for m in _compute_numeric_stats(conn, sel_metrics, cnt, bw, bp)
+            }
+
+    results: list[dict] = []
+    for col, _ in sel_metrics:
+        groups = [
+            (st["present"], st["mean"], st["std"])
+            for b in boots
+            if (st := per_boot_stats[b][col])["present"] > 0 and st["mean"] is not None
+        ]
+        k = len(groups)
+        total_n = sum(n for n, _, _ in groups)
+        if k < 2 or total_n <= k:
+            results.append({
+                "column": col, "boots_present": k, "samples": total_n,
+                "grand_mean": (sum(n * m for n, m, _ in groups) / total_n) if total_n else None,
+                "between_std": None, "within_std": None, "f_ratio": None,
+            })
+            continue
+        grand_mean = sum(n * m for n, m, _ in groups) / total_n
+        ss_between = sum(n * (m - grand_mean) ** 2 for n, m, _ in groups)
+        ss_within = sum((n - 1) * (s ** 2) for n, _, s in groups if n > 1 and s is not None)
+        ms_between = ss_between / (k - 1)
+        ms_within = ss_within / (total_n - k)
+        between_std = math.sqrt(max(0.0, ms_between))
+        within_std = math.sqrt(max(0.0, ms_within))
+        f_ratio = (ms_between / ms_within) if ms_within > 0.0 else None
+        results.append({
+            "column": col,
+            "boots_present": k,
+            "samples": total_n,
+            "grand_mean": grand_mean,
+            "between_std": between_std,
+            "within_std": within_std,
+            "f_ratio": f_ratio,
+        })
+    results.sort(
+        key=lambda item: (item["f_ratio"] is None, -(item["f_ratio"] if item["f_ratio"] is not None else 0.0), item["column"])
+    )
+    return {
+        "window": {"since": since, "until": until},
+        "boots": len(boots),
+        "metrics": results,
+    }

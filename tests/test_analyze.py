@@ -649,6 +649,26 @@ class AnalyzeDatasetTest(unittest.TestCase):
         self.assertEqual(res["best"]["lag"], 2)
         self.assertAlmostEqual(res["best"]["r"], 1.0)
 
+    def test_analyze_boot_stability_ranks_drifting_sensors_by_f_ratio(self):
+        self.storage.ensure_columns(["stable_s", "drifting_s"])
+        rows = [
+            {"ts": 1000 + i * 1000, "boot_id": "boot-1", "stable_s": 50.0 + (i % 3), "drifting_s": 30.0 + (i % 2)}
+            for i in range(6)
+        ] + [
+            {"ts": 20_000 + i * 1000, "boot_id": "boot-2", "stable_s": 50.0 + (i % 3), "drifting_s": 60.0 + (i % 2)}
+            for i in range(6)
+        ]
+        self.storage.insert_samples(rows)
+        res = analyze_module.analyze_boot_stability(self.db, columns=["stable_s", "drifting_s"])
+        self.assertEqual(res["boots"], 2)
+        self.assertEqual(res["metrics"][0]["column"], "drifting_s")
+        self.assertGreater(res["metrics"][0]["f_ratio"], 100.0)
+        self.assertAlmostEqual(res["metrics"][1]["f_ratio"], 0.0)
+
+        with redirect_stdout(io.StringIO()) as out:
+            analyze_module.main(["--db", str(self.db), "--boot-stability", "--columns", "stable_s", "drifting_s"])
+        self.assertIn("Stabilité inter-boots", out.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

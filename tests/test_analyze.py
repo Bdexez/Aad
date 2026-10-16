@@ -669,6 +669,23 @@ class AnalyzeDatasetTest(unittest.TestCase):
             analyze_module.main(["--db", str(self.db), "--boot-stability", "--columns", "stable_s", "drifting_s"])
         self.assertIn("Stabilité inter-boots", out.getvalue())
 
+    def test_analyze_trend_estimates_hourly_slope_and_r_squared(self):
+        # +10.0 par heure exactement (1800 s = 0.5 h -> +5.0 par tick)
+        self.storage.insert_samples([
+            {"ts": i * 1_800_000, "boot_id": "a", "temp_c": 40.0 + 5.0 * i}
+            for i in range(5)
+        ])
+        res = analyze_module.analyze_trend(self.db, columns=["temp_c"])
+        t = res["trends"][0]
+        self.assertEqual(t["pairs"], 5)
+        self.assertAlmostEqual(t["slope_per_hour"], 10.0)
+        self.assertAlmostEqual(t["total_change"], 20.0)
+        self.assertAlmostEqual(t["r_squared"], 1.0)
+
+        with redirect_stdout(io.StringIO()) as out:
+            analyze_module.main(["--db", str(self.db), "--trend", "--columns", "temp_c"])
+        self.assertIn("pente=10.000/h", out.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -41,6 +41,7 @@ from .analysis_temporal import (
     analyze_boot_stability,
     analyze_core_skew,
     analyze_drift,
+    analyze_trend,
     compare_boots,
     detect_changepoints,
     detect_event_bursts,
@@ -863,6 +864,8 @@ def main(argv: Sequence[str] | None = None) -> None:
                       help="calculer les quantiles étendus (p05..p99), l'IQR et l'asymétrie (skewness)")
     mode.add_argument("--boot-stability", action="store_true",
                       help="comparer la variance inter-boots vs intra-boot (rapport F ANOVA)")
+    mode.add_argument("--trend", action="store_true",
+                      help="estimer la tendance linéaire par heure (pente/h et r²) de chaque métrique")
     output_fmt = parser.add_mutually_exclusive_group()
     output_fmt.add_argument("--json", action="store_true", help="sortie JSON pour les scripts")
     output_fmt.add_argument("--markdown", action="store_true",
@@ -874,6 +877,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         args.collinear, args.missing_blocks, args.lag_correlate, args.clipping,
         args.thermal_profile, args.compare_boots, args.event_impact, args.core_skew,
         args.event_bursts, args.describe_schema, args.quantiles, args.boot_stability,
+        args.trend,
     )):
         parser.error("--markdown s'applique uniquement au mode exploratoire par défaut")
 
@@ -983,6 +987,11 @@ def main(argv: Sequence[str] | None = None) -> None:
             result = analyze_boot_stability(
                 args.db, since=since, until=until, columns=args.columns,
             )
+        elif args.trend:
+            result = analyze_trend(
+                args.db, boot_id=boot_id, since=since, until=until,
+                min_pairs=args.min_pairs, columns=args.columns,
+            )
         else:
             result = analyze_dataset(
                 args.db, boot_id=boot_id, since=since,
@@ -1004,6 +1013,15 @@ def main(argv: Sequence[str] | None = None) -> None:
         for b in result["bursts"]:
             kinds = ", ".join(f"{k}×{v}" for k, v in sorted(b["kinds"].items()))
             print(f"  [{b['ts_start']}..{b['ts_end']}] n={b['count']} ({b['duration_ms']} ms) — {kinds}")
+        return
+
+    if args.trend:
+        print("Tendances linéaires par heure :")
+        for t in result["trends"]:
+            print(
+                f"  {t['column']} (n={t['pairs']}) : pente={_fmt(t['slope_per_hour'], 3)}/h, "
+                f"Δ={_fmt(t['total_change'])}, r²={_fmt(t['r_squared'], 3)}"
+            )
         return
 
     if args.boot_stability:

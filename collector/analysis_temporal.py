@@ -746,3 +746,89 @@ def analyze_boot_stability(
         "boots": len(boots),
         "metrics": results,
     }
+
+
+def analyze_trend(
+    db: str | pathlib.Path,
+    *,
+    boot_id: str | None = None,
+    since: int | None = None,
+    until: int | None = None,
+    min_pairs: int = 3,
+    columns: Sequence[str] | None = None,
+) -> dict:
+    """Estime la tendance linéaire par heure (`slope_per_hour`, `r_squared`) par métrique.
+
+    Calculé en deux passes SQLite (O(1) mémoire Python). Utile pour repérer une
+    fuite mémoire lente (`mem_used_mb` en MiB/h) ou un échauffement progressif.
+    """
+    if min_pairs < 2:
+        raise ValueError("--min-pairs doit être >= 2")
+    validate_time_range(since, until)
+    where, params = sample_filter_sql(boot_id=boot_id, since=since, until=until, alias="s")
+    with read_snapshot(db) as conn:
+        metrics, _ = _numeric_metrics(conn)
+        numeric_names = [name for name, _ in metrics]
+        if columns is not None:
+            selected = list(columns)
+            if not selected:
+                raise ValueError("aucune colonne sélectionnée")
+            unknown = set(selected) - set(numeric_names)
+            if unknown:
+                raise ValueError(f"métriques numériques introuvables: {', '.join(sorted(unknown))}")
+        else:
+            selected = numeric_names
+
+        trends: list[dict] = []
+        for col in selected:
+            qc = quote_identifier(col)
+            cond = f"{qc} IS NOT NULL"
+            n, t0, t1, mt, my = conn.execute(
+                f"SELECT COUNT(CASE WHEN {cond} THEN 1 END),"
+                f" MIN(CASE WHEN {cond} THEN s.ts END),"
+                f" MAX(CASE WHEN {cond} THEN s.ts END),"
+                f" AVG(CASE WHEN {cond} THEN s.ts END),"
+                f" AVG(CASE WHEN {cond} THEN {qc} END)"
+                f" FROM samples AS s{where}",
+                params,
+            ).fetchone()
+            slope_h: float | None = None
+            total_change: float | None = None
+            r_sq: float | None = None
+            span_h = ((t1 - t0) / 3_600_000.0) if (t0 is not None and t1 is not None) else None
+            if n >= min_pairs and mt is not None and my is not None and t1 is not None and t0 is not None and t1 > t0:
+                sxy, sxx, syy = conn.execute(
+                    f"SELECT SUM(CASE WHEN {cond} THEN ((s.ts - ?) / 3600000.0) * ({qc} - ?) END),"
+                    f" SUM(CASE WHEN {cond} THEN ((s.ts - ?) / 3600000.0) * ((s.ts - ?) / 3600000.0) END),"
+                    f" SUM(CASE WHEN {cond} THEN ({qc} - ?) * ({qc} - ?) END)"
+                    f" FROM samples AS s{where}",
+                    [mt, my, mt, mt, my, my, *params],
+                ).fetchone()
+                if sxy is not None and sxx is not None and sxx > 0.0:
+                    slope_h = sxy / sxx
+                    total_change = slope_h * span_h
+                    if syy is not None and syy > 0.0:
+                        r = max(-1.0, min(1.0, sxy / math.sqrt(sxx * syy)))
+                        r_sq = r * r
+            trends.append({
+                "column": col,
+                "pairs": n,
+                "span_hours": span_h,
+                "slope_per_hour": slope_h,
+                "total_change": total_change,
+                "r_squared": r_sq,
+            })
+        trends.sort(
+            key=lambda item: (
+                item["r_squared"] is None,
+                -(item["r_squared"] if item["r_squared"] is not None else 0.0),
+                item["column"],
+            )
+        )
+
+    return {
+        "boot_id": boot_id,
+        "window": {"since": since, "until": until},
+        "min_pairs": min_pairs,
+        "trends": trends,
+    }

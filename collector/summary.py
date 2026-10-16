@@ -70,6 +70,7 @@ def campaign_summary(
             "empty_windows": len(labels["empty_windows"]),
             "sampleless_windows": len(labels["sampleless_windows"]),
             "cross_label_overlap_samples": labels["cross_label_overlap_samples"],
+            "single_boot_labels": labels["single_boot_labels"],
         },
     }
 
@@ -100,6 +101,9 @@ def format_summary_markdown(result: dict) -> str:
     ]
     if missing_idx:
         lines.append(f"| Index manquants | {', '.join(f'`{i}`' for i in missing_idx)} |")
+    single_boot = result["labels_audit"].get("single_boot_labels") or []
+    if single_boot:
+        lines.append(f"| Labels mono-boot | {', '.join(f'`{l}`' for l in single_boot)} |")
     return "\n".join(lines)
 
 
@@ -150,6 +154,9 @@ def main(argv: Sequence[str] | None = None) -> None:
     missing_idx = result["integrity"].get("missing_indexes") or []
     if missing_idx:
         print(f"Index manq. : {', '.join(missing_idx)}")
+    single_boot = result["labels_audit"].get("single_boot_labels") or []
+    if single_boot:
+        print(f"Mono-boot   : {', '.join(single_boot)}")
 
 
 if __name__ == "__main__":

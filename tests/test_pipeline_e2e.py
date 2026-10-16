@@ -9,6 +9,7 @@ import tempfile
 import unittest
 
 from collector.analyze import (
+    analyze_boot_stability,
     analyze_by_group,
     analyze_core_skew,
     analyze_dataset,
@@ -118,7 +119,7 @@ class EndToEndPipelineTest(unittest.TestCase):
             self.assertEqual(
                 export_features(
                     backup_path, feat_out, fmt="jsonl", deltas=True, rolling=3,
-                    decode_throttle=True, split_ratios=(0.6, 0.2, 0.2),
+                    per_boot_zscore=True, decode_throttle=True, split_ratios=(0.6, 0.2, 0.2),
                 ),
                 30,
             )
@@ -177,6 +178,7 @@ class EndToEndPipelineTest(unittest.TestCase):
             self.assertEqual(analyze_core_skew(db1)["cores_found"], 0)
             self.assertEqual(detect_event_bursts(db1)["bursts"], [])
             self.assertEqual(describe_schema(db1)["samples"], 0)
+            self.assertEqual(analyze_boot_stability(db1)["boots"], 0)
             self.assertEqual(analyze_drift(db1)["metrics"], [])
             self.assertIn("<!DOCTYPE html>", render_html_report(db1))
             self.assertEqual(export_csv(db1, io.StringIO()), 0)

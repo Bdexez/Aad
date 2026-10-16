@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import importlib
 import pathlib
 import sys
 import unittest
@@ -42,6 +43,16 @@ class CodeQualityGuardTest(unittest.TestCase):
             data = tomllib.loads(pyproject.read_text(encoding="utf-8"))
             self.assertEqual(data["project"]["dependencies"], [])
             self.assertEqual(data["project"]["scripts"]["aad"], "collector.__main__:main")
+
+    def test_all_collector_modules_import_cleanly_without_circular_errors(self):
+        for path in sorted(COLLECTOR_DIR.rglob("*.py")):
+            if path.name.startswith("__"):
+                continue
+            rel = path.relative_to(COLLECTOR_DIR.parent).with_suffix("")
+            mod_name = ".".join(rel.parts)
+            with self.subTest(module=mod_name):
+                mod = importlib.import_module(mod_name)
+                self.assertIsNotNone(mod)
 
 
 if __name__ == "__main__":

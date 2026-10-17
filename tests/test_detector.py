@@ -479,6 +479,26 @@ class BaselineDetectorTest(unittest.TestCase):
             ])
         self.assertIn("| Boot | Mesures | Épisodes | F1 |", out.getvalue())
 
+    def test_diff_models_compares_saved_baselines_without_db(self):
+        self.storage.insert_samples([
+            {"ts": 1000 * i, "boot_id": "b1", "temp_c": 49.0 + (i % 3)} for i in range(1, 7)
+        ] + [
+            {"ts": 50_000 + 1000 * i, "boot_id": "b2", "temp_c": 64.0 + (i % 3)} for i in range(1, 7)
+        ])
+        m1 = self.db.with_name("m1.json")
+        m2 = self.db.with_name("m2.json")
+        detect_anomalies(self.db, baseline_boot="b1", boot_id="b1", columns=["temp_c"], save_model=m1)
+        detect_anomalies(self.db, baseline_boot="b2", boot_id="b2", columns=["temp_c"], save_model=m2)
+
+        diff = detector_module.diff_models(m1, m2)
+        self.assertEqual(diff["added_features"], [])
+        self.assertAlmostEqual(diff["metrics"][0]["delta_center"], 15.0)
+        self.assertGreater(diff["metrics"][0]["z_shift"], 5.0)
+
+        with redirect_stdout(io.StringIO()) as out:
+            detector_module.main(["--diff-models", str(m1), str(m2)])
+        self.assertIn("Comparaison de modèles", out.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

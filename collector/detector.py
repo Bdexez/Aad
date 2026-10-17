@@ -28,6 +28,7 @@ from .detector_model import (
     _roc_pr_auc,
     _serialize_feature,
     check_model_compatibility,
+    diff_models,
     inspect_model,
     load_baseline_model,
     save_baseline_model,
@@ -1023,6 +1024,8 @@ def main(argv: Sequence[str] | None = None) -> None:
                         help="vérifier la compatibilité de --load-model avec la base cible")
     parser.add_argument("--inspect-model", action="store_true",
                         help="afficher les paramètres appris de --load-model sans ouvrir de base")
+    parser.add_argument("--diff-models", nargs=2, type=pathlib.Path, metavar=("MODEL_A", "MODEL_B"),
+                        help="comparer deux modèles JSON sauvegardés sans ouvrir de base")
     parser.add_argument("--thresholds", nargs="+", type=float,
                         help="grille de seuils personnalisée pour --tune-threshold")
     parser.add_argument("--output", default="-",
@@ -1040,7 +1043,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     ))
     if args.load_model is not None and has_baseline_opts:
         parser.error("--load-model ne se combine pas avec les options --baseline-*")
-    if args.load_model is None and not has_baseline_opts:
+    if args.diff_models is None and args.load_model is None and not has_baseline_opts:
         parser.error("spécifiez une référence (--baseline-label, --baseline-boot, --baseline-since/--baseline-until ou --load-model)")
     if (args.check_model or args.inspect_model) and args.load_model is None:
         parser.error("--check-model et --inspect-model nécessitent --load-model")
@@ -1059,10 +1062,12 @@ def main(argv: Sequence[str] | None = None) -> None:
         since, until = resolve_last_minutes(args.last_minutes, args.since, args.until)
         boot_id = (
             None
-            if args.inspect_model
+            if (args.inspect_model or args.diff_models is not None)
             else resolve_boot_id(args.db, boot_id=args.boot_id, latest_boot=args.latest_boot)
         )
-        if args.inspect_model:
+        if args.diff_models is not None:
+            result = diff_models(args.diff_models[0], args.diff_models[1])
+        elif args.inspect_model:
             result = inspect_model(args.load_model)
         elif args.check_model:
             result = check_model_compatibility(
@@ -1160,6 +1165,22 @@ def main(argv: Sequence[str] | None = None) -> None:
     def emit_output(stream) -> None:
         if args.json:
             stream.write(json.dumps(result, ensure_ascii=False, indent=2) + "\n")
+            return
+
+        if args.diff_models is not None:
+            fmt = lambda v: "n/a" if v is None else f"{v:+.2f}"
+            print(f"Comparaison de modèles : {result['model_a']} → {result['model_b']}", file=stream)
+            if result["added_features"]:
+                print(f"  ajoutées  : {', '.join(result['added_features'])}", file=stream)
+            if result["removed_features"]:
+                print(f"  retirées  : {', '.join(result['removed_features'])}", file=stream)
+            for m in result["metrics"]:
+                sr = "n/a" if m["scale_ratio"] is None else f"×{m['scale_ratio']:.2f}"
+                print(
+                    f"  {m['column']} : {m['center_a']:.2f} → {m['center_b']:.2f} "
+                    f"(Δ={fmt(m['delta_center'])}, z={fmt(m['z_shift'])}, scale={sr})",
+                    file=stream,
+                )
             return
 
         if args.inspect_model:

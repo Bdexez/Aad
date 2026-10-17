@@ -186,6 +186,51 @@ def inspect_model(model_path: str | pathlib.Path) -> dict:
     }
 
 
+def diff_models(model_a: str | pathlib.Path, model_b: str | pathlib.Path) -> dict:
+    """Compare deux modèles de référence sauvegardés (ex. avant vs après entretien).
+
+    Calcule pour chaque métrique commune la dérive du centre (`delta_center`,
+    `z_shift = (center_b - center_a) / scale_a`) et le ratio d'échelle
+    (`scale_ratio = scale_b / scale_a`), triés par `|z_shift|` décroissant.
+    """
+    meta_a, feats_a, _ = load_baseline_model(model_a)
+    meta_b, feats_b, _ = load_baseline_model(model_b)
+    map_a = {f.column: f for f in feats_a}
+    map_b = {f.column: f for f in feats_b}
+    shared = sorted(set(map_a) & set(map_b))
+    added = sorted(set(map_b) - set(map_a))
+    removed = sorted(set(map_a) - set(map_b))
+
+    diffs: list[dict] = []
+    for col in shared:
+        fa, fb = map_a[col], map_b[col]
+        delta = fb.center - fa.center
+        z_shift = delta / fa.scale if fa.scale > 0.0 else None
+        scale_ratio = fb.scale / fa.scale if fa.scale > 0.0 else None
+        diffs.append({
+            "column": col,
+            "center_a": fa.center,
+            "scale_a": fa.scale,
+            "center_b": fb.center,
+            "scale_b": fb.scale,
+            "delta_center": delta,
+            "z_shift": z_shift,
+            "scale_ratio": scale_ratio,
+        })
+    diffs.sort(
+        key=lambda d: (d["z_shift"] is None, -(abs(d["z_shift"]) if d["z_shift"] is not None else 0.0), d["column"])
+    )
+    return {
+        "model_a": str(model_a),
+        "model_b": str(model_b),
+        "baseline_a": meta_a,
+        "baseline_b": meta_b,
+        "added_features": added,
+        "removed_features": removed,
+        "metrics": diffs,
+    }
+
+
 def _directional_mag(z: float, direction: str) -> float:
     if direction == "high":
         return z if z > 0.0 else 0.0

@@ -333,7 +333,8 @@ database:
   collinearity (`--collinear`, supports `--method`), lagged cross-correlation
   (`--lag-correlate TARGET SOURCE`), sensor clipping (`--clipping`), effective
   thermal resistance OLS (`--thermal-profile TEMP POWER`), boot comparison
-  (`--compare-boots A B`), pre/post event impact (`--event-impact KIND`),
+  (`--compare-boots A B`), inter-boot ANOVA stability (`--boot-stability`),
+  linear hourly trend (`--trend`), pre/post event impact (`--event-impact KIND`),
   per-core CPU skew (`--core-skew`), event burst clustering (`--event-bursts`),
   and data dictionary (`--describe-schema`). All read-only tools also accept
   `--latest-boot` and `--last-minutes`.
@@ -362,8 +363,10 @@ discrete context regime. Models can be saved, reused, audited and inspected via
 `--save-model`, `--load-model`, `--check-model` and `--inspect-model`. Passing
 `--eval-label` computes sample-level and episode-level precision/recall/F1 plus
 threshold-free `roc_auc` and `pr_auc`; `--tune-threshold` calibrates the optimal
-threshold, `--benchmark` compares conditioning strategies, and `--export-scores`,
-`--export-curve` and `--export-labels` export diagnostics without mutating the DB.
+threshold, `--benchmark` compares conditioning strategies,
+`--leave-one-boot-out` evaluates cross-boot generalization (both support
+`--markdown`), and `--export-scores`, `--export-curve` and `--export-labels`
+export diagnostics without mutating the DB.
 
 ### Campaign summary, HTML report, feature export & maintenance
 
@@ -373,9 +376,9 @@ threshold, `--benchmark` compares conditioning strategies, and `--export-scores`
 - **Offline HTML report**: `python -m collector.html_report --db data/metrics.db --output report.html`
   generates a self-contained HTML5 report with inline SVG sparklines, bounds
   violations and optional embedded anomaly episodes (`--baseline-label`).
-- **ML feature export**: `python -m collector.features --db data/metrics.db --deltas --rolling 30 --decode-throttle --split-ratios 0.7 0.15 0.15 --output features.csv`
-  streams per-boot deltas, rates (`dX/dt`), rolling mean/std and decoded NVML
-  throttle flags.
+- **ML feature export**: `python -m collector.features --db data/metrics.db --deltas --rolling 30 --per-boot-zscore --decode-throttle --split-ratios 0.7 0.15 0.15 --output features.csv`
+  streams per-boot deltas, rates (`dX/dt`), rolling mean/std, per-boot z-scores
+  and decoded NVML throttle flags.
 - **Database maintenance**: `python -m collector.backup --verify --json` checks
   SQLite `quick_check`, tables, expected indexes and disk usage;
   `python -m collector.retention --keep-days 30` prunes old data (dry-run by

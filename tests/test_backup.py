@@ -128,3 +128,9 @@ class BackupTest(unittest.TestCase):
         self.assertTrue(res_missing["ok"])
         self.assertIn("idx_samples_boot", res_missing["missing_indexes"])
         self.assertIn("idx_events_dedup", res_missing["missing_indexes"])
+
+    def test_verify_database_detects_out_of_range_event_timestamps(self):
+        self.assertEqual(verify_database(self.db)["out_of_range_events"], 0)
+        # Événement avec horloge RTC absurde (1 jour après les samples)
+        self.storage.add_event(86_400_100, "kmsg", "mce", "error", "clock skew")
+        self.assertEqual(verify_database(self.db)["out_of_range_events"], 1)

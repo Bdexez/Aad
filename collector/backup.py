@@ -48,6 +48,18 @@ def verify_database(db: str | pathlib.Path) -> dict:
             for table in _EXPECTED_TABLES
             if table in existing
         }
+        out_of_range_events = 0
+        if "events" in existing and counts.get("samples", 0) > 0 and counts.get("events", 0) > 0:
+            min_ts, max_ts = conn.execute("SELECT MIN(ts), MAX(ts) FROM samples").fetchone()
+            if min_ts is not None and max_ts is not None:
+                # Tolérance de 60 s autour de la fenêtre de samples (rejeu kmsg au démarrage)
+                margin = 60_000
+                out_of_range_events = int(
+                    conn.execute(
+                        "SELECT COUNT(*) FROM events WHERE ts < ? OR ts > ?",
+                        (min_ts - margin, max_ts + margin),
+                    ).fetchone()[0]
+                )
         journal_mode = conn.execute("PRAGMA journal_mode").fetchone()[0]
     db_bytes = path.stat().st_size
     wal_path = path.with_name(path.name + "-wal")
@@ -62,6 +74,7 @@ def verify_database(db: str | pathlib.Path) -> dict:
         "journal_mode": journal_mode,
         "missing_tables": missing,
         "missing_indexes": missing_indexes,
+        "out_of_range_events": out_of_range_events,
         "counts": counts,
         "size": {
             "db_bytes": db_bytes,

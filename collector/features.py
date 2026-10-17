@@ -66,6 +66,7 @@ def export_features(
     columns: Sequence[str] | None = None,
     exclude_columns: Sequence[str] | None = None,
     rolling: int | None = None,
+    ema_alpha: float | None = None,
     deltas: bool = False,
     per_boot_zscore: bool = False,
     decode_throttle: bool = False,
@@ -78,6 +79,8 @@ def export_features(
         raise ValueError(f"format non supporté: {fmt!r}")
     if rolling is not None and rolling < 2:
         raise ValueError("--rolling doit être >= 2")
+    if ema_alpha is not None and (not math.isfinite(ema_alpha) or not (0.0 < ema_alpha <= 1.0)):
+        raise ValueError("--ema-alpha doit être dans ]0, 1]")
     if split_ratios is not None:
         if len(split_ratios) != 3 or any(not math.isfinite(r) or r < 0 for r in split_ratios):
             raise ValueError("--split-ratios attend 3 nombres finis >= 0 (train val test)")
@@ -162,6 +165,8 @@ def export_features(
             if rolling is not None:
                 out_cols.append(f"{col}_roll{rolling}_mean")
                 out_cols.append(f"{col}_roll{rolling}_std")
+            if ema_alpha is not None:
+                out_cols.append(f"{col}_ema")
             if per_boot_zscore:
                 out_cols.append(f"{col}_z_boot")
         has_throttle = decode_throttle and "gpu_throttle_mask" in selected_metrics
@@ -184,9 +189,10 @@ def export_features(
         prev_ts: int | None = None
         prev_vals: dict[str, float | None] = {}
         windows: dict[str, deque[float | None]] = {}
+        ema_state: dict[str, float | None] = {}
 
         def emit_sample(index: int, values: tuple, labels: list[dict]) -> None:
-            nonlocal current_boot, prev_ts, prev_vals, windows
+            nonlocal current_boot, prev_ts, prev_vals, windows, ema_state
             boot = values[idx_boot]
             ts = values[idx_ts]
             if boot != current_boot:
@@ -194,6 +200,7 @@ def export_features(
                 prev_ts = None
                 prev_vals = {}
                 windows = {col: deque(maxlen=rolling) for col in selected_metrics} if rolling else {}
+                ema_state = {}
 
             dt_s = (ts - prev_ts) / 1000.0 if (prev_ts is not None and ts > prev_ts) else None
             row_out: list = list(values[:metric_offset])
@@ -219,6 +226,14 @@ def export_features(
                     r_mean, r_std = _rolling_stats(win)
                     row_out.append(r_mean)
                     row_out.append(r_std)
+                if ema_alpha is not None:
+                    if val is None:
+                        row_out.append(None)
+                    else:
+                        prev_ema = ema_state.get(col)
+                        cur_ema = float(val) if prev_ema is None else (ema_alpha * float(val) + (1.0 - ema_alpha) * prev_ema)
+                        ema_state[col] = cur_ema
+                        row_out.append(cur_ema)
                 if per_boot_zscore:
                     b_mean, b_std = boot_norm.get(boot, {}).get(col, (None, None))
                     if val is None or b_mean is None or b_std is None or b_std <= 0.0:
@@ -285,6 +300,8 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser.add_argument("--columns", nargs="+", help="métriques numériques à inclure")
     parser.add_argument("--exclude-columns", nargs="+", help="métriques numériques à exclure")
     parser.add_argument("--rolling", type=int, help="taille de fenêtre glissante (moyenne + écart-type)")
+    parser.add_argument("--ema-alpha", type=float,
+                        help="facteur de lissage EMA dans ]0, 1] (<col>_ema par boot)")
     parser.add_argument("--deltas", action="store_true", help="ajouter delta et vitesse par seconde")
     parser.add_argument("--per-boot-zscore", action="store_true",
                         help="ajouter la normalisation centrée-réduite par boot (<col>_z_boot)")
@@ -301,7 +318,7 @@ def main(argv: Sequence[str] | None = None) -> None:
                 args.db, target, fmt=args.format, boot_id=boot_id,
                 since=since, until=until, columns=args.columns,
                 exclude_columns=args.exclude_columns,
-                rolling=args.rolling, deltas=args.deltas,
+                rolling=args.rolling, ema_alpha=args.ema_alpha, deltas=args.deltas,
                 per_boot_zscore=args.per_boot_zscore,
                 decode_throttle=args.decode_throttle,
                 split_ratios=tuple(args.split_ratios) if args.split_ratios else None,

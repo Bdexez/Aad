@@ -116,6 +116,23 @@ class FeatureEngineeringTest(unittest.TestCase):
         self.assertAlmostEqual(rows[0]["temp_c_z_boot"], -1.0)
         self.assertAlmostEqual(rows[5]["temp_c_z_boot"], 1.0)
 
+    def test_ema_alpha_smooths_per_boot_and_preserves_nulls(self):
+        self.storage.insert_samples([
+            {"ts": 1000, "boot_id": "a", "temp_c": 40.0},
+            {"ts": 2000, "boot_id": "a", "temp_c": 60.0},
+            {"ts": 3000, "boot_id": "a", "temp_c": None},
+            {"ts": 1000, "boot_id": "b", "temp_c": 30.0},
+        ])
+        out = io.StringIO()
+        export_features(self.db, out, fmt="jsonl", columns=["temp_c"], ema_alpha=0.5)
+        rows = [json.loads(line) for line in out.getvalue().splitlines()]
+        self.assertAlmostEqual(rows[0]["temp_c_ema"], 40.0)
+        self.assertAlmostEqual(rows[1]["temp_c_ema"], 50.0)
+        self.assertIsNone(rows[2]["temp_c_ema"])
+        self.assertAlmostEqual(rows[3]["temp_c_ema"], 30.0)
+        with self.assertRaises(ValueError):
+            export_features(self.db, io.StringIO(), ema_alpha=0.0)
+
 
 if __name__ == "__main__":
     unittest.main()

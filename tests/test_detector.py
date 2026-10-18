@@ -250,6 +250,20 @@ class BaselineDetectorTest(unittest.TestCase):
             detector_module.main(["--db", str(self.db), "--baseline-label", "normal", "--tune-threshold"])
         self.assertEqual(exc.exception.code, 2)
 
+    def test_tuning_and_benchmark_honor_cli_column_exclusions(self):
+        self.seed_experiment()
+        args = [
+            "--db", str(self.db), "--baseline-label", "normal", "--since", "11000",
+            "--eval-label", "airflow_blocked", "--exclude-columns", "temp_c", "--json",
+        ]
+        with redirect_stdout(io.StringIO()) as out:
+            detector_module.main([*args, "--tune-threshold"])
+        self.assertEqual(json.loads(out.getvalue())["best"]["fn"], 4)
+
+        with redirect_stdout(io.StringIO()) as out:
+            detector_module.main([*args, "--benchmark"])
+        self.assertTrue(all(run["best_recall"] == 0.0 for run in json.loads(out.getvalue())["runs"]))
+
     def test_group_by_fits_separate_regime_baselines_and_persists_in_model(self):
         self.storage.ensure_columns(["is_gaming"])
         # Référence : repos (is_gaming=0) ≈ 45°C ± 1, jeu (is_gaming=1) ≈ 75°C ± 1

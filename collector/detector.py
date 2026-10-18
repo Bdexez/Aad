@@ -233,6 +233,29 @@ def _directional_mag(z: float, direction: str) -> float:
     return abs(z)
 
 
+def _select_columns(
+    numeric_names: list[str],
+    columns: Sequence[str] | None,
+    exclude_columns: Sequence[str] | None,
+) -> list[str]:
+    if columns is not None:
+        if exclude_columns is not None:
+            raise ValueError("--columns et --exclude-columns sont mutuellement exclusifs")
+        if not columns:
+            raise ValueError("aucune colonne sélectionnée")
+        unknown = set(columns) - set(numeric_names)
+        if unknown:
+            raise ValueError(f"métriques numériques introuvables: {', '.join(sorted(unknown))}")
+        if len(set(columns)) != len(columns):
+            raise ValueError("colonnes dupliquées")
+        return list(columns)
+    excluded = set(exclude_columns or ())
+    selected = [c for c in numeric_names if c not in excluded]
+    if not selected and excluded:
+        raise ValueError("toutes les colonnes numériques ont été exclues")
+    return selected
+
+
 def _f1_metrics(tp: int, fp: int, fn: int, tn: int) -> dict:
     precision = tp / (tp + fp) if (tp + fp) else None
     recall = tp / (tp + fn) if (tp + fn) else None
@@ -317,8 +340,6 @@ def detect_anomalies(
     label_name: str = "candidate_anomaly",
 ) -> dict:
     """Ajuste ou charge une référence robuste et détecte les épisodes anormaux."""
-    if columns is not None and exclude_columns is not None:
-        raise ValueError("--columns et --exclude-columns sont mutuellement exclusifs")
     if score_mode not in ("max", "rms"):
         raise ValueError("--score-mode doit valoir 'max' ou 'rms'")
     if direction not in ("both", "high", "low"):
@@ -363,18 +384,7 @@ def detect_anomalies(
         metrics, order_col = _numeric_metrics(conn)
         numeric_names = [name for name, _ in metrics]
         all_cols = {f[1] for f in conn.execute("PRAGMA table_info(samples)").fetchall()}
-        if columns is not None:
-            selected = list(columns)
-            if not selected:
-                raise ValueError("aucune colonne sélectionnée")
-            unknown = set(selected) - set(numeric_names)
-            if unknown:
-                raise ValueError(f"métriques numériques introuvables: {', '.join(sorted(unknown))}")
-        else:
-            excluded = set(exclude_columns or ())
-            selected = [c for c in numeric_names if c not in excluded]
-            if not selected and excluded:
-                raise ValueError("toutes les colonnes numériques ont été exclues")
+        selected = _select_columns(numeric_names, columns, exclude_columns)
 
         grouped_fitted: dict[str, dict[str, FeatureBaseline]] = {}
         if load_model is not None:
@@ -801,6 +811,7 @@ def tune_threshold(
     until: int | None = None,
     target_label: str | None = None,
     columns: Sequence[str] | None = None,
+    exclude_columns: Sequence[str] | None = None,
     control_for: str | None = None,
     group_by: str | None = None,
     score_mode: str = "max",
@@ -840,12 +851,7 @@ def tune_threshold(
         metrics, order_col = _numeric_metrics(conn)
         numeric_names = [name for name, _ in metrics]
         all_cols = {f[1] for f in conn.execute("PRAGMA table_info(samples)").fetchall()}
-        if columns is not None:
-            selected = list(columns)
-            if not selected or (set(selected) - set(numeric_names)):
-                raise ValueError("colonnes sélectionnées invalides")
-        else:
-            selected = numeric_names
+        selected = _select_columns(numeric_names, columns, exclude_columns)
 
         grouped_fitted: dict[str, dict[str, FeatureBaseline]] = {}
         if load_model is not None:
@@ -998,6 +1004,7 @@ def benchmark_configs(
     until: int | None = None,
     target_label: str | None = None,
     columns: Sequence[str] | None = None,
+    exclude_columns: Sequence[str] | None = None,
     control_for: str | None = None,
     group_by: str | None = None,
     direction: str = "both",
@@ -1029,6 +1036,7 @@ def benchmark_configs(
                 until=until,
                 target_label=target_label,
                 columns=columns,
+                exclude_columns=exclude_columns,
                 control_for=ctrl,
                 group_by=grp,
                 score_mode=mode,
@@ -1235,6 +1243,7 @@ def main(argv: Sequence[str] | None = None) -> None:
                 until=until,
                 target_label=args.target_label,
                 columns=args.columns,
+                exclude_columns=args.exclude_columns,
                 control_for=args.control_for,
                 group_by=args.group_by,
                 direction=args.direction,
@@ -1255,6 +1264,7 @@ def main(argv: Sequence[str] | None = None) -> None:
                 until=until,
                 target_label=args.target_label,
                 columns=args.columns,
+                exclude_columns=args.exclude_columns,
                 control_for=args.control_for,
                 group_by=args.group_by,
                 score_mode=args.score_mode,

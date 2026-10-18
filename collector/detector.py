@@ -653,10 +653,13 @@ def detect_anomalies(
 
         episode_eval = None
         if eval_label is not None:
+            # Une annotation compte seulement si la cible contient une mesure de sa fenêtre.
+            gt_scope = (target_where + " AND ") if target_where else " WHERE "
             gt_rows = conn.execute(
-                "SELECT id, ts_start, ts_end FROM labels WHERE label = ?"
-                " AND (ts_end IS NULL OR ts_start < ts_end) ORDER BY ts_start, id",
-                (eval_label,),
+                "SELECT gt.id, gt.ts_start, gt.ts_end FROM labels AS gt WHERE gt.label = ?"
+                f" AND EXISTS (SELECT 1 FROM samples AS s{gt_scope}gt.ts_start <= s.ts"
+                " AND (gt.ts_end IS NULL OR s.ts < gt.ts_end)) ORDER BY gt.ts_start, gt.id",
+                [eval_label, *target_params],
             ).fetchall()
             matched_gt: set[int] = set()
             matched_ep = 0

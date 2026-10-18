@@ -86,6 +86,26 @@ class BaselineDetectorTest(unittest.TestCase):
         self.assertEqual(events[0]["kind"], "thermal_trip")
         self.assertEqual(events[0]["ts"], 15500)
 
+    def test_episode_recall_counts_only_annotations_with_target_samples(self):
+        self.seed_experiment()
+        self.storage.insert_samples([
+            {"ts": 19500, "boot_id": "other", "temp_c": 85.0},
+            {"ts": 21500, "boot_id": "a", "temp_c": 85.0},
+            {"ts": 25500, "boot_id": "a", "temp_c": 85.0},
+        ])
+        for start, end in [(18500, 19000), (19000, 20000), (21000, 22000), (25000, 26000)]:
+            self.storage.end_label(end, self.storage.start_label(start, "airflow_blocked"))
+        self.storage.end_label(20500, self.storage.start_label(11000, "validation"))
+
+        result = detect_anomalies(
+            self.db, baseline_label="normal", boot_id="a", since=11000, until=24000,
+            target_label="validation", eval_label="airflow_blocked",
+        )
+
+        self.assertEqual(result["evaluation"]["gt_windows"], 1)
+        self.assertEqual(result["evaluation"]["matched_gt_windows"], 1)
+        self.assertEqual(result["evaluation"]["episode_recall"], 1.0)
+
     def test_boot_boundary_splits_episodes_and_std_fallback_works_when_mad_is_zero(self):
         # 5 zéros et 1 valeur à 1.0 -> median=0, mad=0, std>0 (repli sur std).
         self.storage.insert_samples([

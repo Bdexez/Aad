@@ -41,7 +41,7 @@ FLUSH_INTERVAL = 30.0
 MAX_BUFFER = 10_000
 MAX_EVENT_BUFFER = 10_000
 
-SCHEMA = pathlib.Path(__file__).resolve().parent.parent / "schema.sql"
+SCHEMA = pathlib.Path(__file__).resolve().with_name("schema.sql")
 
 
 def validate_seconds(value: float, option: str) -> None:

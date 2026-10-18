@@ -171,7 +171,7 @@ class CollectorTest(unittest.TestCase):
             timer.join()
         """)
         result = subprocess.run(
-            [sys.executable, "-c", code, str(self.db)], cwd=SCHEMA.parent,
+            [sys.executable, "-c", code, str(self.db)], cwd=SCHEMA.parent.parent,
             capture_output=True, text=True, timeout=5,
         )
         self.assertEqual(result.returncode, 0, result.stderr)

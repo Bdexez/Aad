@@ -18,3 +18,6 @@ aad = "collector.__main__:main"
 
 [tool.setuptools]
 packages = ["collector", "collector.readers"]
+
+[tool.setuptools.package-data]
+collector = ["schema.sql"]

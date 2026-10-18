@@ -12,6 +12,7 @@ import argparse
 from collections import deque
 from collections.abc import Sequence
 import csv
+from fractions import Fraction
 import json
 import math
 import pathlib
@@ -79,11 +80,10 @@ def export_features(
     if split_ratios is not None:
         if len(split_ratios) != 3 or any(not math.isfinite(r) or r < 0 for r in split_ratios):
             raise ValueError("--split-ratios attend 3 nombres finis >= 0 (train val test)")
-        ratio_sum = sum(split_ratios)
+        train_ratio, val_ratio, test_ratio = (Fraction(str(r)) for r in split_ratios)
+        ratio_sum = train_ratio + val_ratio + test_ratio
         if ratio_sum <= 0:
             raise ValueError("la somme de --split-ratios doit être > 0")
-        norm_train = split_ratios[0] / ratio_sum
-        norm_train_val = (split_ratios[0] + split_ratios[1]) / ratio_sum
     validate_time_range(since, until)
     where, params = sample_filter_sql(boot_id=boot_id, since=since, until=until, alias="s")
 
@@ -121,9 +121,20 @@ def export_features(
         key = f"s.{quote_identifier(primary[0])}"
         projection = ", ".join(f"s.{quote_identifier(c)}" for c in query_cols)
 
-        total_for_split = 0
+        train_end = val_end = math.inf
         if split_ratios is not None:
-            total_for_split = conn.execute("SELECT COUNT(*) FROM samples AS s" + where, params).fetchone()[0]
+            total = conn.execute("SELECT COUNT(*) FROM samples AS s" + where, params).fetchone()[0]
+
+            def cutoff(ratio: Fraction) -> int | float:
+                # Deux mesures au même instant restent dans la même partition.
+                boundary = conn.execute(
+                    f"SELECT s.ts FROM samples AS s{where} ORDER BY s.ts LIMIT 1 OFFSET ?",
+                    [*params, math.ceil(total * ratio / ratio_sum)],
+                ).fetchone()
+                return boundary[0] if boundary is not None else math.inf
+
+            train_end = cutoff(train_ratio)
+            val_end = cutoff(train_ratio + val_ratio)
 
         cursor = conn.execute(
             f"SELECT {key}, {projection}, l.id, l.ts_start, l.ts_end, l.label, l.notes"
@@ -164,7 +175,7 @@ def export_features(
         prev_vals: dict[str, float | None] = {}
         windows: dict[str, deque[float | None]] = {}
 
-        def emit_sample(index: int, values: tuple, labels: list[dict]) -> None:
+        def emit_sample(values: tuple, labels: list[dict]) -> None:
             nonlocal current_boot, prev_ts, prev_vals, windows
             boot = values[idx_boot]
             ts = values[idx_ts]
@@ -202,10 +213,9 @@ def export_features(
                 decoded = decode_throttle_mask(throttle_val)
                 row_out.extend(decoded[name] for name, _ in THROTTLE_FLAGS)
             if split_ratios is not None:
-                frac = index / total_for_split if total_for_split else 0.0
-                if frac < norm_train:
+                if ts < train_end:
                     row_out.append("train")
-                elif frac < norm_train_val:
+                elif ts < val_end:
                     row_out.append("val")
                 else:
                     row_out.append("test")
@@ -226,7 +236,7 @@ def export_features(
         for row in cursor:
             if row[0] != previous_pk:
                 if previous_pk is not None:
-                    emit_sample(count, sample_values, sample_labels)
+                    emit_sample(sample_values, sample_labels)
                     count += 1
                 previous_pk = row[0]
                 sample_values = row[1:width]
@@ -238,7 +248,7 @@ def export_features(
                     "ts_start": start, "ts_end": end,
                 })
         if previous_pk is not None:
-            emit_sample(count, sample_values, sample_labels)
+            emit_sample(sample_values, sample_labels)
             count += 1
         return count
 

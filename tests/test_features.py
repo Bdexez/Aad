@@ -98,6 +98,20 @@ class FeatureEngineeringTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             export_features(self.db, io.StringIO(), columns=["temp_c"], exclude_columns=["gpu_throttle_mask"])
 
+    def test_splits_follow_timestamps_across_boots_and_keep_ties_together(self):
+        self.storage.insert_samples([
+            {"ts": 1000, "boot_id": "z", "temp_c": 40.0},
+            {"ts": 2000, "boot_id": "z", "temp_c": 41.0},
+            {"ts": 2000, "boot_id": "a", "temp_c": 45.0},
+            {"ts": 3000, "boot_id": "a", "temp_c": 46.0},
+        ])
+        out = io.StringIO()
+        export_features(self.db, out, fmt="jsonl", columns=["temp_c"], split_ratios=(2, 1, 1))
+        rows = [json.loads(line) for line in out.getvalue().splitlines()]
+        self.assertEqual([(r["boot_id"], r["ts"], r["split"]) for r in rows], [
+            ("a", 2000, "val"), ("a", 3000, "test"), ("z", 1000, "train"), ("z", 2000, "val"),
+        ])
+
 
 if __name__ == "__main__":
     unittest.main()

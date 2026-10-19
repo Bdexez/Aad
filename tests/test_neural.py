@@ -1,0 +1,31 @@
+from importlib.util import find_spec
+import math
+import unittest
+
+from collector.neural import fit_autoencoder
+
+
+@unittest.skipUnless(find_spec("numpy"), "extra ml absent")
+class AutoencoderTest(unittest.TestCase):
+    def test_learns_sensor_relationship_and_separates_unseen_anomalies(self):
+        import numpy as np
+
+        train = [[50 + 10 * x, 800 + 900 * x, 80 + 20 * x] for x in np.linspace(-1, 1, 512)]
+        model = fit_autoencoder(train, hidden_size=1, seed=7)
+        clean = [[50 + 10 * x, 800 + 900 * x, 80 + 20 * x] for x in (-0.75, -0.5, 0, 0.5, 0.75)]
+        anomalies = [[temp + 12, rpm, power] for temp, rpm, power in clean]
+        clean_mse = (model.residuals(clean) ** 2).mean(axis=1)
+        anomaly_mse = (model.residuals(anomalies) ** 2).mean(axis=1)
+
+        self.assertLess(float(clean_mse.max()), 0.08)
+        self.assertGreater(float(anomaly_mse.min()), float(clean_mse.max()))
+        repeated = fit_autoencoder(train, hidden_size=1, seed=7)
+        np.testing.assert_array_equal(model.residuals(clean), repeated.residuals(clean))
+
+    def test_rejects_missing_values_constant_metrics_and_non_bottleneck(self):
+        with self.assertRaisesRegex(ValueError, "mesures complètes"):
+            fit_autoencoder([[0., 1.], [1., math.nan]], hidden_size=1)
+        with self.assertRaisesRegex(ValueError, "métriques constantes"):
+            fit_autoencoder([[0., 1.], [1., 1.]], hidden_size=1)
+        with self.assertRaisesRegex(ValueError, "--hidden-size"):
+            fit_autoencoder([[0., 1.], [1., 2.]], hidden_size=2)

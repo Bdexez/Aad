@@ -10,7 +10,7 @@ AAD collects Linux hardware telemetry, workload context and fault events into a 
 
 [Start collecting](#quick-start) · [Design](#design) · [Readers](#data-sources) · [Full reference](docs/REFERENCE.md)
 
-> **Current scope:** telemetry collection, fault classification and experiment labels are implemented. Training a learned anomaly detector is a later stage; this repository prepares the data for it.
+AAD supports a robust statistical detector and an experimental neural autoencoder for scoring labelled telemetry campaigns.
 
 ## What makes the data useful
 
@@ -125,6 +125,23 @@ python -m collector.detector --load-model baseline.json --inspect-model
 
 The detector fits a robust per-metric baseline (median/MAD with sample-std fallback, skipping constant sensors), optionally conditioned on a workload/context metric (`--control-for`) via linear-regression residuals so high temperatures under heavy load remain normal while elevated temperatures at idle are flagged. It streams target samples from a read-only snapshot, groups consecutive excursions (`--threshold`, `--min-samples`) into episodes annotated with top contributing sensors and nearby kernel/hardware events (`--event-margin-ms`), supports JSON model persistence (`--save-model`/`--load-model`), reports precision/recall/F1 against `--eval-label`, and calibrates optimal thresholds via `--tune-threshold`.
 
+## Neural anomaly detection
+
+Install the optional NumPy extra and select at least two numeric sensors that vary during normal operation. Use epoch millisecond boundaries from your campaign.
+
+```bash
+python -m pip install '.[ml]'
+aad autoencoder train --db data/metrics.db --normal-label normal \
+  --columns k10temp_tctl cpu_util cpu_freq_avg \
+  --train-until 1794300000000 --calibration-until 1794386400000 --output data/autoencoder.json
+aad autoencoder score --db data/metrics.db --model data/autoencoder.json \
+  --eval-label airflow_blocked --export-scores data/autoencoder-scores.csv
+```
+
+Training learns sensor relationships from complete, normal-labelled readings before `--train-until`. Calibration sets the threshold at the 99th percentile of the reconstruction errors on subsequent normal-labelled readings. Scoring starts at `--calibration-until` by default. The JSON summary reports scoring coverage, and the CSV lists each score and the sensor with the largest standardized reconstruction error. Incomplete readings have blank scores.
+
+For a comparison with the statistical detector, use the same test window, sensors and annotation. Check scoring coverage alongside F1 and precision-recall AUC. The autoencoder currently has synthetic validation, so detection quality on real campaigns remains to be measured.
+
 ## Feature engineering export
 
 Export ML-ready CSV/JSONL with per-boot streaming deltas, rates per second (`dX/dt`), rolling mean/std and decoded NVML throttle flags:
@@ -209,6 +226,7 @@ The suite exercises fake `/proc` and `/sys` trees, sensor discovery, counter wra
 | [`collector/html_report.py`](collector/html_report.py) | Standalone offline HTML campaign report with SVG sparklines |
 | [`collector/analyze.py`](collector/analyze.py) | Exploratory statistics, cadence, drift, outliers and label audits |
 | [`collector/detector.py`](collector/detector.py) | Zero-dependency explainable baseline anomaly detector |
+| [`collector/autoencoder.py`](collector/autoencoder.py) | Chronological model training, calibration and scoring with optional NumPy |
 | [`collector/backup.py`](collector/backup.py) | Consistent backup and read-only verification |
 | [`collector/retention.py`](collector/retention.py) | Safe database pruning with dry-run default |
 | [`collector/merge.py`](collector/merge.py) | Safe multi-database consolidation with schema union |

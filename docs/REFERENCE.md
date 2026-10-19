@@ -343,6 +343,28 @@ Models can be saved and reused via `--save-model` / `--load-model`. Passing
 `--eval-label` computes sample-level `tp`, `fp`, `fn`, `tn`, `precision`,
 `recall` and `f1`.
 
+### Neural autoencoder
+
+The optional `ml` extra supplies NumPy for `aad autoencoder`. The model
+standardizes each selected metric using training data and reconstructs the
+standardized vector through a dense `tanh` bottleneck and linear output.
+The score is the root mean square reconstruction error. A score strictly
+above the calibration threshold is marked anomalous.
+
+`train` uses complete rows carrying `--normal-label` in two disjoint windows.
+The training window ends at `--train-until`. The calibration window starts
+there and ends at `--calibration-until`. `--quantile` selects the empirical
+threshold from the calibration scores using the nearest rank, with `0.99` by
+default. `--sample-limit` caps each window's in-memory sample, and `--seed`
+controls uniform reservoir sampling and initialization. The versioned JSON
+model stores the selected metrics, parameters, training metadata and threshold.
+
+`score` defaults to measurements at or after the model's calibration cutoff.
+`--eval-label` computes precision, recall, F1, ROC-AUC and average precision
+on scored measurements. Rows with incomplete inputs have no score, and the
+summary counts them separately, including how many carry the evaluation label.
+See the [README command examples](../README.md#neural-anomaly-detection).
+
 ### Backing up during collection
 
 ```bash

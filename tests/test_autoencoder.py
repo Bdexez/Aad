@@ -1,0 +1,69 @@
+from importlib.util import find_spec
+import json
+import pathlib
+import tempfile
+import unittest
+
+from collector.autoencoder import load_model, save_model, train_detector
+from collector.main import SCHEMA
+from collector.storage import Storage
+
+
+@unittest.skipUnless(find_spec("numpy"), "extra ml absent")
+class NeuralDetectorTest(unittest.TestCase):
+    columns = ("temp_c", "fan_rpm", "watts")
+
+    @staticmethod
+    def sample(ts, load, *, temp_shift=0):
+        return {
+            "ts": ts, "boot_id": "boot", "temp_c": 50 + 10 * load + temp_shift,
+            "fan_rpm": 800 + 900 * load, "watts": 80 + 20 * load,
+        }
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root = pathlib.Path(temp.name)
+        self.db = root / "metrics.db"
+        self.model = root / "autoencoder.json"
+        with Storage(self.db, SCHEMA) as storage:
+            storage.ensure_columns(self.columns)
+            storage.insert_samples([
+                *[self.sample(t, (t % 128 - 64) / 64) for t in range(1, 513)],
+                *[self.sample(t, (t % 32 - 16) / 32) for t in range(600, 664)],
+                {"ts": 665, "boot_id": "boot", "temp_c": 23},
+                self.sample(850, 0.0, temp_shift=100),
+            ])
+            storage.end_label(700, storage.start_label(1, "normal"))
+
+    def train(self, **overrides):
+        params = dict(columns=self.columns, normal_label="normal", train_until=600, calibration_until=900)
+        return train_detector(self.db, **(params | overrides))
+
+    def test_training_uses_distinct_normal_windows_and_round_trips_validated_weights(self):
+        import numpy as np
+
+        model, training = self.train(sample_limit=300)
+        self.assertEqual(training["training"], {"complete": 512, "incomplete": 0, "used": 300})
+        self.assertEqual(training["calibration"], {"complete": 64, "incomplete": 1, "used": 64})
+        self.assertGreater(model.threshold, 0)
+        save_model(self.model, model, training)
+        with self.assertRaises(FileExistsError):
+            save_model(self.model, model, training)
+        loaded = load_model(self.model)
+        self.assertEqual(loaded.columns, self.columns)
+        self.assertEqual(loaded.threshold, model.threshold)
+        self.assertEqual(loaded.calibration_until, 900)
+        np.testing.assert_array_equal(loaded.network.encoder, model.network.encoder)
+
+        data = json.loads(self.model.read_text())
+        data["parameters"]["scale"][0] = 0
+        self.model.write_text(json.dumps(data))
+        with self.assertRaisesRegex(ValueError, "paramètres invalides"):
+            load_model(self.model)
+
+    def test_requires_an_ordered_nonempty_calibration_window(self):
+        with self.assertRaises(ValueError):
+            self.train(calibration_until=600)
+        with self.assertRaisesRegex(ValueError, "calibration complètes"):
+            self.train(train_until=800)

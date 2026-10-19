@@ -1,9 +1,13 @@
+from contextlib import redirect_stdout
+import csv
 from importlib.util import find_spec
+import io
 import json
 import pathlib
 import tempfile
 import unittest
 
+from collector.__main__ import main
 from collector.autoencoder import load_model, save_model, train_detector
 from collector.main import SCHEMA
 from collector.storage import Storage
@@ -67,3 +71,34 @@ class NeuralDetectorTest(unittest.TestCase):
             self.train(calibration_until=600)
         with self.assertRaisesRegex(ValueError, "calibration complètes"):
             self.train(train_until=800)
+
+    def test_cli_scores_held_out_data_and_reports_incomplete_positive_samples(self):
+        with Storage(self.db, SCHEMA) as storage:
+            storage.insert_samples([
+                self.sample(900, 0.125),
+                self.sample(901, 0.125, temp_shift=15),
+                {"ts": 902, "boot_id": "boot", "temp_c": 69},
+            ])
+            storage.end_label(903, storage.start_label(901, "cooling_failure"))
+        args = ["autoencoder", "train", "--db", str(self.db), "--columns", *self.columns]
+        with redirect_stdout(io.StringIO()) as out:
+            main([*args, "--train-until", "600", "--calibration-until", "900", "--output", str(self.model)])
+        self.assertEqual(json.loads(out.getvalue())["calibration"]["used"], 64)
+
+        scores = self.model.with_suffix(".csv")
+        with redirect_stdout(io.StringIO()) as out:
+            main([
+                "autoencoder", "score", "--db", str(self.db), "--model", str(self.model),
+                "--eval-label", "cooling_failure", "--export-scores", str(scores),
+            ])
+        summary = json.loads(out.getvalue())
+        self.assertEqual(summary["target"]["since"], 900)
+        self.assertEqual((summary["samples"], summary["scored_samples"], summary["unscored_samples"]), (3, 2, 1))
+        self.assertEqual(summary["anomalous_samples"], 1)
+        self.assertEqual(summary["evaluation"]["unscored_positives"], 1)
+        self.assertEqual(summary["evaluation"]["f1"], 1.0)
+        with scores.open(newline="") as stream:
+            records = list(csv.DictReader(stream))
+        self.assertEqual([r["ts"] for r in records], ["900", "901", "902"])
+        self.assertEqual(records[1]["top_sensor"], "temp_c")
+        self.assertEqual(records[2]["reconstruction_rmse"], "")

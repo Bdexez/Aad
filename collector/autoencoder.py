@@ -1,18 +1,23 @@
-"""Entraînement et calibration chronologiques d'un autoencodeur sur SQLite."""
+"""Entraînement, calibration et scoring chronologiques d'un autoencodeur sur SQLite."""
 
 from __future__ import annotations
 
+import argparse
 from collections.abc import Sequence
+from contextlib import nullcontext
+import csv
 from dataclasses import dataclass, fields
 import json
 import math
 import pathlib
 import random
 import sqlite3
+import sys
+from typing import TextIO
 
 from .analysis_core import _numeric_metrics
-from .database import read_snapshot, validate_time_range
-from .detector import _scoped_where, _select_columns
+from .database import read_snapshot, resolve_boot_id, sample_filter_sql, validate_time_range
+from .detector import _f1_metrics, _label_exists_clause, _roc_pr_auc, _scoped_where, _select_columns
 from .export import _output
 from .neural import Autoencoder, _numpy, fit_autoencoder
 from .storage import quote_identifier
@@ -181,3 +186,151 @@ def load_model(path: str | pathlib.Path) -> NeuralDetector:
     ):
         raise ValueError("paramètres invalides dans le modèle d'autoencodeur")
     return NeuralDetector(tuple(columns), Autoencoder(**arrays), float(threshold), calibration_until)
+
+
+def score_detector(
+    db: str | pathlib.Path,
+    detector: NeuralDetector,
+    *,
+    boot_id: str | None = None,
+    since: int | None = None,
+    until: int | None = None,
+    eval_label: str | None = None,
+    csv_target: TextIO | None = None,
+) -> dict:
+    """Score les mesures complètes et compte séparément celles qui sont incomplètes."""
+    if since is None:
+        since = detector.calibration_until
+    validate_time_range(since, until)
+    if eval_label is not None:
+        eval_label = eval_label.strip()
+        if not eval_label:
+            raise ValueError("--eval-label ne peut pas être vide")
+    where, params = sample_filter_sql(boot_id=boot_id, since=since, until=until, alias="s")
+    eval_sql, eval_params = ("0", []) if eval_label is None else _label_exists_clause(eval_label)
+
+    writer = csv.writer(csv_target, lineterminator="\n") if csv_target is not None else None
+    if writer is not None:
+        writer.writerow(["ts", "boot_id", "sample_id", "reconstruction_rmse", "top_sensor", "anomalous", "eval_positive"])
+
+    total = complete = anomalous = missed_positive = 0
+    tp = fp = fn = tn = 0
+    eval_scores: list[tuple[float, bool]] = []
+    with read_snapshot(db) as conn:
+        metrics, order_column = _numeric_metrics(conn)
+        _select_columns([name for name, _ in metrics], detector.columns, None)
+        projection = ", ".join(f"s.{quote_identifier(column)}" for column in detector.columns)
+        sample_id_sql = "s.sample_id" if order_column == "sample_id" else "NULL"
+        cursor = conn.execute(
+            f"SELECT s.ts, s.boot_id, {sample_id_sql} AS score_sample_id, ({eval_sql}), {projection}"
+            f" FROM samples AS s{where} ORDER BY s.ts, score_sample_id",
+            [*eval_params, *params],
+        )
+        while rows := cursor.fetchmany(512):
+            complete_rows = [_is_complete(row[4:]) for row in rows]
+            values = [row[4:] for row, valid in zip(rows, complete_rows) if valid]
+            if values:
+                residuals = abs(detector.network.residuals(values))
+                scores = iter(zip(_root_mean_square(residuals), residuals.argmax(axis=1)))
+            for row, valid in zip(rows, complete_rows):
+                ts, boot, sample_id, positive = row[:4]
+                total += 1
+                score = sensor = prediction = None
+                if valid:
+                    raw_score, sensor_index = next(scores)
+                    score = float(raw_score)
+                    sensor = detector.columns[sensor_index]
+                    prediction = int(score > detector.threshold)
+                    complete += 1
+                    anomalous += prediction
+                    if eval_label is not None:
+                        eval_scores.append((score, bool(positive)))
+                        if positive:
+                            tp += prediction
+                            fn += 1 - prediction
+                        else:
+                            fp += prediction
+                            tn += 1 - prediction
+                else:
+                    missed_positive += positive
+                if writer is not None:
+                    writer.writerow([ts, boot, sample_id, score, sensor, prediction, positive if eval_label else None])
+
+    result = {
+        "columns": list(detector.columns),
+        "threshold": detector.threshold,
+        "target": {"boot_id": boot_id, "since": since, "until": until},
+        "samples": total,
+        "scored_samples": complete,
+        "unscored_samples": total - complete,
+        "anomalous_samples": anomalous,
+    }
+    if eval_label is not None:
+        roc_auc, pr_auc = _roc_pr_auc(eval_scores)
+        result["evaluation"] = {
+            "label": eval_label,
+            "unscored_positives": missed_positive,
+            **_f1_metrics(tp, fp, fn, tn),
+            "roc_auc": roc_auc,
+            "pr_auc": pr_auc,
+        }
+    return result
+
+
+def main(argv: Sequence[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(description="Modèle neuronal de reconstruction des mesures AAD")
+    commands = parser.add_subparsers(dest="command", required=True)
+    train = commands.add_parser("train", help="entraîner et calibrer sur des fenêtres normales distinctes")
+    score = commands.add_parser("score", help="établir les scores et évaluer un modèle enregistré")
+    for sub in (train, score):
+        sub.add_argument("--db", default="data/metrics.db", help="base SQLite en lecture seule")
+        boot = sub.add_mutually_exclusive_group()
+        boot.add_argument("--boot", dest="boot_id", help="limiter à un boot_id")
+        boot.add_argument("--latest-boot", action="store_true", help="limiter au boot le plus récent")
+
+    train.add_argument("--columns", nargs="+", required=True, help="métriques numériques à apprendre")
+    train.add_argument("--normal-label", default="normal", help="label des mesures normales (défaut : normal)")
+    train.add_argument("--train-since", type=int, help="début inclusif de l'entraînement en epoch ms")
+    train.add_argument("--train-until", type=int, required=True, help="début inclusif de la calibration en epoch ms")
+    train.add_argument("--calibration-until", type=int, required=True, help="fin exclusive de la calibration en epoch ms")
+    train.add_argument("--hidden-size", type=int, help="largeur du goulot (défaut : moitié du nombre de métriques)")
+    train.add_argument("--epochs", type=int, default=80, help="nombre d'époques (défaut : 80)")
+    train.add_argument("--quantile", type=float, default=0.99, help="quantile de calibration (défaut : 0.99)")
+    train.add_argument("--sample-limit", type=int, default=10_000, help="mesures conservées par fenêtre (défaut : 10000)")
+    train.add_argument("--seed", type=int, default=0, help="graine pour l'échantillonnage et l'entraînement")
+    train.add_argument("--output", required=True, help="nouveau fichier modèle JSON, ou - pour stdout")
+
+    score.add_argument("--model", type=pathlib.Path, required=True, help="fichier modèle JSON")
+    score.add_argument("--since", type=int, help="début inclusif en epoch ms (défaut : fin de calibration)")
+    score.add_argument("--until", type=int, help="fin exclusive en epoch ms")
+    score.add_argument("--eval-label", help="label positif pour comparer scores et annotations")
+    score.add_argument("--export-scores", help="nouveau fichier CSV, ou - pour stdout")
+
+    args = parser.parse_args(argv)
+    try:
+        boot_id = resolve_boot_id(args.db, boot_id=args.boot_id, latest_boot=args.latest_boot)
+        if args.command == "train":
+            detector, training = train_detector(
+                args.db, columns=args.columns, normal_label=args.normal_label, boot_id=boot_id,
+                train_since=args.train_since, train_until=args.train_until, calibration_until=args.calibration_until,
+                hidden_size=args.hidden_size, epochs=args.epochs, quantile=args.quantile,
+                sample_limit=args.sample_limit, seed=args.seed,
+            )
+            save_model(args.output, detector, training)
+            result = {"model": args.output, "threshold": detector.threshold, **training}
+            stream = sys.stderr if args.output == "-" else sys.stdout
+        else:
+            detector = load_model(args.model)
+            with _output(args.export_scores) if args.export_scores is not None else nullcontext() as target:
+                result = score_detector(
+                    args.db, detector, boot_id=boot_id, since=args.since, until=args.until,
+                    eval_label=args.eval_label, csv_target=target,
+                )
+            stream = sys.stderr if args.export_scores == "-" else sys.stdout
+    except (ValueError, OSError, sqlite3.Error, ArithmeticError) as exc:
+        parser.error(str(exc))
+    print(json.dumps(result, ensure_ascii=False, allow_nan=False, indent=2), file=stream)
+
+
+if __name__ == "__main__":
+    main()

@@ -8,6 +8,7 @@ import sys
 
 from . import (
     analyze,
+    autoencoder,
     backup,
     detector,
     export,
@@ -31,6 +32,7 @@ COMMANDS: dict[str, tuple[str, object]] = {
     "html-report": ("générer un rapport HTML autonome avec sparklines SVG", html_report.main),
     "analyze": ("analyse exploratoire (cadence, stats, corrélations, dérive)", analyze.main),
     "detect": ("détecteur statistique d'anomalies et calibration", detector.main),
+    "autoencoder": ("entraîner et évaluer un détecteur neuronal", autoencoder.main),
     "export": ("exporter mesures (CSV/JSONL/downsampled) ou événements", export.main),
     "features": ("exporter des features temporelles dérivées pour le ML", features.main),
     "backup": ("sauvegarder ou vérifier une base SQLite active", backup.main),

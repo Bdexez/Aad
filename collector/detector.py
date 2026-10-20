@@ -268,42 +268,33 @@ def _f1_metrics(tp: int, fp: int, fn: int, tn: int) -> dict:
 
 
 def _roc_pr_auc(scored: Sequence[tuple[float, bool]]) -> tuple[float | None, float | None]:
-    """Calcule ROC-AUC (avec rangs moyens sur ex-aequo) et PR-AUC (Average Precision)."""
+    """Calcule ROC-AUC et average precision en groupant les scores ex æquo."""
     n_pos = sum(1 for _, pos in scored if pos)
     n_neg = len(scored) - n_pos
     if n_pos == 0 or n_neg == 0:
         return None, None
 
-    # ROC-AUC via statistique de Mann-Whitney U (gère exactement les ex-aequo)
-    asc = sorted(scored, key=lambda item: item[0])
-    rank_sum_pos = 0.0
-    i = 0
-    n = len(asc)
-    while i < n:
-        j = i + 1
-        while j < n and asc[j][0] == asc[i][0]:
-            j += 1
-        avg_rank = (i + 1 + j) / 2.0
-        pos_in_tie = sum(1 for k in range(i, j) if asc[k][1])
-        rank_sum_pos += pos_in_tie * avg_rank
-        i = j
-    roc_auc = (rank_sum_pos - n_pos * (n_pos + 1) / 2.0) / (n_pos * n_neg)
-
-    # PR-AUC (Average Precision) en triant par score décroissant (groupé par ex-aequo)
-    desc = sorted(scored, key=lambda item: -item[0])
+    desc = sorted(scored, key=lambda item: item[0], reverse=True)
+    n = len(desc)
     tp_cum = 0
+    twice_concordant = 0
     ap_sum = 0.0
     i = 0
     while i < n:
         j = i + 1
+        pos_in_tie = int(desc[i][1])
         while j < n and desc[j][0] == desc[i][0]:
+            pos_in_tie += desc[j][1]
             j += 1
-        pos_in_tie = sum(1 for k in range(i, j) if desc[k][1])
         if pos_in_tie:
             tp_cum += pos_in_tie
-            precision_at_j = tp_cum / j
-            ap_sum += precision_at_j * pos_in_tie
+            ap_sum += (tp_cum / j) * pos_in_tie
+            # Chaque positif devance les négatifs restants et compte pour moitié face aux ex æquo.
+            neg_remaining = n_neg - (j - tp_cum)
+            neg_tied = j - i - pos_in_tie
+            twice_concordant += pos_in_tie * (2 * neg_remaining + neg_tied)
         i = j
+    roc_auc = twice_concordant / (2 * n_pos * n_neg)
     pr_auc = ap_sum / n_pos
     return max(0.0, min(1.0, roc_auc)), max(0.0, min(1.0, pr_auc))
 

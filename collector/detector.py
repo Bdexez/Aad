@@ -259,10 +259,8 @@ def _select_columns(
 def _f1_metrics(tp: int, fp: int, fn: int, tn: int) -> dict:
     precision = tp / (tp + fp) if (tp + fp) else None
     recall = tp / (tp + fn) if (tp + fn) else None
-    if precision is not None and recall is not None and (precision + recall) > 0:
-        f1 = 2 * precision * recall / (precision + recall)
-    else:
-        f1 = None
+    f1_denominator = 2 * tp + fp + fn
+    f1 = 2 * tp / f1_denominator if f1_denominator else None
     return {
         "tp": tp, "fp": fp, "fn": fn, "tn": tn,
         "precision": precision, "recall": recall, "f1": f1,
@@ -683,11 +681,9 @@ def detect_anomalies(
                     matched_ep += 1
             ep_prec = matched_ep / len(episodes) if episodes else None
             ep_rec = len(matched_gt) / len(gt_rows) if gt_rows else None
-            ep_f1 = (
-                2 * ep_prec * ep_rec / (ep_prec + ep_rec)
-                if ep_prec is not None and ep_rec is not None and (ep_prec + ep_rec) > 0
-                else None
-            )
+            ep_f1 = 0.0 if episodes or gt_rows else None
+            if matched_ep:
+                ep_f1 = 2 * ep_prec * ep_rec / (ep_prec + ep_rec)
             episode_eval = {
                 "gt_windows": len(gt_rows),
                 "detected_episodes": len(episodes),

@@ -106,6 +106,21 @@ class BaselineDetectorTest(unittest.TestCase):
         self.assertEqual(result["evaluation"]["matched_gt_windows"], 1)
         self.assertEqual(result["evaluation"]["episode_recall"], 1.0)
 
+    def test_f1_is_zero_for_missed_anomalies_and_undefined_without_positives(self):
+        self.seed_experiment()
+        result = detect_anomalies(
+            self.db, baseline_label="normal", since=11000, eval_label="airflow_blocked", threshold=100,
+        )["evaluation"]
+        self.assertEqual(result["fn"], 4)
+        self.assertEqual(result["f1"], 0.0)
+        self.assertEqual(result["episode_f1"], 0.0)
+
+        result = detect_anomalies(
+            self.db, baseline_label="normal", until=11000, eval_label="airflow_blocked", threshold=100,
+        )["evaluation"]
+        self.assertIsNone(result["f1"])
+        self.assertIsNone(result["episode_f1"])
+
     def test_boot_boundary_splits_episodes_and_std_fallback_works_when_mad_is_zero(self):
         # 5 zéros et 1 valeur à 1.0 -> median=0, mad=0, std>0 (repli sur std).
         self.storage.insert_samples([

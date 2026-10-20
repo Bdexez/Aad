@@ -7,6 +7,7 @@ import pathlib
 import sqlite3
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from collector import merge as merge_module
 from collector.backup import verify_database
@@ -67,6 +68,21 @@ class MergeDatabasesTest(unittest.TestCase):
         dest.write_bytes(b"existing")
         with self.assertRaises(FileExistsError):
             merge_databases([self.db1, self.db2], dest)
+
+    def test_schema_and_rows_come_from_the_same_snapshot_when_source_changes(self):
+        ensure_columns = Storage.ensure_columns
+
+        def add_sensor_during_merge(target, fields, types):
+            with Storage(self.db2, SCHEMA) as active:
+                ensure_columns(active, ["new_sensor"])
+                active.insert_samples([{"ts": 6000, "boot_id": "b2", "new_sensor": 70.0}])
+            ensure_columns(target, fields, types)
+
+        with patch.object(Storage, "ensure_columns", add_sensor_during_merge):
+            result = merge_databases([self.db1, self.db2], self.root / "merged.db")
+        self.assertEqual(result["samples"], 2)
+        self.assertEqual(result["columns"], ["fan_rpm", "note", "temp_c"])
+        self.assertEqual(verify_database(self.db2)["counts"]["samples"], 2)
 
     def test_cli_json_and_validation(self):
         dest = self.root / "cli_merged.db"

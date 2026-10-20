@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Sequence
+from contextlib import ExitStack
 import json
 import pathlib
 import sqlite3
@@ -38,11 +39,14 @@ def merge_databases(
     if dest.exists():
         raise FileExistsError(f"la destination existe déjà: {dest}")
 
-    # Passe 1 : découvrir et valider l'union des schémas sur toutes les sources.
     col_types: dict[str, str] = {}
-    for path in src_paths:
-        with read_snapshot(path) as conn:
+    with ExitStack() as snapshots:
+        source_tables = []
+        # Garde chaque snapshot ouvert entre la découverte et la copie des données.
+        for path in src_paths:
+            conn = snapshots.enter_context(read_snapshot(path))
             fields = conn.execute("PRAGMA table_info(samples)").fetchall()
+            source_tables.append((conn, [field[1] for field in fields]))
             names = {f[1] for f in fields}
             if not {"ts", "boot_id"} <= names:
                 raise ValueError(f"{path}: table samples incompatible")
@@ -59,22 +63,21 @@ def merge_databases(
                     )
                 col_types[name] = ctype
 
-    # Créer la destination atomiquement (nettoyée si échec)
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    dest.open("xb").close()
-    total_boots = 0
-    total_samples = 0
-    events_inserted = 0
-    events_skipped = 0
-    labels_inserted = 0
-    labels_skipped = 0
-    try:
-        with Storage(dest, schema) as target:
-            ordered_cols = sorted(col_types)
-            target.ensure_columns(ordered_cols, col_types)
+        # Créer la destination atomiquement (nettoyée si échec)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.open("xb").close()
+        total_boots = 0
+        total_samples = 0
+        events_inserted = 0
+        events_skipped = 0
+        labels_inserted = 0
+        labels_skipped = 0
+        try:
+            with Storage(dest, schema) as target:
+                ordered_cols = sorted(col_types)
+                target.ensure_columns(ordered_cols, col_types)
 
-            for path in src_paths:
-                with read_snapshot(path) as conn:
+                for conn, source_columns in source_tables:
                     # 1. boots
                     if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='boots'").fetchone():
                         for boot_id, ts_first, kernel, notes in conn.execute(
@@ -88,14 +91,9 @@ def merge_databases(
                             total_boots += cur.rowcount
 
                     # 2. samples (par lots pour rester borné en RAM)
-                    src_cols = [
-                        f[1] for f in conn.execute("PRAGMA table_info(samples)").fetchall()
-                        if f[1] != "sample_id"
-                    ]
+                    src_cols = [name for name in source_columns if name != "sample_id"]
                     proj = ", ".join(quote_identifier(c) for c in src_cols)
-                    order_col = "sample_id" if any(
-                        f[1] == "sample_id" for f in conn.execute("PRAGMA table_info(samples)").fetchall()
-                    ) else "ts"
+                    order_col = "sample_id" if "sample_id" in source_columns else "ts"
                     cursor = conn.execute(
                         f"SELECT {proj} FROM samples ORDER BY {quote_identifier(order_col)}"
                     )
@@ -131,11 +129,11 @@ def merge_databases(
                         ins, skp = target.import_labels(entries)
                         labels_inserted += ins
                         labels_skipped += skp
-    except BaseException:
-        dest.unlink(missing_ok=True)
-        for suffix in ("-wal", "-shm"):
-            dest.with_name(dest.name + suffix).unlink(missing_ok=True)
-        raise
+        except BaseException:
+            dest.unlink(missing_ok=True)
+            for suffix in ("-wal", "-shm"):
+                dest.with_name(dest.name + suffix).unlink(missing_ok=True)
+            raise
 
     return {
         "destination": str(dest),

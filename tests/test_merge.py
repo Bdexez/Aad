@@ -73,12 +73,11 @@ class MergeDatabasesTest(unittest.TestCase):
         ensure_columns = Storage.ensure_columns
 
         def add_sensor_during_merge(target, fields, types):
-            with Storage(self.db2, SCHEMA) as active:
-                ensure_columns(active, ["new_sensor"])
-                active.insert_samples([{"ts": 6000, "boot_id": "b2", "new_sensor": 70.0}])
+            ensure_columns(active, ["new_sensor"])
+            active.insert_samples([{"ts": 6000, "boot_id": "b2", "new_sensor": 70.0}])
             ensure_columns(target, fields, types)
 
-        with patch.object(Storage, "ensure_columns", add_sensor_during_merge):
+        with Storage(self.db2, SCHEMA) as active, patch.object(Storage, "ensure_columns", add_sensor_during_merge):
             result = merge_databases([self.db1, self.db2], self.root / "merged.db")
         self.assertEqual(result["samples"], 2)
         self.assertEqual(result["columns"], ["fan_rpm", "note", "temp_c"])

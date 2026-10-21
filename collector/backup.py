@@ -24,6 +24,14 @@ _EXPECTED_INDEXES = (
 )
 
 
+def _sidecar_size(path: pathlib.Path, suffix: str) -> int:
+    try:
+        return path.with_name(path.name + suffix).stat().st_size
+    except FileNotFoundError:
+        # Le dernier writer peut retirer les fichiers auxiliaires à sa fermeture.
+        return 0
+
+
 def verify_database(db: str | pathlib.Path) -> dict:
     """Vérifie l'intégrité et le schéma d'une base SQLite en lecture seule."""
     path = pathlib.Path(db)
@@ -50,10 +58,8 @@ def verify_database(db: str | pathlib.Path) -> dict:
         }
         journal_mode = conn.execute("PRAGMA journal_mode").fetchone()[0]
     db_bytes = path.stat().st_size
-    wal_path = path.with_name(path.name + "-wal")
-    shm_path = path.with_name(path.name + "-shm")
-    wal_bytes = wal_path.stat().st_size if wal_path.exists() else 0
-    shm_bytes = shm_path.stat().st_size if shm_path.exists() else 0
+    wal_bytes = _sidecar_size(path, "-wal")
+    shm_bytes = _sidecar_size(path, "-shm")
     total_bytes = db_bytes + wal_bytes + shm_bytes
     n_samples = counts.get("samples", 0)
     return {

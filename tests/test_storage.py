@@ -133,6 +133,37 @@ class StorageTest(unittest.TestCase):
             [(1, "boot", 42.5)],
         )
 
+    def test_competing_event_migration_reuses_the_dedup_column(self):
+        path = self.db.with_name("legacy-events.db")
+        connect = sqlite3.connect
+        with connect(path) as old:
+            old.execute(
+                "CREATE TABLE events (id INTEGER PRIMARY KEY, ts INTEGER NOT NULL,"
+                " source TEXT NOT NULL, kind TEXT NOT NULL, severity TEXT, message TEXT)"
+            )
+        old.close()
+
+        class RacingConnection(sqlite3.Connection):
+            raced = False
+
+            def execute(self, sql, *args, **kwargs):
+                if sql in ("BEGIN IMMEDIATE", "ALTER TABLE events ADD COLUMN dedup TEXT") and not self.raced:
+                    self.raced = True
+                    competing = connect(path, isolation_level=None)
+                    try:
+                        competing.execute("ALTER TABLE events ADD COLUMN dedup TEXT")
+                    finally:
+                        competing.close()
+                return super().execute(sql, *args, **kwargs)
+
+        connection = connect(path, factory=RacingConnection, isolation_level=None)
+        with mock.patch("collector.storage.sqlite3.connect", return_value=connection):
+            migrated = Storage(path, SCHEMA)
+        self.addCleanup(migrated.close)
+        self.assertTrue(connection.raced)
+        self.assertTrue(migrated.add_event(1, "kmsg", "mce", dedup="boot:1"))
+        self.assertFalse(migrated.add_event(1, "kmsg", "mce", dedup="boot:1"))
+
     def test_same_timestamp_keeps_all_samples_in_and_across_boots(self):
         self.storage.ensure_columns(["value"])
         rows = [

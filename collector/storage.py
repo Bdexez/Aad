@@ -23,6 +23,7 @@ log = logging.getLogger(__name__)
 IDENTIFIER_RE = re.compile(r"[a-z_][a-z0-9_]{0,62}")
 
 COLUMN_TYPES = frozenset({"REAL", "INTEGER", "TEXT"})
+_EVENT_DEDUP_INDEX = "CREATE UNIQUE INDEX IF NOT EXISTS idx_events_dedup ON events(dedup) WHERE dedup IS NOT NULL"
 
 
 def check_identifier(name: str) -> str:
@@ -65,13 +66,24 @@ class Storage:
         columns = {r[1] for r in self.conn.execute("PRAGMA table_info(events)")}
         if not columns:
             return
-        if "dedup" not in columns:
-            self.conn.execute("ALTER TABLE events ADD COLUMN dedup TEXT")
+        if "dedup" in columns:
+            self.conn.execute(_EVENT_DEDUP_INDEX)
+            return
+
+        self.conn.execute("BEGIN IMMEDIATE")
+        try:
+            columns = {r[1] for r in self.conn.execute("PRAGMA table_info(events)")}
+            added = "dedup" not in columns
+            if added:
+                self.conn.execute("ALTER TABLE events ADD COLUMN dedup TEXT")
+            self.conn.execute(_EVENT_DEDUP_INDEX)
+            self.conn.execute("COMMIT")
+        except BaseException:
+            if self.conn.in_transaction:
+                self.conn.execute("ROLLBACK")
+            raise
+        if added:
             log.info("migration: events.dedup ajoutée")
-        self.conn.execute(
-            "CREATE UNIQUE INDEX IF NOT EXISTS idx_events_dedup"
-            " ON events(dedup) WHERE dedup IS NOT NULL"
-        )
 
     def _migrate_samples(self) -> None:
         """Sépare l'identité d'un sample de l'horloge murale, atomiquement.

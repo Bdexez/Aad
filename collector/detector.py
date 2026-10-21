@@ -240,6 +240,41 @@ def _starts_segment(previous: tuple[str, int] | None, boot: str, ts: int, max_ga
     return elapsed < 0 or (max_gap_ms is not None and elapsed > max_gap_ms)
 
 
+def _score_sample(
+    fitted: Sequence[FeatureBaseline],
+    values: tuple,
+    *,
+    active_group: dict[str, FeatureBaseline] | None,
+    control_value: float | None,
+    direction: str,
+    contributions: list[tuple[str, float, float, float, float]] | None = None,
+) -> tuple[float, float, str] | None:
+    max_abs = sq_sum = 0.0
+    top_sensor = ""
+    n_obs = 0
+    for base_fb, value in zip(fitted, values):
+        if value is None:
+            continue
+        fb = active_group.get(base_fb.column, base_fb) if active_group is not None else base_fb
+        expected = fb.center
+        if fb.intercept is not None:
+            if control_value is None:
+                continue
+            expected += fb.intercept + fb.slope * control_value
+        z = (value - expected) / fb.scale
+        magnitude = _directional_mag(z, direction)
+        if magnitude > max_abs:
+            max_abs = magnitude
+            top_sensor = fb.column
+        sq_sum += magnitude * magnitude
+        n_obs += 1
+        if contributions is not None:
+            contributions.append((fb.column, magnitude, z, value, expected))
+    if not n_obs:
+        return None
+    return max_abs, math.sqrt(sq_sum / n_obs), top_sensor
+
+
 def _select_columns(
     numeric_names: list[str],
     columns: Sequence[str] | None,
@@ -560,49 +595,30 @@ def detect_anomalies(
                 previous = boot, ts
 
                 active_group = grouped_fitted.get(str(grp_val)) if (has_group and grp_val is not None) else None
-                max_abs = 0.0
-                top_sensor = ""
-                sq_sum = 0.0
-                n_obs = 0
-                z_obs: list[tuple[FeatureBaseline, float, float, float]] = []
-                for base_fb, val in zip(fitted, values):
-                    if val is None:
-                        continue
-                    fb = active_group.get(base_fb.column, base_fb) if active_group is not None else base_fb
-                    if fb.intercept is not None:
-                        if ctrl_val is None:
-                            continue
-                        expected = fb.intercept + fb.slope * ctrl_val + fb.center
-                    else:
-                        expected = fb.center
-                    z = (val - expected) / fb.scale
-                    az = _directional_mag(z, direction)
-                    if az > max_abs:
-                        max_abs = az
-                        top_sensor = fb.column
-                    sq_sum += az * az
-                    n_obs += 1
-                    z_obs.append((fb, z, val, expected))
-
-                if n_obs > 0:
-                    rms_z = math.sqrt(sq_sum / n_obs)
+                z_obs: list[tuple[str, float, float, float, float]] = []
+                sample = _score_sample(
+                    fitted, values, active_group=active_group, control_value=ctrl_val,
+                    direction=direction, contributions=z_obs,
+                )
+                if sample is not None:
+                    max_abs, rms_z, top_sensor = sample
                     raw_score = rms_z if score_mode == "rms" else max_abs
                     smooth_window.append(raw_score)
                     sample_score = sum(smooth_window) / len(smooth_window)
                     if eval_label is not None:
                         eval_scores.append((sample_score, is_pos))
                 else:
-                    rms_z = 0.0
-                    sample_score = 0.0
+                    max_abs = rms_z = sample_score = 0.0
+                    top_sensor = ""
 
-                exceeds = n_obs > 0 and sample_score >= threshold
+                exceeds = sample is not None and sample_score >= threshold
                 if scores_writer is not None:
                     scores_writer.writerow([
                         ts,
                         boot,
-                        f"{sample_score:.6f}" if n_obs > 0 else "",
-                        f"{max_abs:.6f}" if n_obs > 0 else "",
-                        f"{rms_z:.6f}" if n_obs > 0 else "",
+                        f"{sample_score:.6f}" if sample is not None else "",
+                        f"{max_abs:.6f}" if sample is not None else "",
+                        f"{rms_z:.6f}" if sample is not None else "",
                         top_sensor,
                         int(exceeds),
                     ])
@@ -618,11 +634,10 @@ def detect_anomalies(
                     run_rms_sum += rms_z
                     if is_pos:
                         run_eval_pos += 1
-                    for fb, z, val, expected in z_obs:
-                        az = _directional_mag(z, direction)
-                        prev = run_contrib.get(fb.column)
-                        if prev is None or az > prev[0]:
-                            run_contrib[fb.column] = (az, z, val, expected)
+                    for column, magnitude, z, val, expected in z_obs:
+                        prev = run_contrib.get(column)
+                        if prev is None or magnitude > prev[0]:
+                            run_contrib[column] = (magnitude, z, val, expected)
                 else:
                     flush_run()
                     if eval_label is not None:
@@ -922,27 +937,10 @@ def tune_threshold(
                 idx += 1
             is_pos = bool(row[idx])
             active_group = grouped_fitted.get(str(grp_val)) if (has_group and grp_val is not None) else None
-            max_abs = 0.0
-            sq_sum = 0.0
-            n_obs = 0
-            for base_fb, val in zip(fitted, values):
-                if val is None:
-                    continue
-                fb = active_group.get(base_fb.column, base_fb) if active_group is not None else base_fb
-                if fb.intercept is not None:
-                    if ctrl_val is None:
-                        continue
-                    expected = fb.intercept + fb.slope * ctrl_val + fb.center
-                else:
-                    expected = fb.center
-                z = (val - expected) / fb.scale
-                az = _directional_mag(z, direction)
-                if az > max_abs:
-                    max_abs = az
-                sq_sum += az * az
-                n_obs += 1
-            if n_obs > 0:
-                raw_score = math.sqrt(sq_sum / n_obs) if score_mode == "rms" else max_abs
+            sample = _score_sample(fitted, values, active_group=active_group, control_value=ctrl_val, direction=direction)
+            if sample is not None:
+                max_abs, rms_z, _ = sample
+                raw_score = rms_z if score_mode == "rms" else max_abs
                 smooth_window.append(raw_score)
                 sample_score: float | None = sum(smooth_window) / len(smooth_window)
             else:

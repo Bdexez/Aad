@@ -175,6 +175,25 @@ class BaselineDetectorTest(unittest.TestCase):
         self.assertEqual(exc.exception.code, 2)
         self.assertIn("référence", err.getvalue())
 
+    def test_scoring_and_calibration_split_at_large_gaps_and_clock_regressions(self):
+        self.seed_experiment()
+        self.storage.insert_samples([
+            {"ts": ts, "boot_id": "a", "temp_c": 85.0}
+            for ts in [20000, 21000, 25000, 26000, 24000, 24500]
+        ])
+        self.storage.end_label(27000, self.storage.start_label(20000, "airflow_blocked"))
+        kwargs = dict(baseline_label="normal", since=20000, eval_label="airflow_blocked", smooth=3)
+        default = detect_anomalies(self.db, **kwargs)
+        self.assertEqual([(ep["ts_start"], ep["ts_end"]) for ep in default["episodes"]], [(20000, 26000)])
+
+        actual = detect_anomalies(self.db, **kwargs, max_gap_ms=2000, min_samples=2)
+        self.assertEqual([(ep["ts_start"], ep["ts_end"]) for ep in actual["episodes"]], [
+            (20000, 21000), (25000, 26000), (24000, 24500),
+        ])
+        tuned = tune_threshold(self.db, **kwargs, thresholds=[4.0], max_gap_ms=2000, min_samples=2)
+        self.assertEqual(tuned["best"]["episodes"], len(actual["episodes"]))
+        self.assertEqual(tuned["best"]["tp"], actual["evaluation"]["tp"])
+
     def test_save_and_load_baseline_model_roundtrip_and_no_overwrite(self):
         self.seed_experiment()
         model_path = self.db.with_name("baseline.json")

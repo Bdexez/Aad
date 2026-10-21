@@ -233,6 +233,13 @@ def _directional_mag(z: float, direction: str) -> float:
     return abs(z)
 
 
+def _starts_segment(previous: tuple[str, int] | None, boot: str, ts: int, max_gap_ms: int | None) -> bool:
+    if previous is None or boot != previous[0]:
+        return True
+    elapsed = ts - previous[1]
+    return elapsed < 0 or (max_gap_ms is not None and elapsed > max_gap_ms)
+
+
 def _select_columns(
     numeric_names: list[str],
     columns: Sequence[str] | None,
@@ -318,6 +325,7 @@ def detect_anomalies(
     score_mode: str = "max",
     direction: str = "both",
     smooth: int = 1,
+    max_gap_ms: int | None = None,
     threshold: float = 4.0,
     min_samples: int = 3,
     top_contributors: int = 3,
@@ -335,6 +343,8 @@ def detect_anomalies(
         raise ValueError("--direction doit valoir 'both', 'high' ou 'low'")
     if smooth < 1:
         raise ValueError("--smooth doit être >= 1")
+    if max_gap_ms is not None and max_gap_ms < 1:
+        raise ValueError("--max-gap-ms doit être >= 1")
     if export_labels is not None and not label_name.strip():
         raise ValueError("--label-name ne peut pas être vide")
     if not math.isfinite(threshold) or threshold <= 0:
@@ -529,11 +539,10 @@ def detect_anomalies(
         if scores_writer is not None:
             scores_writer.writerow(["ts", "boot_id", "score", "max_abs_z", "rms_z", "top_sensor", "exceeds_threshold"])
         smooth_window: deque[float] = deque(maxlen=smooth)
-        last_boot: str | None = None
+        previous: tuple[str, int] | None = None
         try:
             for row in cursor:
-                boot = row[0]
-                ts = row[1]
+                boot, ts = row[:2]
                 values = row[2 : 2 + n_feat]
                 idx = 2 + n_feat
                 ctrl_val = row[idx] if has_control else None
@@ -545,11 +554,10 @@ def detect_anomalies(
                 is_pos = bool(row[idx]) if eval_label is not None else False
                 total_scored += 1
 
-                if boot != last_boot:
+                if _starts_segment(previous, boot, ts, max_gap_ms):
                     smooth_window.clear()
-                    last_boot = boot
-                if run_len > 0 and boot != run_boot:
                     flush_run()
+                previous = boot, ts
 
                 active_group = grouped_fitted.get(str(grp_val)) if (has_group and grp_val is not None) else None
                 max_abs = 0.0
@@ -722,6 +730,7 @@ def detect_anomalies(
         "score_mode": score_mode,
         "direction": direction,
         "smooth": smooth,
+        "max_gap_ms": max_gap_ms,
         "threshold": threshold,
         "min_samples": min_samples,
         "episodes": episodes,
@@ -742,18 +751,17 @@ _DEFAULT_TUNE_THRESHOLDS = (2.0, 2.5, 3.0, 3.5, 4.0, 4.5, 5.0, 6.0, 7.0, 8.0)
 
 
 def _evaluate_scores_at_threshold(
-    scored: Sequence[tuple[str, float | None, bool]],
+    scored: Sequence[tuple[bool, float | None, bool]],
     threshold: float,
     min_samples: int,
 ) -> dict:
     tp = fp = fn = tn = 0
     episodes = 0
-    run_boot: str | None = None
     run_len = 0
     run_pos = 0
 
     def flush() -> None:
-        nonlocal tp, fp, fn, tn, episodes, run_boot, run_len, run_pos
+        nonlocal tp, fp, fn, tn, episodes, run_len, run_pos
         if run_len == 0:
             return
         if run_len >= min_samples:
@@ -763,15 +771,13 @@ def _evaluate_scores_at_threshold(
         else:
             fn += run_pos
             tn += run_len - run_pos
-        run_boot = None
         run_len = 0
         run_pos = 0
 
-    for boot, max_abs, is_pos in scored:
-        if run_len > 0 and boot != run_boot:
+    for starts_segment, score, is_pos in scored:
+        if starts_segment:
             flush()
-        if max_abs is not None and max_abs >= threshold:
-            run_boot = boot
+        if score is not None and score >= threshold:
             run_len += 1
             if is_pos:
                 run_pos += 1
@@ -804,6 +810,7 @@ def tune_threshold(
     score_mode: str = "max",
     direction: str = "both",
     smooth: int = 1,
+    max_gap_ms: int | None = None,
     thresholds: Sequence[float] | None = None,
     min_samples: int = 3,
     load_model: str | pathlib.Path | None = None,
@@ -816,6 +823,8 @@ def tune_threshold(
         raise ValueError("--direction doit valoir 'both', 'high' ou 'low'")
     if smooth < 1:
         raise ValueError("--smooth doit être >= 1")
+    if max_gap_ms is not None and max_gap_ms < 1:
+        raise ValueError("--max-gap-ms doit être >= 1")
     eval_label = eval_label.strip()
     if not eval_label:
         raise ValueError("--eval-label ne peut pas être vide")
@@ -886,7 +895,7 @@ def tune_threshold(
         group_select = f", s.{quote_identifier(group_by)}" if group_by is not None else ""
         clause, e_params = _label_exists_clause(eval_label)
         cursor = conn.execute(
-            f"SELECT s.boot_id, {projection}{control_select}{group_select}, ({clause})"
+            f"SELECT s.boot_id, s.ts, {projection}{control_select}{group_select}, ({clause})"
             f" FROM samples AS s{target_where}"
             f" ORDER BY s.boot_id, s.{quote_identifier(order_col)}",
             [*e_params, *target_params],
@@ -894,16 +903,17 @@ def tune_threshold(
         n_feat = len(fitted)
         has_control = control_for is not None
         has_group = group_by is not None
-        scored: list[tuple[str, float | None, bool]] = []
+        scored: list[tuple[bool, float | None, bool]] = []
         smooth_window: deque[float] = deque(maxlen=smooth)
-        last_boot: str | None = None
+        previous: tuple[str, int] | None = None
         for row in cursor:
-            boot = row[0]
-            if boot != last_boot:
+            boot, ts = row[:2]
+            starts_segment = _starts_segment(previous, boot, ts, max_gap_ms)
+            if starts_segment:
                 smooth_window.clear()
-                last_boot = boot
-            values = row[1 : 1 + n_feat]
-            idx = 1 + n_feat
+            previous = boot, ts
+            values = row[2 : 2 + n_feat]
+            idx = 2 + n_feat
             ctrl_val = row[idx] if has_control else None
             if has_control:
                 idx += 1
@@ -937,7 +947,7 @@ def tune_threshold(
                 sample_score: float | None = sum(smooth_window) / len(smooth_window)
             else:
                 sample_score = None
-            scored.append((boot, sample_score, is_pos))
+            scored.append((starts_segment, sample_score, is_pos))
 
     results = [_evaluate_scores_at_threshold(scored, t, min_samples) for t in sorted(set(grid))]
     best = max(
@@ -971,6 +981,7 @@ def tune_threshold(
         "eval_label": eval_label,
         "samples": len(scored),
         "min_samples": min_samples,
+        "max_gap_ms": max_gap_ms,
         "roc_auc": roc_auc,
         "pr_auc": pr_auc,
         "best": best,
@@ -996,6 +1007,7 @@ def benchmark_configs(
     group_by: str | None = None,
     direction: str = "both",
     smooth: int = 1,
+    max_gap_ms: int | None = None,
     thresholds: Sequence[float] | None = None,
     min_samples: int = 3,
 ) -> dict:
@@ -1029,6 +1041,7 @@ def benchmark_configs(
                 score_mode=mode,
                 direction=direction,
                 smooth=smooth,
+                max_gap_ms=max_gap_ms,
                 thresholds=thresholds,
                 min_samples=min_samples,
             )
@@ -1056,6 +1069,7 @@ def benchmark_configs(
     return {
         "eval_label": eval_label,
         "min_samples": min_samples,
+        "max_gap_ms": max_gap_ms,
         "best": runs[0] if runs else None,
         "runs": runs,
     }
@@ -1157,6 +1171,8 @@ def main(argv: Sequence[str] | None = None) -> None:
                         help="direction des dérives scorées : both (défaut), high (z>0) ou low (z<0)")
     parser.add_argument("--smooth", type=int, default=1,
                         help="lissage par moyenne mobile sur N ticks du score (défaut : 1)")
+    parser.add_argument("--max-gap-ms", type=int,
+                        help="couper les épisodes et le lissage après une interruption plus longue (ms)")
     parser.add_argument("--threshold", type=float, default=4.0,
                         help="seuil de z-score absolu (défaut : 4.0)")
     parser.add_argument("--min-samples", type=int, default=3,
@@ -1235,6 +1251,7 @@ def main(argv: Sequence[str] | None = None) -> None:
                 group_by=args.group_by,
                 direction=args.direction,
                 smooth=args.smooth,
+                max_gap_ms=args.max_gap_ms,
                 thresholds=args.thresholds,
                 min_samples=args.min_samples,
             )
@@ -1257,6 +1274,7 @@ def main(argv: Sequence[str] | None = None) -> None:
                 score_mode=args.score_mode,
                 direction=args.direction,
                 smooth=args.smooth,
+                max_gap_ms=args.max_gap_ms,
                 thresholds=args.thresholds,
                 min_samples=args.min_samples,
                 load_model=args.load_model,
@@ -1281,6 +1299,7 @@ def main(argv: Sequence[str] | None = None) -> None:
                 score_mode=args.score_mode,
                 direction=args.direction,
                 smooth=args.smooth,
+                max_gap_ms=args.max_gap_ms,
                 threshold=args.threshold,
                 min_samples=args.min_samples,
                 event_margin_ms=args.event_margin_ms,

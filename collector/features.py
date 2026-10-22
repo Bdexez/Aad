@@ -9,7 +9,7 @@ Calcule à la volée, sans fuite entre boots ni imputation des valeurs manquante
 from __future__ import annotations
 
 import argparse
-from collections import deque
+from collections import Counter, deque
 from collections.abc import Sequence
 import csv
 from fractions import Fraction
@@ -161,9 +161,13 @@ def export_features(
             out_cols.append("split")
 
         label_col = "labels_json" if fmt == "csv" else "labels"
+        header = [*out_cols, label_col]
+        collisions = sorted(name for name, count in Counter(header).items() if count > 1)
+        if collisions:
+            raise ValueError(f"noms de colonnes en conflit dans l'export: {', '.join(collisions)}")
         writer = csv.writer(target, lineterminator="\n") if fmt == "csv" else None
         if writer is not None:
-            writer.writerow([*out_cols, label_col])
+            writer.writerow(header)
 
         idx_ts = query_cols.index("ts")
         idx_boot = query_cols.index("boot_id")

@@ -112,6 +112,18 @@ class FeatureEngineeringTest(unittest.TestCase):
             ("a", 2000, "val"), ("a", 3000, "test"), ("z", 1000, "train"), ("z", 2000, "val"),
         ])
 
+    def test_feature_export_rejects_ambiguous_column_names_before_writing(self):
+        self.storage.ensure_columns(["temp_c_delta", "labels"])
+        for fmt, kwargs, expected in (
+            ("csv", {"deltas": True, "columns": ["temp_c", "temp_c_delta"]}, "temp_c_delta"),
+            ("jsonl", {"columns": ["temp_c", "labels"]}, "labels"),
+        ):
+            with self.subTest(fmt=fmt):
+                target = io.StringIO()
+                with self.assertRaisesRegex(ValueError, expected):
+                    export_features(self.db, target, fmt=fmt, **kwargs)
+                self.assertEqual(target.getvalue(), "")
+
 
 if __name__ == "__main__":
     unittest.main()

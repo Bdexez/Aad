@@ -4,6 +4,7 @@ from contextlib import redirect_stderr, redirect_stdout
 import io
 import json
 import pathlib
+import statistics
 import tempfile
 import unittest
 
@@ -73,6 +74,23 @@ class FeatureEngineeringTest(unittest.TestCase):
         with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as exc:
             features_module.main(["--db", str(self.db), "--rolling", "1"])
         self.assertEqual(exc.exception.code, 2)
+
+    def test_rolling_statistics_match_sample_std_across_evictions_and_missing_values(self):
+        history = [None] * 5 + [1_000_000_000 + i % 7 for i in range(50)] + [None] * 5
+        history[15] = None
+        for size in (2, 5, 16):
+            rolling = features_module._RollingStats(size)
+            for index, value in enumerate(history):
+                mean, stdev = rolling.append(value)
+                present = [v for v in history[max(0, index - size + 1):index + 1] if v is not None]
+                if present:
+                    self.assertAlmostEqual(mean, statistics.mean(present), places=5)
+                else:
+                    self.assertIsNone(mean)
+                if len(present) > 1:
+                    self.assertAlmostEqual(stdev, statistics.stdev(present), places=5)
+                else:
+                    self.assertIsNone(stdev)
 
     def test_chronological_split_ratios_assign_ordered_train_val_test(self):
         self.storage.insert_samples([

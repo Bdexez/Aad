@@ -9,7 +9,7 @@ Calcule à la volée, sans fuite entre boots ni imputation des valeurs manquante
 from __future__ import annotations
 
 import argparse
-from collections import Counter, deque
+from collections import Counter
 from collections.abc import Sequence
 import csv
 from fractions import Fraction
@@ -43,16 +43,55 @@ def decode_throttle_mask(mask: float | int | None) -> dict[str, int | None]:
     return {name: int(bool(bits & flag)) for name, flag in THROTTLE_FLAGS}
 
 
-def _rolling_stats(window: deque[float | None]) -> tuple[float | None, float | None]:
-    present = [v for v in window if v is not None]
-    n = len(present)
-    if n == 0:
-        return None, None
-    mean = sum(present) / n
-    if n < 2:
-        return mean, None
-    var = sum((v - mean) ** 2 for v in present) / (n - 1)
-    return mean, math.sqrt(max(0.0, var))
+_Moments = tuple[int, float, float]  # count, mean, sum of squared deviations
+_RollingEntry = tuple[float | None, _Moments]
+_EMPTY_MOMENTS: _Moments = (0, 0.0, 0.0)
+
+
+class _RollingStats:
+    """File à deux piles avec moments cumulés, en O(1) amorti par mesure."""
+
+    def __init__(self, size: int):
+        self.size = size
+        self.incoming: list[_RollingEntry] = []
+        self.outgoing: list[_RollingEntry] = []
+
+    @staticmethod
+    def _push(stack: list[_RollingEntry], value: float | None) -> None:
+        moments = stack[-1][1] if stack else _EMPTY_MOMENTS
+        if value is not None:
+            count, mean, m2 = moments
+            count += 1
+            delta = value - mean
+            mean += delta / count
+            moments = count, mean, m2 + delta * (value - mean)
+        stack.append((value, moments))
+
+    def append(self, value: float | None) -> tuple[float | None, float | None]:
+        if len(self.incoming) + len(self.outgoing) == self.size:
+            if not self.outgoing:
+                # Inverser la pile place la mesure la plus ancienne au sommet.
+                while self.incoming:
+                    old_value, _ = self.incoming.pop()
+                    self._push(self.outgoing, old_value)
+            self.outgoing.pop()
+        self._push(self.incoming, value)
+
+        n_right, mean_right, m2_right = self.incoming[-1][1]
+        n_left, mean_left, m2_left = self.outgoing[-1][1] if self.outgoing else _EMPTY_MOMENTS
+        count = n_left + n_right
+        if count == 0:
+            return None, None
+        if n_left == 0:
+            mean, m2 = mean_right, m2_right
+        elif n_right == 0:
+            mean, m2 = mean_left, m2_left
+        else:
+            # Fusion des moments sans soustraire la variance de la mesure évincée.
+            delta = mean_right - mean_left
+            mean = mean_left + delta * (n_right / count)
+            m2 = m2_left + m2_right + delta * delta * (n_left * n_right / count)
+        return mean, math.sqrt(max(0.0, m2 / (count - 1))) if count > 1 else None
 
 
 def export_features(
@@ -177,7 +216,7 @@ def export_features(
         current_boot: str | None = None
         prev_ts: int | None = None
         prev_vals: dict[str, float | None] = {}
-        windows: dict[str, deque[float | None]] = {}
+        windows: dict[str, _RollingStats] = {}
 
         def emit_sample(values: tuple, labels: list[dict]) -> None:
             nonlocal current_boot, prev_ts, prev_vals, windows
@@ -187,7 +226,7 @@ def export_features(
                 current_boot = boot
                 prev_ts = None
                 prev_vals = {}
-                windows = {col: deque(maxlen=rolling) for col in selected_metrics} if rolling else {}
+                windows = {col: _RollingStats(rolling) for col in selected_metrics} if rolling else {}
 
             dt_s = (ts - prev_ts) / 1000.0 if (prev_ts is not None and ts > prev_ts) else None
             row_out: list = list(values[:metric_offset])
@@ -208,9 +247,7 @@ def export_features(
                     row_out.append(rate)
                     prev_vals[col] = val
                 if rolling is not None:
-                    win = windows[col]
-                    win.append(val)
-                    r_mean, r_std = _rolling_stats(win)
+                    r_mean, r_std = windows[col].append(val)
                     row_out.append(r_mean)
                     row_out.append(r_std)
             if has_throttle:
@@ -276,7 +313,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser.add_argument("--decode-throttle", action="store_true",
                         help="décomposer gpu_throttle_mask en flags binaires NVML")
     parser.add_argument("--split-ratios", nargs=3, type=float, metavar=("TRAIN", "VAL", "TEST"),
-                        help="ajouter une colonne chronologique split (train/val/test) sans fuite")
+                        help="ajouter une partition par horodatage (train/val/test)")
     args = parser.parse_args(argv)
     try:
         boot_id = resolve_boot_id(args.db, boot_id=args.boot_id, latest_boot=args.latest_boot)

@@ -34,10 +34,12 @@ CREATE TABLE IF NOT EXISTS events (
     kind     TEXT NOT NULL,   -- voir collector/errors.py pour le catalogue
     severity TEXT,            -- 'critical' | 'error' | 'warning' | 'info'
     message  TEXT,
-    dedup    TEXT             -- clé stable de la source (seq kmsg, curseur journald)
+    dedup    TEXT,            -- clé stable de la source (seq kmsg, curseur journald)
+    boot_id  TEXT             -- NULL pour les événements historiques sans provenance
 );
 CREATE INDEX IF NOT EXISTS idx_events_ts ON events(ts);
 CREATE INDEX IF NOT EXISTS idx_events_kind ON events(kind, ts);
+CREATE INDEX IF NOT EXISTS idx_events_boot ON events(boot_id, ts);
 -- Rejouer le tampon noyau au démarrage doit être idempotent : sans cet index,
 -- redémarrer le collector trois fois enregistrerait trois fois la même MCE.
 CREATE UNIQUE INDEX IF NOT EXISTS idx_events_dedup ON events(dedup) WHERE dedup IS NOT NULL;

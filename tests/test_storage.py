@@ -82,8 +82,8 @@ class StorageTest(unittest.TestCase):
         # Rejouer le tampon noyau à chaque démarrage ne doit pas créer trois
         # fois la même MCE.
         self.assertTrue(self.storage.add_event(1, "kmsg", "mce", "error", "boum", "boot:42"))
-        self.assertFalse(self.storage.add_event(1, "kmsg", "mce", "error", "boum", "boot:42"))
-        self.assertEqual(self.storage.conn.execute("SELECT COUNT(*) FROM events").fetchone()[0], 1)
+        self.assertFalse(self.storage.add_event(1, "kmsg", "mce", "error", "boum", "boot:42", boot_id="boot"))
+        self.assertEqual(self.storage.conn.execute("SELECT dedup, boot_id FROM events").fetchall(), [("boot:42", "boot")])
 
     def test_events_without_dedup_key_are_never_merged(self):
         for _ in range(3):
@@ -125,9 +125,11 @@ class StorageTest(unittest.TestCase):
         self.addCleanup(migrated.close)
         columns = {r[1] for r in migrated.conn.execute("PRAGMA table_info(events)")}
         self.assertIn("dedup", columns)
+        self.assertIn("boot_id", columns)
         self.assertTrue(migrated.add_event(2, "kmsg", "mce", "error", "x", "k"))
         self.assertFalse(migrated.add_event(2, "kmsg", "mce", "error", "x", "k"))
         self.assertEqual(migrated.conn.execute("SELECT COUNT(*) FROM events").fetchone()[0], 2)
+        self.assertIsNone(migrated.conn.execute("SELECT boot_id FROM events WHERE ts = 1").fetchone()[0])
         self.assertEqual(
             migrated.conn.execute("SELECT ts, boot_id, temperature FROM samples").fetchall(),
             [(1, "boot", 42.5)],

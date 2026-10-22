@@ -24,6 +24,8 @@ IDENTIFIER_RE = re.compile(r"[a-z_][a-z0-9_]{0,62}")
 
 COLUMN_TYPES = frozenset({"REAL", "INTEGER", "TEXT"})
 _EVENT_DEDUP_INDEX = "CREATE UNIQUE INDEX IF NOT EXISTS idx_events_dedup ON events(dedup) WHERE dedup IS NOT NULL"
+_EVENT_BOOT_INDEX = "CREATE INDEX IF NOT EXISTS idx_events_boot ON events(boot_id, ts)"
+_EVENT_METADATA_COLUMNS = ("dedup", "boot_id")
 
 
 def check_identifier(name: str) -> str:
@@ -66,24 +68,26 @@ class Storage:
         columns = {r[1] for r in self.conn.execute("PRAGMA table_info(events)")}
         if not columns:
             return
-        if "dedup" in columns:
+        if all(name in columns for name in _EVENT_METADATA_COLUMNS):
             self.conn.execute(_EVENT_DEDUP_INDEX)
+            self.conn.execute(_EVENT_BOOT_INDEX)
             return
 
         self.conn.execute("BEGIN IMMEDIATE")
         try:
             columns = {r[1] for r in self.conn.execute("PRAGMA table_info(events)")}
-            added = "dedup" not in columns
-            if added:
-                self.conn.execute("ALTER TABLE events ADD COLUMN dedup TEXT")
+            added = [name for name in _EVENT_METADATA_COLUMNS if name not in columns]
+            for name in added:
+                self.conn.execute(f"ALTER TABLE events ADD COLUMN {name} TEXT")
             self.conn.execute(_EVENT_DEDUP_INDEX)
+            self.conn.execute(_EVENT_BOOT_INDEX)
             self.conn.execute("COMMIT")
         except BaseException:
             if self.conn.in_transaction:
                 self.conn.execute("ROLLBACK")
             raise
-        if added:
-            log.info("migration: events.dedup ajoutée")
+        for name in added:
+            log.info("migration: events.%s ajoutée", name)
 
     def _migrate_samples(self) -> None:
         """Sépare l'identité d'un sample de l'horloge murale, atomiquement.
@@ -202,6 +206,8 @@ class Storage:
         severity: str = "",
         message: str = "",
         dedup: str | None = None,
+        *,
+        boot_id: str | None = None,
     ) -> bool:
         """Enregistre un événement discret. Retourne False si c'est un doublon.
 
@@ -210,10 +216,15 @@ class Storage:
         redémarrer le collector trois fois ne crée pas trois fois la même MCE.
         """
         cur = self.conn.execute(
-            "INSERT OR IGNORE INTO events (ts, source, kind, severity, message, dedup)"
-            " VALUES (?,?,?,?,?,?)",
-            (ts, source, kind, severity, message[:4000], dedup),
+            "INSERT OR IGNORE INTO events (ts, source, kind, severity, message, dedup, boot_id)"
+            " VALUES (?,?,?,?,?,?,?)",
+            (ts, source, kind, severity, message[:4000], dedup, boot_id),
         )
+        if cur.rowcount == 0 and dedup is not None and boot_id is not None:
+            self.conn.execute(
+                "UPDATE events SET boot_id = ? WHERE dedup = ? AND boot_id IS NULL",
+                (boot_id, dedup),
+            )
         return cur.rowcount > 0
 
     def recent_events(self, limit: int = 20) -> list[tuple]:

@@ -19,6 +19,7 @@ _EXPECTED_INDEXES = (
     "idx_samples_boot",
     "idx_events_ts",
     "idx_events_kind",
+    "idx_events_boot",
     "idx_events_dedup",
     "idx_labels_ts",
 )

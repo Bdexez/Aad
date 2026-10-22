@@ -271,7 +271,7 @@ class CollectorTest(unittest.TestCase):
         self.assertEqual(len(collector._event_buffer), 0)
         self.assertEqual(collector._event_dedup, set())
         self.assertEqual(
-            self.query("SELECT ts, dedup FROM events WHERE kind = 'mce'"), [(0, "boot:1")]
+            self.query("SELECT ts, dedup, boot_id FROM events WHERE kind = 'mce'"), [(0, "boot:1", collector.boot)]
         )
 
     def test_event_queue_is_bounded_and_deduplicated(self):

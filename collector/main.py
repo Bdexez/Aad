@@ -173,7 +173,7 @@ class Collector:
             stored = self._queue_event(event)
         else:
             try:
-                stored = self.storage.add_event(*event)
+                stored = self.storage.add_event(*event, boot_id=self.boot)
             except (sqlite3.Error, OSError):
                 log.exception("écriture d'événement impossible, mise en attente")
                 stored = self._queue_event(event)
@@ -199,7 +199,7 @@ class Collector:
         while self._event_buffer:
             event = self._event_buffer[0]
             try:
-                self.storage.add_event(*event)
+                self.storage.add_event(*event, boot_id=self.boot)
             except (sqlite3.Error, OSError):
                 log.exception("écriture de %d événement(s) en attente impossible",
                               len(self._event_buffer))

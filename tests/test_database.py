@@ -68,6 +68,7 @@ class ReadSnapshotTest(unittest.TestCase):
             {"ts": 100, "boot_id": "old"},
             {"ts": 500, "boot_id": "newest"},
             {"ts": 300, "boot_id": "mid"},
+            {"ts": 500, "boot_id": "another"},
         ])
         self.assertEqual(resolve_boot_id(self.db, latest_boot=True), "newest")
         with self.assertRaises(ValueError):

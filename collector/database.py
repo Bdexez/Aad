@@ -47,7 +47,8 @@ def resolve_boot_id(
         raise ValueError("--latest-boot ne se combine pas avec --boot")
     with read_snapshot(db) as conn:
         row = conn.execute(
-            "SELECT boot_id FROM samples GROUP BY boot_id ORDER BY MAX(ts) DESC, boot_id DESC LIMIT 1"
+            "SELECT boot_id FROM samples WHERE ts = (SELECT MAX(ts) FROM samples)"
+            " ORDER BY boot_id DESC LIMIT 1"
         ).fetchone()
         if row is not None:
             return str(row[0])

@@ -589,6 +589,17 @@ class AnalyzeDatasetTest(unittest.TestCase):
         self.assertEqual(by_col["note"]["role"], "text")
         self.assertEqual(by_col["ts"]["role"], "meta")
 
+    def test_event_bursts_cluster_each_boot_independently(self):
+        for ts, boot in [(100, "a"), (110, "b"), (120, "a"), (130, "b")]:
+            self.storage.add_event(ts, "kmsg", "mce", "error", boot_id=boot)
+        result = detect_event_bursts(self.db, gap_ms=50)
+        self.assertEqual([(b["boot_id"], b["count"], b["duration_ms"]) for b in result["bursts"]], [
+            ("a", 2, 20), ("b", 2, 20),
+        ])
+        with redirect_stdout(io.StringIO()) as out:
+            analyze_module.main(["--db", str(self.db), "--event-bursts", "--boot", "a", "--json"])
+        self.assertEqual([b["boot_id"] for b in json.loads(out.getvalue())["bursts"]], ["a"])
+
         with redirect_stdout(io.StringIO()) as out:
             analyze_module.main(["--db", str(self.db), "--describe-schema"])
         self.assertIn("Dictionnaire de données", out.getvalue())

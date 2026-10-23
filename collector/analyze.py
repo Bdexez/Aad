@@ -1688,6 +1688,7 @@ def analyze_core_skew(
 def detect_event_bursts(
     db: str | pathlib.Path,
     *,
+    boot_id: str | None = None,
     since: int | None = None,
     until: int | None = None,
     gap_ms: int = 10_000,
@@ -1710,41 +1711,39 @@ def detect_event_bursts(
         params.append(until)
     if not include_collector:
         filters.append("NOT (source = 'collector' AND kind IN ('start', 'stop'))")
-    where = " WHERE " + " AND ".join(filters) if filters else ""
-    with read_snapshot(db) as conn:
-        rows = conn.execute(
-            f"SELECT ts, source, kind, severity FROM events{where} ORDER BY ts, id",
-            params,
-        ).fetchall()
-
     bursts: list[dict] = []
-    cur: list[tuple] = []
-
-    def flush() -> None:
-        if len(cur) >= min_events:
-            kinds: dict[str, int] = {}
-            sevs: dict[str, int] = {}
-            for _, _, k, s in cur:
-                kinds[k] = kinds.get(k, 0) + 1
-                sev = s or "unknown"
-                sevs[sev] = sevs.get(sev, 0) + 1
-            bursts.append({
-                "ts_start": cur[0][0],
-                "ts_end": cur[-1][0],
-                "duration_ms": cur[-1][0] - cur[0][0],
-                "count": len(cur),
-                "kinds": kinds,
-                "severities": sevs,
-            })
-
-    for row in rows:
-        if cur and (row[0] - cur[-1][0]) > gap_ms:
-            flush()
-            cur = []
-        cur.append(row)
-    flush()
+    current: dict | None = None
+    with read_snapshot(db) as conn:
+        boot_expr = "NULL"
+        if has_event_boot_id(conn):
+            boot_expr = "boot_id"
+            if boot_id is not None:
+                filters.append("(boot_id = ? OR boot_id IS NULL)")
+                params.append(boot_id)
+        where = " WHERE " + " AND ".join(filters) if filters else ""
+        cursor = conn.execute(
+            f"SELECT {boot_expr} AS event_boot, ts, kind, severity FROM events{where} ORDER BY event_boot, ts, id",
+            params,
+        )
+        for event_boot, ts, kind, severity in cursor:
+            if current is None or event_boot != current["boot_id"] or ts - current["ts_end"] > gap_ms:
+                if current is not None and current["count"] >= min_events:
+                    bursts.append(current)
+                current = {
+                    "boot_id": event_boot, "ts_start": ts, "ts_end": ts, "duration_ms": 0,
+                    "count": 0, "kinds": {}, "severities": {},
+                }
+            current["ts_end"] = ts
+            current["duration_ms"] = ts - current["ts_start"]
+            current["count"] += 1
+            current["kinds"][kind] = current["kinds"].get(kind, 0) + 1
+            sev = severity or "unknown"
+            current["severities"][sev] = current["severities"].get(sev, 0) + 1
+    if current is not None and current["count"] >= min_events:
+        bursts.append(current)
     bursts.sort(key=lambda b: (-b["count"], b["ts_start"]))
     return {
+        "boot_id": boot_id,
         "window": {"since": since, "until": until},
         "gap_ms": gap_ms,
         "min_events": min_events,
@@ -2031,7 +2030,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             )
         elif args.event_bursts:
             result = detect_event_bursts(
-                args.db, since=since, until=until,
+                args.db, boot_id=boot_id, since=since, until=until,
                 gap_ms=args.burst_gap_ms, min_events=args.burst_min,
             )
         elif args.describe_schema:
@@ -2058,7 +2057,8 @@ def main(argv: Sequence[str] | None = None) -> None:
         print(f"Rafales d'événements (>= {result['min_events']} événements, écart <= {result['gap_ms']} ms) :")
         for b in result["bursts"]:
             kinds = ", ".join(f"{k}×{v}" for k, v in sorted(b["kinds"].items()))
-            print(f"  [{b['ts_start']}..{b['ts_end']}] n={b['count']} ({b['duration_ms']} ms) — {kinds}")
+            boot = f" boot={b['boot_id']}" if b["boot_id"] is not None else ""
+            print(f"  [{b['ts_start']}..{b['ts_end']}] n={b['count']} ({b['duration_ms']} ms){boot} — {kinds}")
         return
 
     if args.describe_schema:

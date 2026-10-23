@@ -85,6 +85,10 @@ def sample_filter_sql(
     return where, params
 
 
+def has_event_boot_id(conn: sqlite3.Connection) -> bool:
+    return any(row[1] == "boot_id" for row in conn.execute("PRAGMA table_info(events)"))
+
+
 @contextmanager
 def read_snapshot(path: str | pathlib.Path, *, timeout: float = 5.0) -> Iterator[sqlite3.Connection]:
     uri = pathlib.Path(path).resolve().as_uri() + "?mode=ro"

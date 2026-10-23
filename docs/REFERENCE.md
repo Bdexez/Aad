@@ -182,6 +182,11 @@ rebuild a table from an outdated list of sensor columns.
 | `events`    | discrete events: WHEA, MCE, OOM, GPU reset, reader failure                |
 | `labels`    | hand-annotated experiment windows                                         |
 
+New events carry the collector's `boot_id`. During migration, historical events
+keep an empty boot field. Boot-scoped reports and event impact analyses retain
+the timestamp-based fallback for those historical rows. The event export can
+filter explicitly recorded provenance with `--events --boot BOOT_ID`.
+
 > 💡 **SQLite and not PostgreSQL** — a single writer, local, no network, no
 > concurrency. In WAL mode, SQLite handles 1 Hz without breaking a sweat and the
 > backup API can produce a standalone copy while collection continues. Postgres

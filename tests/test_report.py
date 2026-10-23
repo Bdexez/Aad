@@ -149,6 +149,13 @@ class DatasetReportTest(unittest.TestCase):
                     dataset_report(self.db, since=since, until=until)
                 snapshot.assert_not_called()
 
+    def test_boot_scoped_report_filters_known_event_provenance(self):
+        self.storage.add_event(100, "kmsg", "mce", "error", boot_id="a")
+        self.storage.add_event(100, "kmsg", "gpu_reset", "error", boot_id="b")
+        self.storage.add_event(100, "kmsg", "thermal_trip", "warning")
+        result = dataset_report(self.db, boot_id="a", since=100, until=101)
+        self.assertEqual({event["kind"] for event in result["events"]}, {"mce", "thermal_trip"})
+
     def test_all_sections_use_the_same_snapshot_despite_concurrent_writes(self):
         self.seed()
         changed = False

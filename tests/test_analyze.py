@@ -554,6 +554,22 @@ class AnalyzeDatasetTest(unittest.TestCase):
             analyze_module.main(["--db", str(self.db), "--core-skew"])
         self.assertIn("Asymétrie inter-cœurs", out.getvalue())
 
+    def test_event_impact_and_label_summary_use_the_event_boot(self):
+        self.storage.insert_samples([
+            {"ts": 1000, "boot_id": "a", "temp_c": 50.0},
+            {"ts": 1000, "boot_id": "b", "temp_c": 60.0},
+            {"ts": 2000, "boot_id": "a", "temp_c": 40.0},
+            {"ts": 2000, "boot_id": "b", "temp_c": 61.0},
+            {"ts": 3000, "boot_id": "a", "temp_c": 30.0},
+        ])
+        self.storage.start_label(1000, "experiment")
+        self.storage.add_event(2000, "kmsg", "thermal_trip", "critical", boot_id="a")
+        overall = event_impact(self.db, "thermal_trip", window_ms=1000)
+        self.assertEqual((overall["events_found"], overall["before_samples"], overall["after_samples"]), (1, 1, 1))
+        self.assertEqual(event_impact(self.db, "thermal_trip", boot_id="b")["events_found"], 0)
+        self.assertEqual(analyze_dataset(self.db, boot_id="a")["labels"][0]["events"], 1)
+        self.assertEqual(analyze_dataset(self.db, boot_id="b")["labels"][0]["events"], 0)
+
     def test_event_bursts_and_describe_schema(self):
         self.storage.ensure_columns(["cpu_util"])
         self.storage.insert_samples([{"ts": 1000, "boot_id": "a", "cpu_util": 0.4, "temp_c": 50.0, "note": "ok"}])

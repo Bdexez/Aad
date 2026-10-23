@@ -8,7 +8,7 @@ import json
 import pathlib
 import sqlite3
 
-from .database import read_snapshot, resolve_boot_id, resolve_last_minutes, sample_filter_sql, validate_time_range
+from .database import has_event_boot_id, read_snapshot, resolve_boot_id, resolve_last_minutes, sample_filter_sql, validate_time_range
 from .storage import quote_identifier
 
 
@@ -29,8 +29,8 @@ def dataset_report(
     chargée en mémoire Python. La complétude ne préjuge pas de la validité
     physique d'une mesure, et aucune vérité terrain n'est inférée.
     Les bornes temporelles sont inclusives/exclusives, comme pour l'export.
-    `boot_id` limite les mesures, les métriques et la section `boots` ;
-    `labels` et `events` restent bornés par la fenêtre temporelle.
+    `boot_id` limite les mesures et les événements de provenance connue.
+    Les annotations et événements historiques restent bornés par le temps.
     """
     validate_time_range(since, until)
     time_filters = []
@@ -45,7 +45,6 @@ def dataset_report(
             label_filters.append(label_condition)
             time_params.append(value)
     sample_where, sample_params = sample_filter_sql(boot_id=boot_id, since=since, until=until)
-    event_where = " WHERE " + " AND ".join(time_filters) if time_filters else ""
     # Une fenêtre vide ne peut pas intersecter la période demandée. Sans
     # filtre, le rapport conserve le décompte de tous les labels enregistrés.
     label_where = (" WHERE (ts_end IS NULL OR ts_start < ts_end) AND "
@@ -77,10 +76,15 @@ def dataset_report(
             "SELECT COUNT(*), COALESCE(SUM(ts_end IS NULL), 0) FROM labels" + label_where,
             time_params,
         ).fetchone()
+        event_params: list[int | str] = list(time_params)
+        if boot_id is not None and has_event_boot_id(conn):
+            time_filters.append("(boot_id = ? OR boot_id IS NULL)")
+            event_params.append(boot_id)
+        event_where = " WHERE " + " AND ".join(time_filters) if time_filters else ""
         events = conn.execute(
             "SELECT source, kind, severity, COUNT(*) FROM events" + event_where
             + " GROUP BY source, kind, severity ORDER BY source, kind, severity",
-            time_params,
+            event_params,
         ).fetchall()
         return {
             "boot_id": boot_id,

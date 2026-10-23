@@ -26,7 +26,7 @@ from .analysis_core import (
     _quantile,
     _spearman_lists,
 )
-from .database import read_snapshot, resolve_boot_id, resolve_last_minutes, sample_filter_sql, validate_time_range
+from .database import has_event_boot_id, read_snapshot, resolve_boot_id, resolve_last_minutes, sample_filter_sql, validate_time_range
 from .storage import quote_identifier
 
 
@@ -104,6 +104,7 @@ def _compute_label_summary(
     sample_params: Sequence[str | int],
     since: int | None,
     until: int | None,
+    boot_id: str | None,
 ) -> list[dict]:
     label_filters: list[str] = []
     time_params: list[int] = []
@@ -129,6 +130,10 @@ def _compute_label_summary(
     ).fetchall()
 
     sample_and = (sample_where + " AND ") if sample_where else " WHERE "
+    event_params: list[int | str] = list(time_params)
+    if boot_id is not None and has_event_boot_id(conn):
+        event_filters.append("(e.boot_id = ? OR e.boot_id IS NULL)")
+        event_params.append(boot_id)
     event_where = (" WHERE " + " AND ".join(event_filters) + " AND ") if event_filters else " WHERE "
 
     summary = []
@@ -143,7 +148,7 @@ def _compute_label_summary(
             "SELECT COUNT(*) FROM events AS e" + event_where
             + "EXISTS (SELECT 1 FROM labels AS l WHERE l.label = ?"
             " AND l.ts_start <= e.ts AND (l.ts_end IS NULL OR e.ts < l.ts_end))",
-            [*time_params, name],
+            [*event_params, name],
         ).fetchone()[0]
         summary.append({
             "label": name,
@@ -181,7 +186,7 @@ def analyze_dataset(
             "samples": total_samples,
             "cadence": _compute_cadence(conn, order_col, where, params, gap_factor),
             "metrics": _compute_numeric_stats(conn, metrics, total_samples, where, params),
-            "labels": _compute_label_summary(conn, where, params, since, until),
+            "labels": _compute_label_summary(conn, where, params, since, until, boot_id),
         }
 
 
@@ -1528,32 +1533,31 @@ def event_impact(
     if until is not None:
         ev_filters.append("e.ts < ?")
         ev_params.append(until)
-    ev_cond = " AND ".join(ev_filters)
-
-    before_where = (
-        prefix + f"EXISTS (SELECT 1 FROM events AS e WHERE {ev_cond}"
-        " AND s.ts >= e.ts - ? AND s.ts < e.ts)"
-    )
-    after_where = (
-        prefix + f"EXISTS (SELECT 1 FROM events AS e WHERE {ev_cond}"
-        " AND s.ts >= e.ts AND s.ts < e.ts + ?)"
-    )
-    before_params = [*base_params, *ev_params, window_ms]
-    after_params = [*base_params, *ev_params, window_ms]
-
     with read_snapshot(db) as conn:
         metrics, _ = _numeric_metrics(conn)
+        association = ""
+        if has_event_boot_id(conn):
+            if boot_id is not None:
+                ev_filters.append("(e.boot_id = ? OR e.boot_id IS NULL)")
+                ev_params.append(boot_id)
+            association = " AND (e.boot_id = s.boot_id OR e.boot_id IS NULL)"
+        ev_cond = " AND ".join(ev_filters)
+        match = prefix + f"EXISTS (SELECT 1 FROM events AS e WHERE {ev_cond}{association}"
+        before_where = match + " AND e.ts > s.ts AND e.ts <= s.ts + ?)"
+        after_where = match + " AND e.ts <= s.ts AND e.ts > s.ts - ?)"
+        sample_params = [*base_params, *ev_params, window_ms]
+
         events_found = conn.execute(
             f"SELECT COUNT(*) FROM events AS e WHERE {ev_cond}", ev_params
         ).fetchone()[0]
         before_count = conn.execute(
-            "SELECT COUNT(*) FROM samples AS s" + before_where, before_params
+            "SELECT COUNT(*) FROM samples AS s" + before_where, sample_params
         ).fetchone()[0]
         after_count = conn.execute(
-            "SELECT COUNT(*) FROM samples AS s" + after_where, after_params
+            "SELECT COUNT(*) FROM samples AS s" + after_where, sample_params
         ).fetchone()[0]
-        before_stats = _compute_numeric_stats(conn, metrics, before_count, before_where, before_params)
-        after_stats = _compute_numeric_stats(conn, metrics, after_count, after_where, after_params)
+        before_stats = _compute_numeric_stats(conn, metrics, before_count, before_where, sample_params)
+        after_stats = _compute_numeric_stats(conn, metrics, after_count, after_where, sample_params)
 
     diffs = []
     for before, after in zip(before_stats, after_stats):

@@ -38,8 +38,8 @@ class MergeDatabasesTest(unittest.TestCase):
             s2.ensure_columns(["temp_c", "fan_rpm"])
             s2.insert_samples([{"ts": 5000, "boot_id": "b2", "temp_c": 60.0, "fan_rpm": 1200.0}])
             # Même dedup -> ignoré ; nouvel événement -> inséré
-            s2.add_event(1000, "kmsg", "mce", "error", "err", "b1:1")
-            s2.add_event(5000, "kmsg", "thermal_trip", "critical", "hot", "b2:1")
+            s2.add_event(1000, "kmsg", "mce", "error", "err", "b1:1", boot_id="b1")
+            s2.add_event(5000, "kmsg", "thermal_trip", "critical", "hot", "b2:1", boot_id="b2")
             # Même label -> ignoré
             w = s2.start_label(1000, "normal", "ref")
             s2.end_label(2000, w)
@@ -55,6 +55,9 @@ class MergeDatabasesTest(unittest.TestCase):
         self.assertEqual(res["labels_skipped"], 1)
         self.assertEqual(res["columns"], ["fan_rpm", "note", "temp_c"])
         self.assertTrue(verify_database(dest)["ok"])
+        with sqlite3.connect(dest) as conn:
+            self.assertEqual(conn.execute("SELECT boot_id FROM events ORDER BY ts").fetchall(), [("b1",), ("b2",)])
+        conn.close()
 
     def test_rejects_type_conflicts_and_existing_destination(self):
         conflict = self.root / "conflict.db"

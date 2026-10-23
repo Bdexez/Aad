@@ -110,10 +110,12 @@ def merge_databases(
                     if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='events'").fetchone():
                         ev_cols = {f[1] for f in conn.execute("PRAGMA table_info(events)").fetchall()}
                         dedup_expr = "dedup" if "dedup" in ev_cols else "NULL"
-                        for ts, source, kind, severity, message, dedup in conn.execute(
-                            f"SELECT ts, source, kind, severity, message, {dedup_expr} FROM events ORDER BY ts"
+                        boot_expr = "boot_id" if "boot_id" in ev_cols else "NULL"
+                        for ts, source, kind, severity, message, dedup, boot_id in conn.execute(
+                            f"SELECT ts, source, kind, severity, message, {dedup_expr}, {boot_expr}"
+                            " FROM events ORDER BY ts"
                         ):
-                            if target.add_event(ts, source, kind, severity or "", message or "", dedup):
+                            if target.add_event(ts, source, kind, severity or "", message or "", dedup, boot_id=boot_id):
                                 events_inserted += 1
                             else:
                                 events_skipped += 1

@@ -656,15 +656,19 @@ def detect_anomalies(
 
         flush_run()
 
-        has_events = bool(
-            conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'events'").fetchone()
-        )
+        event_cols = {row[1] for row in conn.execute("PRAGMA table_info(events)")}
         for ep in episodes:
-            if has_events:
+            if event_cols:
+                event_params = [ep["ts_start"] - event_margin_ms, ep["ts_end"] + event_margin_ms]
+                boot_filter = ""
+                if "boot_id" in event_cols:
+                    # Les événements historiques restent rapprochés par leur horodatage.
+                    boot_filter = " AND (boot_id = ? OR boot_id IS NULL)"
+                    event_params.append(ep["boot_id"])
                 ev_rows = conn.execute(
                     "SELECT ts, source, kind, severity, message FROM events"
-                    " WHERE ts >= ? AND ts <= ? ORDER BY ts, id",
-                    (ep["ts_start"] - event_margin_ms, ep["ts_end"] + event_margin_ms),
+                    f" WHERE ts >= ? AND ts <= ?{boot_filter} ORDER BY ts, id",
+                    event_params,
                 ).fetchall()
                 ep["events"] = [
                     {"ts": r[0], "source": r[1], "kind": r[2], "severity": r[3], "message": r[4]}

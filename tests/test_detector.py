@@ -77,14 +77,14 @@ class BaselineDetectorTest(unittest.TestCase):
     def test_episodes_attach_correlated_events_within_margin(self):
         self.seed_experiment()
         self.storage.add_event(1000, "kmsg", "unrelated", "info", "too early")
+        self.storage.add_event(15500, "kmsg", "gpu_reset", "error", boot_id="other-boot")
         self.storage.add_event(15500, "kmsg", "thermal_trip", "critical", "core temp high")
+        self.storage.add_event(16000, "kmsg", "mce", "error", boot_id="a")
         res = detect_anomalies(
             self.db, baseline_label="normal", since=11000, threshold=4.0, min_samples=3, event_margin_ms=2000,
         )
         events = res["episodes"][0]["events"]
-        self.assertEqual(len(events), 1)
-        self.assertEqual(events[0]["kind"], "thermal_trip")
-        self.assertEqual(events[0]["ts"], 15500)
+        self.assertEqual([(e["ts"], e["kind"]) for e in events], [(15500, "thermal_trip"), (16000, "mce")])
 
     def test_episode_recall_counts_only_annotations_with_target_samples(self):
         self.seed_experiment()

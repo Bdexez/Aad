@@ -218,6 +218,7 @@ def export_events(
     target: TextIO,
     *,
     fmt: str = "csv",
+    boot_id: str | None = None,
     since: int | None = None,
     until: int | None = None,
     source: str | None = None,
@@ -232,9 +233,12 @@ def export_events(
         fields = [field[1] for field in conn.execute("PRAGMA table_info(events)").fetchall()]
         if not {"ts", "source", "kind"} <= set(fields):
             raise ValueError("la base ne contient pas de table events compatible")
+        if boot_id is not None and "boot_id" not in fields:
+            raise ValueError("cette base ne contient pas de provenance de boot pour les événements")
         filters = []
         params: list[str | int] = []
         for value, condition in (
+            (boot_id, "boot_id = ?"),
             (since, "ts >= ?"),
             (until, "ts < ?"),
             (source, "source = ?"),
@@ -288,7 +292,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser.add_argument("--output", default="-", help="nouveau fichier de sortie, ou - pour stdout (défaut)")
     parser.add_argument("--format", choices=("csv", "jsonl"), default="csv", help="format de sortie (défaut : csv)")
     parser.add_argument("--events", action="store_true", help="exporter la table events au lieu de samples")
-    parser.add_argument("--boot", dest="boot_id", help="limiter les mesures à un boot_id")
+    parser.add_argument("--boot", dest="boot_id", help="limiter les mesures ou événements à un boot_id")
     parser.add_argument("--latest-boot", action="store_true", help="limiter au boot le plus récent")
     parser.add_argument("--since", type=int, help="epoch ms inclusif")
     parser.add_argument("--until", type=int, help="epoch ms exclusif")
@@ -300,20 +304,17 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser.add_argument("--kind", help="filtrer les événements par genre (avec --events)")
     parser.add_argument("--severity", help="filtrer les événements par gravité (avec --events)")
     args = parser.parse_args(argv)
-    if args.events and (
-        args.boot_id is not None or args.latest_boot or args.columns is not None
-        or args.exclude_columns is not None or args.bucket_ms is not None
-    ):
-        parser.error("--boot, --latest-boot, --columns, --exclude-columns et --bucket-ms ne s'appliquent pas à --events")
+    if args.events and any(value is not None for value in (args.columns, args.exclude_columns, args.bucket_ms)):
+        parser.error("--columns, --exclude-columns et --bucket-ms ne s'appliquent pas à --events")
     if not args.events and any(v is not None for v in (args.source, args.kind, args.severity)):
         parser.error("--source, --kind et --severity nécessitent --events")
     try:
-        boot_id = None if args.events else resolve_boot_id(args.db, boot_id=args.boot_id, latest_boot=args.latest_boot)
+        boot_id = resolve_boot_id(args.db, boot_id=args.boot_id, latest_boot=args.latest_boot)
         since, until = resolve_last_minutes(args.last_minutes, args.since, args.until)
         with _output(args.output) as target:
             if args.events:
                 count = export_events(
-                    args.db, target, fmt=args.format, since=since, until=until,
+                    args.db, target, fmt=args.format, boot_id=boot_id, since=since, until=until,
                     source=args.source, kind=args.kind, severity=args.severity,
                 )
             elif args.bucket_ms is not None:

@@ -58,6 +58,7 @@ python -m collector.export --db data/metrics.db --format jsonl --output data/dat
 python -m collector.export --db data/metrics.db --bucket-ms 60000 --output data/minute_avg.csv
 python -m collector.export --db data/metrics.db --boot BOOT_ID --columns ts cpu_util mem_used_mb
 python -m collector.export --db data/metrics.db --events --severity critical --format jsonl
+python -m collector.export --db data/metrics.db --events --latest-boot --format jsonl
 ```
 
 The export reads a consistent snapshot while collection continues, without modifying or migrating the database. In CSV mode it writes one row per sample and a `labels_json` column containing every matching experiment, its notes and time boundaries; in `--format jsonl` mode it preserves native numeric types and writes matching experiments under `labels`. Use `--bucket-ms` to downsample numeric columns into fixed time-bucket averages inside SQLite, or `--events` (with optional `--source`, `--kind`, `--severity`) to export the discrete fault log. An empty array means no annotation; no label is guessed. Missing measurements become empty CSV cells or JSON `null`.
@@ -195,7 +196,7 @@ CPU utilization is missing for an interval when a contributing counter moves bac
 | Error evidence | `kmsg`, `errcounters` |
 | Workload context | `context` |
 
-The schema separates **samples**, **boots**, **events** and **labels**. Columns evolve with discovered readers; unavailable readings remain missing rather than invented values. See [schema.sql](schema.sql) and the [reader catalogue](docs/REFERENCE.md#-what-each-reader-collects).
+The schema separates **samples**, **boots**, **events** and **labels**. Columns evolve with discovered readers; unavailable readings remain missing rather than invented values. Each newly collected event records its boot. An event export filtered by boot includes events with that recorded ID. See [schema.sql](schema.sql) and the [reader catalogue](docs/REFERENCE.md#-what-each-reader-collects).
 
 Each sample has its own `sample_id`; its `ts` remains the original epoch timestamp in milliseconds. Equal timestamps and clock corrections retain every measurement. Older databases receive an atomic, one-time table migration on first use.
 

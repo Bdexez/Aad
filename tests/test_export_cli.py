@@ -100,7 +100,13 @@ class ExportCliTest(unittest.TestCase):
         self.assertEqual(ev_records[0]["source"], "kmsg")
         self.assertIn("1 événement(s)", ev_status)
 
-        for bad in (("--events", "--boot", "a"), ("--events", "--bucket-ms", "1000"), ("--source", "kmsg")):
+        with Storage(self.db, SCHEMA) as storage:
+            storage.add_event(160, "kmsg", "mce", "error", boot_id="a")
+            storage.add_event(170, "kmsg", "mce", "error", boot_id="b")
+        ev_out, _ = self.cli("--events", "--format", "jsonl", "--boot", "a")
+        self.assertEqual([(r["ts"], r["boot_id"]) for r in map(json.loads, ev_out.splitlines())], [(160, "a")])
+
+        for bad in (("--events", "--bucket-ms", "1000"), ("--source", "kmsg")):
             with self.subTest(bad=bad), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as err:
                 export_module.main(["--db", str(self.db), *bad])
             self.assertEqual(err.exception.code, 2)

@@ -13,9 +13,10 @@ import json
 import pathlib
 import sqlite3
 
-from .analyze import analyze_dataset, audit_labels, check_physical_bounds
+from .analysis_core import _numeric_metrics
+from .analyze import _compute_cadence, audit_labels, check_physical_bounds
 from .backup import verify_database
-from .database import resolve_boot_id, resolve_last_minutes
+from .database import read_snapshot, resolve_boot_id, resolve_last_minutes, sample_filter_sql
 from .report import dataset_report
 
 
@@ -29,11 +30,14 @@ def campaign_summary(
     """Agrège les indicateurs clés d'intégrité, de qualité et de projection disque."""
     integrity = verify_database(db)
     rep = dataset_report(db, boot_id=boot_id, since=since, until=until)
-    ana = analyze_dataset(db, boot_id=boot_id, since=since, until=until)
+    where, params = sample_filter_sql(boot_id=boot_id, since=since, until=until, alias="s")
+    with read_snapshot(db) as conn:
+        _, order_column = _numeric_metrics(conn)
+        cadence = _compute_cadence(conn, order_column, where, params, gap_factor=2.0)
     bounds = check_physical_bounds(db, boot_id=boot_id, since=since, until=until)
     labels = audit_labels(db, boot_id=boot_id, since=since, until=until)
 
-    medians = [b["median_dt_ms"] for b in ana["cadence"] if b["median_dt_ms"] and b["median_dt_ms"] > 0]
+    medians = [b["median_dt_ms"] for b in cadence if b["median_dt_ms"] is not None]
     median_dt_ms = (sum(medians) / len(medians)) if medians else None
     bps = integrity["size"]["bytes_per_sample"]
     mib_per_day = None

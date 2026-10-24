@@ -121,6 +121,21 @@ class BaselineDetectorTest(unittest.TestCase):
         self.assertIsNone(result["f1"])
         self.assertIsNone(result["episode_f1"])
 
+    def test_detector_ignores_invalid_numeric_values_in_reference_and_target(self):
+        self.seed_experiment()
+        self.storage.insert_samples([
+            {"ts": 9500, "boot_id": "a", "temp_c": "broken"},
+            {"ts": 10000, "boot_id": "a", "temp_c": float("inf")},
+            {"ts": 18000, "boot_id": "a", "temp_c": "broken"},
+            {"ts": 19000, "boot_id": "a", "temp_c": 85.0},
+        ])
+        self.storage.end_label(20000, self.storage.start_label(18000, "airflow_blocked"))
+        options = dict(baseline_label="normal", since=18000, columns=["temp_c"], min_samples=1, eval_label="airflow_blocked")
+        result = detect_anomalies(self.db, **options)
+        self.assertEqual([(ep["ts_start"], ep["sample_count"]) for ep in result["episodes"]], [(19000, 1)])
+        tuned = tune_threshold(self.db, **options, thresholds=[4.0])
+        self.assertEqual((tuned["best"]["tp"], tuned["best"]["fn"]), (1, 1))
+
     def test_boot_boundary_splits_episodes_and_std_fallback_works_when_mad_is_zero(self):
         # 5 zéros et 1 valeur à 1.0 -> median=0, mad=0, std>0 (repli sur std).
         self.storage.insert_samples([

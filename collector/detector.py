@@ -18,7 +18,7 @@ import math
 import pathlib
 import sqlite3
 
-from .analyze import _MAD_SCALE, _numeric_metrics, _quantile
+from .analysis_core import _MAD_SCALE, _is_finite_number, _numeric_metrics, _quantile
 from .database import read_snapshot, resolve_boot_id, resolve_last_minutes, sample_filter_sql, validate_time_range
 from .export import _output
 from .storage import quote_identifier
@@ -189,6 +189,7 @@ def _fit_baseline(
                     f"SELECT {qc} FROM samples AS s{prefix}{qc} IS NOT NULL",
                     params,
                 )
+                if _is_finite_number(row[0])
             ]
             stats = _robust_center_scale(values)
             if stats is None:
@@ -197,10 +198,13 @@ def _fit_baseline(
                 center, scale, method = stats
                 fitted.append(FeatureBaseline(col, center, scale, method, len(values)))
         else:
-            pairs = conn.execute(
-                f"SELECT {qx}, {qc} FROM samples AS s{prefix}{qx} IS NOT NULL AND {qc} IS NOT NULL",
-                params,
-            ).fetchall()
+            pairs = [
+                (x, y) for x, y in conn.execute(
+                    f"SELECT {qx}, {qc} FROM samples AS s{prefix}{qx} IS NOT NULL AND {qc} IS NOT NULL",
+                    params,
+                )
+                if _is_finite_number(x) and _is_finite_number(y)
+            ]
             n = len(pairs)
             if n < 3:
                 skipped.append(col)
@@ -253,15 +257,17 @@ def _score_sample(
     top_sensor = ""
     n_obs = 0
     for base_fb, value in zip(fitted, values):
-        if value is None:
+        if not _is_finite_number(value):
             continue
         fb = active_group.get(base_fb.column, base_fb) if active_group is not None else base_fb
         expected = fb.center
         if fb.intercept is not None:
-            if control_value is None:
+            if not _is_finite_number(control_value):
                 continue
             expected += fb.intercept + fb.slope * control_value
         z = (value - expected) / fb.scale
+        if not math.isfinite(z):
+            continue
         magnitude = _directional_mag(z, direction)
         if magnitude > max_abs:
             max_abs = magnitude

@@ -15,7 +15,7 @@ import sqlite3
 import sys
 from typing import TextIO
 
-from .analysis_core import _numeric_metrics
+from .analysis_core import _is_finite_number, _numeric_metrics
 from .database import read_snapshot, resolve_boot_id, sample_filter_sql, validate_time_range
 from .detector import _f1_metrics, _label_exists_clause, _roc_pr_auc, _scoped_where, _select_columns
 from .export import _output
@@ -32,7 +32,7 @@ class NeuralDetector:
 
 
 def _is_complete(values: Sequence[object]) -> bool:
-    return all(isinstance(value, (int, float)) and math.isfinite(value) for value in values)
+    return all(_is_finite_number(value) for value in values)
 
 
 def _normal_sample(

@@ -9,12 +9,17 @@ from __future__ import annotations
 from collections.abc import Sequence
 import math
 import sqlite3
+from typing import TypeGuard
 
 from .storage import quote_identifier
 
 _META_COLUMNS = frozenset({"sample_id", "ts", "boot_id"})
 #: Facteur de cohérence normale pour le z-score modifié d'Iglewicz & Hoaglin.
 _MAD_SCALE = 0.6744897501960817
+
+
+def _is_finite_number(value: object) -> TypeGuard[int | float]:
+    return isinstance(value, (int, float)) and math.isfinite(value)
 
 
 def _percentage(part: int, total: int) -> float | None:

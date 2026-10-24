@@ -510,7 +510,7 @@ def detect_anomalies(
         )
 
         episodes: list[dict] = []
-        total_scored = 0
+        total_samples = scored_samples = unscored_positives = 0
         anomalous_samples = 0
         # Pour l'évaluation : on attend la fin de chaque run pour savoir s'il atteint min_samples.
         tp = fp = fn = tn = 0
@@ -593,7 +593,7 @@ def detect_anomalies(
                 if has_group:
                     idx += 1
                 is_pos = bool(row[idx]) if eval_label is not None else False
-                total_scored += 1
+                total_samples += 1
 
                 if _starts_segment(previous, boot, ts, max_gap_ms):
                     smooth_window.clear()
@@ -607,6 +607,7 @@ def detect_anomalies(
                     direction=direction, contributions=z_obs,
                 )
                 if sample is not None:
+                    scored_samples += 1
                     max_abs, rms_z, top_sensor = sample
                     raw_score = rms_z if score_mode == "rms" else max_abs
                     smooth_window.append(raw_score)
@@ -614,6 +615,7 @@ def detect_anomalies(
                     if eval_label is not None:
                         eval_scores.append((sample_score, is_pos))
                 else:
+                    unscored_positives += int(is_pos)
                     max_abs = rms_z = sample_score = 0.0
                     top_sensor = ""
 
@@ -748,9 +750,11 @@ def detect_anomalies(
             "label": target_label,
             "boot_id": boot_id,
             "window": {"since": since, "until": until},
-            "samples": total_scored,
+            "samples": total_samples,
+            "scored_samples": scored_samples,
+            "unscored_samples": total_samples - scored_samples,
             "anomalous_samples": anomalous_samples,
-            "anomalous_pct": (anomalous_samples / total_scored * 100.0) if total_scored else None,
+            "anomalous_pct": (anomalous_samples / total_samples * 100.0) if total_samples else None,
         },
         "score_mode": score_mode,
         "direction": direction,
@@ -764,6 +768,7 @@ def detect_anomalies(
         roc_auc, pr_auc = _roc_pr_auc(eval_scores)
         result["evaluation"] = {
             "label": eval_label,
+            "unscored_positives": unscored_positives,
             **_f1_metrics(tp, fp, fn, tn),
             "roc_auc": roc_auc,
             "pr_auc": pr_auc,
@@ -966,7 +971,8 @@ def tune_threshold(
             r["threshold"],
         ),
     )
-    roc_auc, pr_auc = _roc_pr_auc([(s, p) for _, s, p in scored if s is not None])
+    eval_scores = [(score, pos) for _, score, pos in scored if score is not None]
+    roc_auc, pr_auc = _roc_pr_auc(eval_scores)
     if export_curve is not None:
         curve_path = pathlib.Path(export_curve)
         stream = curve_path.open("x", encoding="utf-8", newline="")
@@ -988,6 +994,9 @@ def tune_threshold(
     return {
         "eval_label": eval_label,
         "samples": len(scored),
+        "scored_samples": len(eval_scores),
+        "unscored_samples": len(scored) - len(eval_scores),
+        "unscored_positives": sum(score is None and positive for _, score, positive in scored),
         "min_samples": min_samples,
         "max_gap_ms": max_gap_ms,
         "roc_auc": roc_auc,
@@ -1058,6 +1067,8 @@ def benchmark_configs(
                 "control_for": ctrl,
                 "group_by": grp,
                 "score_mode": mode,
+                "scored_samples": tuned["scored_samples"],
+                "unscored_samples": tuned["unscored_samples"],
                 "roc_auc": tuned["roc_auc"],
                 "pr_auc": tuned["pr_auc"],
                 "best_threshold": tuned["best"]["threshold"],
@@ -1385,6 +1396,8 @@ def main(argv: Sequence[str] | None = None) -> None:
         pct = "indéfinie" if tgt["anomalous_pct"] is None else f"{tgt['anomalous_pct']:.1f} %"
         print(f"Référence : {base['samples']} mesures, {base['features_used']} métrique(s) active(s)", file=stream)
         print(f"Cible     : {tgt['samples']} mesures, {tgt['anomalous_samples']} anormale(s) ({pct})", file=stream)
+        if tgt["unscored_samples"]:
+            print(f"            {tgt['unscored_samples']} mesure(s) sans score", file=stream)
         print(f"Épisodes  : {len(result['episodes'])} (seuil z >= {result['threshold']}, min {result['min_samples']} mesures)", file=stream)
         for idx, ep in enumerate(result["episodes"], 1):
             contribs = ", ".join(

@@ -349,7 +349,9 @@ Passing `--control-for COLUMN` fits a linear baseline per sensor against the
 selected workload/context metric and scores residuals instead of raw values.
 Models can be saved and reused via `--save-model` / `--load-model`. Passing
 `--eval-label` computes sample-level `tp`, `fp`, `fn`, `tn`, `precision`,
-`recall` and `f1`.
+`recall` and `f1`. The JSON report counts measurements that received a score
+and reports unscored positives. F1 uses the full target, treating unscored rows
+as negative predictions. ROC-AUC and average precision use scored rows.
 
 ### Neural autoencoder
 

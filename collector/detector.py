@@ -615,6 +615,7 @@ def detect_anomalies(
                     if eval_label is not None:
                         eval_scores.append((sample_score, is_pos))
                 else:
+                    smooth_window.clear()
                     unscored_positives += int(is_pos)
                     max_abs = rms_z = sample_score = 0.0
                     top_sensor = ""
@@ -959,6 +960,7 @@ def tune_threshold(
                 smooth_window.append(raw_score)
                 sample_score: float | None = sum(smooth_window) / len(smooth_window)
             else:
+                smooth_window.clear()
                 sample_score = None
             scored.append((starts_segment, sample_score, is_pos))
 

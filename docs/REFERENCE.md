@@ -342,7 +342,7 @@ or time/boot window, streams target samples from a read-only snapshot, and
 groups consecutive excursions (`max |z| >= --threshold` for at least
 `--min-samples` ticks) into episodes annotated with their top contributing
 sensors and nearby `events` within `--event-margin-ms` (default 5000 ms).
-Boot changes and clock regressions start new episodes and reset score smoothing.
+Boot changes, clock regressions and unscored ticks break episodes and reset score smoothing.
 Use `--max-gap-ms` to apply the same boundary after a long sampling gap in
 detection, threshold tuning and benchmarks.
 Passing `--control-for COLUMN` fits a linear baseline per sensor against the

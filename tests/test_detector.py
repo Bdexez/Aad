@@ -212,6 +212,23 @@ class BaselineDetectorTest(unittest.TestCase):
         self.assertEqual(tuned["best"]["episodes"], len(actual["episodes"]))
         self.assertEqual(tuned["best"]["tp"], actual["evaluation"]["tp"])
 
+    def test_scoring_and_calibration_clear_smoothing_after_an_unscored_tick(self):
+        self.seed_experiment()
+        self.storage.insert_samples([
+            {"ts": 20000, "boot_id": "a", "temp_c": 85.0},
+            {"ts": 21000, "boot_id": "a", "temp_c": None},
+            {"ts": 22000, "boot_id": "a", "temp_c": 50.0},
+        ])
+        self.storage.end_label(21000, self.storage.start_label(20000, "airflow_blocked"))
+        kwargs = dict(
+            baseline_label="normal", since=20000, eval_label="airflow_blocked",
+            columns=["temp_c"], smooth=3, min_samples=1,
+        )
+        actual = detect_anomalies(self.db, **kwargs)
+        self.assertEqual([ep["ts_start"] for ep in actual["episodes"]], [20000])
+        tuned = tune_threshold(self.db, **kwargs, thresholds=[4.0])
+        self.assertEqual(tuned["best"]["fp"], 0)
+
     def test_save_and_load_baseline_model_roundtrip_and_no_overwrite(self):
         self.seed_experiment()
         model_path = self.db.with_name("baseline.json")

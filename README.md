@@ -122,9 +122,12 @@ python -m collector.detector --db data/metrics.db --load-model baseline.json --e
 python -m collector.detector --db data/metrics.db --baseline-label normal --group-by is_gaming --eval-label airflow_blocked --tune-threshold
 python -m collector.detector --db data/metrics.db --baseline-label normal --control-for cpu_util --group-by is_gaming --eval-label airflow_blocked --benchmark
 python -m collector.detector --load-model baseline.json --inspect-model
+python -m collector.detector --db data/metrics.db --baseline-label normal --baseline-until 1794300000000 --target-label normal --since 1794300000000 --until 1794386400000 --calibrate-quantile 0.99 --json
 ```
 
 The detector fits a robust per-metric baseline (median/MAD with sample-std fallback, skipping constant sensors), optionally conditioned on a workload/context metric (`--control-for`) via linear-regression residuals so high temperatures under heavy load remain normal while elevated temperatures at idle are flagged. It streams target samples from a read-only snapshot, groups consecutive excursions (`--threshold`, `--min-samples`) into episodes annotated with top contributing sensors and nearby kernel/hardware events (`--event-margin-ms`), supports JSON model persistence (`--save-model`/`--load-model`), reports precision/recall/F1 against `--eval-label`, and calibrates optimal thresholds via `--tune-threshold`.
+
+`--calibrate-quantile` estimates a threshold from scores on a separate normal window. Use the returned `threshold` with the same model and scoring options on a held-out test window.
 
 ## Neural anomaly detection
 

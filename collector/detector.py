@@ -825,7 +825,8 @@ def _evaluate_scores_at_threshold(
 def tune_threshold(
     db: str | pathlib.Path,
     *,
-    eval_label: str,
+    eval_label: str | None = None,
+    calibration_quantile: float | None = None,
     baseline_label: str | None = None,
     baseline_boot: str | None = None,
     baseline_since: int | None = None,
@@ -847,7 +848,7 @@ def tune_threshold(
     load_model: str | pathlib.Path | None = None,
     export_curve: str | pathlib.Path | None = None,
 ) -> dict:
-    """Évalue une grille de seuils z en une passe et sélectionne le meilleur F1."""
+    """Ajuste un seuil par F1 sur des labels ou par quantile sur une cible normale."""
     if score_mode not in ("max", "rms"):
         raise ValueError("--score-mode doit valoir 'max' ou 'rms'")
     if direction not in ("both", "high", "low"):
@@ -856,9 +857,17 @@ def tune_threshold(
         raise ValueError("--smooth doit être >= 1")
     if max_gap_ms is not None and max_gap_ms < 1:
         raise ValueError("--max-gap-ms doit être >= 1")
-    eval_label = eval_label.strip()
-    if not eval_label:
-        raise ValueError("--eval-label ne peut pas être vide")
+    if calibration_quantile is None:
+        if eval_label is None or not eval_label.strip():
+            raise ValueError("--eval-label ne peut pas être vide")
+        eval_label = eval_label.strip()
+    else:
+        if not 0 < calibration_quantile < 1:
+            raise ValueError("--calibrate-quantile doit être compris strictement entre 0 et 1")
+        if eval_label is not None or thresholds is not None or export_curve is not None:
+            raise ValueError("--calibrate-quantile exclut --eval-label, --thresholds et --export-curve")
+        if target_label is None and (since is None or until is None):
+            raise ValueError("spécifiez --target-label ou une fenêtre --since/--until normale pour la calibration")
     if min_samples < 1:
         raise ValueError("--min-samples doit être >= 1")
     grid = list(_DEFAULT_TUNE_THRESHOLDS if thresholds is None else thresholds)
@@ -879,6 +888,14 @@ def tune_threshold(
         numeric_names = [name for name, _ in metrics]
         all_cols = {f[1] for f in conn.execute("PRAGMA table_info(samples)").fetchall()}
         selected = _select_columns(numeric_names, columns, exclude_columns)
+
+        if calibration_quantile is not None and load_model is None:
+            filters = [scope.removeprefix(" WHERE ") for scope in (base_where, target_where) if scope]
+            overlap = " WHERE " + " AND ".join(filters) if filters else ""
+            if conn.execute(
+                f"SELECT 1 FROM samples AS s{overlap} LIMIT 1", [*base_params, *target_params],
+            ).fetchone():
+                raise ValueError("les fenêtres de référence et de calibration partagent des mesures")
 
         grouped_fitted: dict[str, dict[str, FeatureBaseline]] = {}
         if load_model is not None:
@@ -924,7 +941,7 @@ def tune_threshold(
         projection = ", ".join(f"s.{quote_identifier(fb.column)}" for fb in fitted)
         control_select = f", s.{quote_identifier(control_for)}" if control_for is not None else ""
         group_select = f", s.{quote_identifier(group_by)}" if group_by is not None else ""
-        clause, e_params = _label_exists_clause(eval_label)
+        clause, e_params = ("0", []) if eval_label is None else _label_exists_clause(eval_label)
         cursor = conn.execute(
             f"SELECT s.boot_id, s.ts, {projection}{control_select}{group_select}, ({clause})"
             f" FROM samples AS s{target_where}"
@@ -963,6 +980,29 @@ def tune_threshold(
                 smooth_window.clear()
                 sample_score = None
             scored.append((starts_segment, sample_score, is_pos))
+
+    if calibration_quantile is not None:
+        ordered_scores = sorted(score for _, score, _ in scored if score is not None)
+        if not ordered_scores:
+            raise ValueError("aucune mesure de calibration n'a reçu de score")
+        rank = math.ceil(calibration_quantile * len(ordered_scores))
+        calibration_score = ordered_scores[rank - 1]
+        threshold = math.nextafter(calibration_score, math.inf)
+        if not math.isfinite(threshold):
+            raise ValueError("les scores de calibration dépassent les valeurs de seuil représentables")
+        return {
+            "target": {"label": target_label, "boot_id": boot_id, "since": since, "until": until},
+            "quantile": calibration_quantile,
+            "quantile_score": calibration_score,
+            "threshold": threshold,
+            "samples": len(scored),
+            "scored_samples": len(ordered_scores),
+            "unscored_samples": len(scored) - len(ordered_scores),
+            "score_mode": score_mode,
+            "direction": direction,
+            "smooth": smooth,
+            "max_gap_ms": max_gap_ms,
+        }
 
     results = [_evaluate_scores_at_threshold(scored, t, min_samples) for t in sorted(set(grid))]
     best = max(
@@ -1210,13 +1250,16 @@ def main(argv: Sequence[str] | None = None) -> None:
                         help="exporter les épisodes détectés en JSON compatible `label import`")
     parser.add_argument("--label-name", default="candidate_anomaly",
                         help="nom de label pour --export-labels (défaut : candidate_anomaly)")
-    parser.add_argument("--tune-threshold", action="store_true",
+    calibration = parser.add_mutually_exclusive_group()
+    calibration.add_argument("--tune-threshold", action="store_true",
                         help="calibrer le seuil optimal (F1) sur --eval-label")
-    parser.add_argument("--benchmark", action="store_true",
+    calibration.add_argument("--calibrate-quantile", type=float,
+                             help="calibrer le seuil par quantile sur une fenêtre normale distincte")
+    calibration.add_argument("--benchmark", action="store_true",
                         help="comparer plusieurs stratégies (raw/control-for/group-by × max/rms) sur --eval-label")
-    parser.add_argument("--check-model", action="store_true",
+    calibration.add_argument("--check-model", action="store_true",
                         help="vérifier la compatibilité de --load-model avec la base cible")
-    parser.add_argument("--inspect-model", action="store_true",
+    calibration.add_argument("--inspect-model", action="store_true",
                         help="afficher les paramètres appris de --load-model sans ouvrir de base")
     parser.add_argument("--thresholds", nargs="+", type=float,
                         help="grille de seuils personnalisée pour --tune-threshold")
@@ -1234,8 +1277,6 @@ def main(argv: Sequence[str] | None = None) -> None:
         parser.error("spécifiez une référence (--baseline-label, --baseline-boot, --baseline-since/--baseline-until ou --load-model)")
     if (args.check_model or args.inspect_model) and args.load_model is None:
         parser.error("--check-model et --inspect-model nécessitent --load-model")
-    if args.tune_threshold and args.benchmark:
-        parser.error("--tune-threshold et --benchmark sont mutuellement exclusifs")
     if (args.tune_threshold or args.benchmark) and not args.eval_label:
         parser.error("--tune-threshold et --benchmark nécessitent --eval-label")
     if args.benchmark and args.load_model is not None:
@@ -1276,10 +1317,11 @@ def main(argv: Sequence[str] | None = None) -> None:
                 thresholds=args.thresholds,
                 min_samples=args.min_samples,
             )
-        elif args.tune_threshold:
+        elif args.tune_threshold or args.calibrate_quantile is not None:
             result = tune_threshold(
                 args.db,
                 eval_label=args.eval_label,
+                calibration_quantile=args.calibrate_quantile,
                 baseline_label=args.baseline_label,
                 baseline_boot=args.baseline_boot,
                 baseline_since=args.baseline_since,
@@ -1374,6 +1416,14 @@ def main(argv: Sequence[str] | None = None) -> None:
                     f"best_f1={fmt(row['best_f1'])} (z>={row['best_threshold']})",
                     file=stream,
                 )
+            return
+
+        if args.calibrate_quantile is not None:
+            print(
+                f"Calibration au quantile {result['quantile']:g} "
+                f"({result['scored_samples']}/{result['samples']} mesures scorées) — seuil : {result['threshold']!r}",
+                file=stream,
+            )
             return
 
         if args.tune_threshold:

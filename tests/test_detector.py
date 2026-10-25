@@ -3,6 +3,7 @@ from __future__ import annotations
 from contextlib import redirect_stderr, redirect_stdout
 import io
 import json
+import math
 import pathlib
 import tempfile
 import unittest
@@ -332,6 +333,31 @@ class BaselineDetectorTest(unittest.TestCase):
         with redirect_stdout(io.StringIO()) as out:
             detector_module.main([*args, "--benchmark"])
         self.assertTrue(all(run["best_recall"] == 0.0 for run in json.loads(out.getvalue())["runs"]))
+
+    def test_normal_calibration_uses_disjoint_samples_and_excludes_quantile_ties(self):
+        self.seed_experiment()
+        self.storage.insert_samples([
+            {"ts": 20000 + i * 1000, "boot_id": "a", "temp_c": value}
+            for i, value in enumerate([50.0, 51.0, 51.0, 52.0])
+        ])
+        self.storage.end_label(24000, self.storage.start_label(20000, "normal"))
+        common = dict(baseline_label="normal", target_label="normal", since=20000, columns=["temp_c"])
+        with self.assertRaisesRegex(ValueError, "partagent des mesures"):
+            tune_threshold(self.db, **common, calibration_quantile=0.75)
+
+        with redirect_stdout(io.StringIO()) as out:
+            detector_module.main([
+                "--db", str(self.db), "--baseline-label", "normal", "--baseline-until", "11000",
+                "--target-label", "normal", "--since", "20000", "--columns", "temp_c",
+                "--calibrate-quantile", "0.75", "--json",
+            ])
+        calibrated = json.loads(out.getvalue())
+        self.assertEqual(calibrated["scored_samples"], 4)
+        self.assertEqual(calibrated["threshold"], math.nextafter(calibrated["quantile_score"], math.inf))
+        result = detect_anomalies(
+            self.db, **common, baseline_until=11000, threshold=calibrated["threshold"], min_samples=1,
+        )
+        self.assertEqual(result["target"]["anomalous_samples"], 1)
 
     def test_group_by_fits_separate_regime_baselines_and_persists_in_model(self):
         self.storage.ensure_columns(["is_gaming"])

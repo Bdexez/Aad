@@ -6,8 +6,10 @@ import json
 import pathlib
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from collector import __main__ as cli_entry
+from collector import summary
 from collector.main import SCHEMA
 from collector.storage import Storage
 
@@ -60,6 +62,21 @@ class UnifiedCliEntryPointTest(unittest.TestCase):
             cli_entry.main(["does-not-exist"])
         self.assertEqual(exc.exception.code, 2)
         self.assertIn("commande inconnue", err.getvalue())
+
+    def test_summary_reads_one_snapshot_while_collection_continues(self):
+        dataset_report = summary.dataset_report
+        with Storage(self.db, SCHEMA) as active:
+            def insert_after_integrity(db, **scope):
+                active.insert_samples([{"ts": 2500, "boot_id": "a", "temp_c": 40}])
+                active.start_label(1000, "concurrent")
+                return dataset_report(db, **scope)
+
+            with patch.object(summary, "dataset_report", insert_after_integrity):
+                result = summary.campaign_summary(self.db)
+            self.assertEqual(active.count_samples(), 3)
+        self.assertEqual(result["integrity"]["counts"]["samples"], 2)
+        self.assertEqual(result["samples"]["count"], 2)
+        self.assertEqual(result["labels_audit"]["total_windows"], 0)
 
     def test_every_registered_subcommand_supports_help(self):
         for cmd in cli_entry.COMMANDS:

@@ -8,7 +8,10 @@ import json
 import pathlib
 import sqlite3
 
-from .database import has_event_boot_id, read_snapshot, resolve_boot_id, resolve_last_minutes, sample_filter_sql, validate_time_range
+from .database import (
+    SnapshotSource, has_event_boot_id, read_snapshot, resolve_boot_id, resolve_last_minutes,
+    sample_filter_sql, validate_time_range,
+)
 from .storage import quote_identifier
 
 
@@ -17,7 +20,7 @@ def _percentage(part: int, total: int) -> float | None:
 
 
 def dataset_report(
-    db: str | pathlib.Path,
+    db: SnapshotSource,
     *,
     boot_id: str | None = None,
     since: int | None = None,

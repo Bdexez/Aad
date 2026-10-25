@@ -28,14 +28,14 @@ def campaign_summary(
     until: int | None = None,
 ) -> dict:
     """Agrège les indicateurs clés d'intégrité, de qualité et de projection disque."""
-    integrity = verify_database(db)
-    rep = dataset_report(db, boot_id=boot_id, since=since, until=until)
     where, params = sample_filter_sql(boot_id=boot_id, since=since, until=until, alias="s")
     with read_snapshot(db) as conn:
+        integrity = verify_database(db, snapshot=conn)
+        rep = dataset_report(conn, boot_id=boot_id, since=since, until=until)
         _, order_column = _numeric_metrics(conn)
         cadence = _compute_cadence(conn, order_column, where, params, gap_factor=2.0)
-    bounds = check_physical_bounds(db, boot_id=boot_id, since=since, until=until)
-    labels = audit_labels(db, boot_id=boot_id, since=since, until=until)
+        bounds = check_physical_bounds(conn, boot_id=boot_id, since=since, until=until)
+        labels = audit_labels(conn, boot_id=boot_id, since=since, until=until)
 
     medians = [b["median_dt_ms"] for b in cadence if b["median_dt_ms"] is not None]
     median_dt_ms = (sum(medians) / len(medians)) if medians else None

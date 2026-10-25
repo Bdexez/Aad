@@ -26,7 +26,10 @@ from .analysis_core import (
     _quantile,
     _spearman_lists,
 )
-from .database import has_event_boot_id, read_snapshot, resolve_boot_id, resolve_last_minutes, sample_filter_sql, validate_time_range
+from .database import (
+    SnapshotSource, has_event_boot_id, read_snapshot, resolve_boot_id, resolve_last_minutes,
+    sample_filter_sql, validate_time_range,
+)
 from .storage import quote_identifier
 
 
@@ -162,7 +165,7 @@ def _compute_label_summary(
 
 
 def analyze_dataset(
-    db: str | pathlib.Path,
+    db: SnapshotSource,
     *,
     boot_id: str | None = None,
     since: int | None = None,
@@ -475,7 +478,7 @@ def detect_outliers(
 
 
 def audit_labels(
-    db: str | pathlib.Path,
+    db: SnapshotSource,
     *,
     boot_id: str | None = None,
     since: int | None = None,
@@ -732,7 +735,7 @@ def _physical_bounds_for(column: str) -> tuple[float | None, float | None, str] 
 
 
 def check_physical_bounds(
-    db: str | pathlib.Path,
+    db: SnapshotSource,
     *,
     boot_id: str | None = None,
     since: int | None = None,

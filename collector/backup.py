@@ -33,10 +33,10 @@ def _sidecar_size(path: pathlib.Path, suffix: str) -> int:
         return 0
 
 
-def verify_database(db: str | pathlib.Path) -> dict:
+def verify_database(db: str | pathlib.Path, *, snapshot: sqlite3.Connection | None = None) -> dict:
     """Vérifie l'intégrité et le schéma d'une base SQLite en lecture seule."""
     path = pathlib.Path(db)
-    with read_snapshot(path) as conn:
+    with read_snapshot(path if snapshot is None else snapshot) as conn:
         quick_check = conn.execute("PRAGMA quick_check").fetchone()[0]
         if quick_check != "ok":
             raise sqlite3.DatabaseError(f"quick_check a échoué: {quick_check}")

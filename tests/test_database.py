@@ -32,6 +32,18 @@ class ReadSnapshotTest(unittest.TestCase):
         with read_snapshot(self.db) as conn:
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM samples").fetchone()[0], 1)
 
+    def test_borrowing_a_snapshot_keeps_its_view_and_connection_open(self):
+        with read_snapshot(self.db) as conn:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM samples").fetchone()[0], 0)
+            self.storage.insert_samples([{"ts": 1, "boot_id": "a"}])
+            with read_snapshot(conn) as borrowed:
+                self.assertIs(borrowed, conn)
+                self.assertEqual(borrowed.execute("SELECT COUNT(*) FROM samples").fetchone()[0], 0)
+            self.assertTrue(conn.in_transaction)
+        with self.assertRaisesRegex(ValueError, "snapshot actif"):
+            with read_snapshot(self.storage.conn):
+                self.fail("borrowed a writing connection")
+
     def test_exception_closes_the_snapshot_connection(self):
         with self.assertRaisesRegex(ValueError, "consumer failed"):
             with read_snapshot(self.db) as conn:

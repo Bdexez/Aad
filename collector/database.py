@@ -10,6 +10,9 @@ import sqlite3
 import time
 
 
+SnapshotSource = str | pathlib.Path | sqlite3.Connection
+
+
 def validate_time_range(since: int | None, until: int | None) -> None:
     """Valide une fenêtre semi-ouverte [since, until) en epoch ms."""
     if since is not None and until is not None and until <= since:
@@ -90,8 +93,15 @@ def has_event_boot_id(conn: sqlite3.Connection) -> bool:
 
 
 @contextmanager
-def read_snapshot(path: str | pathlib.Path, *, timeout: float = 5.0) -> Iterator[sqlite3.Connection]:
+def read_snapshot(path: SnapshotSource, *, timeout: float = 5.0) -> Iterator[sqlite3.Connection]:
+    """Ouvre un snapshot ou emprunte un snapshot actif appartenant à l'appelant."""
+    if isinstance(path, sqlite3.Connection):
+        if not path.in_transaction or not path.execute("PRAGMA query_only").fetchone()[0]:
+            raise ValueError("la connexion doit appartenir à un snapshot actif en lecture seule")
+        yield path
+        return
     uri = pathlib.Path(path).resolve().as_uri() + "?mode=ro"
     with closing(sqlite3.connect(uri, uri=True, isolation_level=None, timeout=timeout)) as conn:
+        conn.execute("PRAGMA query_only = ON")
         conn.execute("BEGIN")
         yield conn

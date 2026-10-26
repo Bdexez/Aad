@@ -14,7 +14,7 @@ import pathlib
 import sqlite3
 
 from .analyze import _numeric_metrics, analyze_dataset, audit_labels, check_physical_bounds
-from .database import read_snapshot, resolve_boot_id, resolve_last_minutes, sample_filter_sql, validate_time_range
+from .database import SnapshotSource, read_snapshot, resolve_boot_id, resolve_last_minutes, sample_filter_sql, validate_time_range
 from .detector import detect_anomalies
 from .report import dataset_report
 from .storage import quote_identifier
@@ -44,7 +44,7 @@ def _sparkline_svg(values: list[float], width: int = 160, height: int = 28) -> s
 
 
 def _fetch_sparklines(
-    db: str | pathlib.Path,
+    db: SnapshotSource,
     *,
     boot_id: str | None,
     since: int | None,
@@ -101,23 +101,24 @@ def render_html_report(
 ) -> str:
     """Produit le document HTML complet depuis une base existante en lecture seule."""
     validate_time_range(since, until)
-    rep = dataset_report(db, boot_id=boot_id, since=since, until=until)
-    ana = analyze_dataset(db, boot_id=boot_id, since=since, until=until)
-    aud = audit_labels(db, boot_id=boot_id, since=since, until=until)
-    bounds = check_physical_bounds(db, boot_id=boot_id, since=since, until=until)
-    sparks = _fetch_sparklines(db, boot_id=boot_id, since=since, until=until)
     detection = None
-    if baseline_label is not None or load_model is not None:
-        detection = detect_anomalies(
-            db,
-            baseline_label=baseline_label,
-            load_model=load_model,
-            boot_id=boot_id,
-            since=since,
-            until=until,
-            threshold=threshold,
-            min_samples=min_samples,
-        )
+    with read_snapshot(db) as conn:
+        rep = dataset_report(conn, boot_id=boot_id, since=since, until=until)
+        ana = analyze_dataset(conn, boot_id=boot_id, since=since, until=until)
+        aud = audit_labels(conn, boot_id=boot_id, since=since, until=until)
+        bounds = check_physical_bounds(conn, boot_id=boot_id, since=since, until=until)
+        sparks = _fetch_sparklines(conn, boot_id=boot_id, since=since, until=until)
+        if baseline_label is not None or load_model is not None:
+            detection = detect_anomalies(
+                conn,
+                baseline_label=baseline_label,
+                load_model=load_model,
+                boot_id=boot_id,
+                since=since,
+                until=until,
+                threshold=threshold,
+                min_samples=min_samples,
+            )
 
     esc = html.escape
     samples = rep["samples"]

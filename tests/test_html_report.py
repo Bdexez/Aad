@@ -5,6 +5,7 @@ import io
 import pathlib
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from collector import html_report as html_module
 from collector.html_report import render_html_report, write_html_report
@@ -49,6 +50,22 @@ class HtmlReportTest(unittest.TestCase):
         with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as exc:
             html_module.main(["--db", str(self.db), "--output", str(out_path)])
         self.assertEqual(exc.exception.code, 2)
+
+    def test_report_sections_agree_while_collection_writes(self):
+        self.storage.insert_samples([
+            {"ts": 1000, "boot_id": "a", "temp_c": 40.0},
+            {"ts": 2000, "boot_id": "a", "temp_c": 45.0},
+        ])
+        analyze = html_module.analyze_dataset
+
+        def append_then_analyze(db, **scope):
+            self.storage.insert_samples([{"ts": 3000, "boot_id": "a", "temp_c": 50.0}])
+            return analyze(db, **scope)
+
+        with patch.object(html_module, "analyze_dataset", append_then_analyze):
+            doc = render_html_report(self.db)
+        self.assertIn("<code>temp_c</code></td><td>2 / 2</td>", doc)
+        self.assertEqual(self.storage.count_samples(), 3)
 
     def test_embeds_detected_episodes_when_baseline_label_is_provided(self):
         rows = [

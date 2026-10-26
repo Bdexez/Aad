@@ -19,7 +19,7 @@ import pathlib
 import sqlite3
 
 from .analysis_core import _MAD_SCALE, _is_finite_number, _numeric_metrics, _quantile
-from .database import read_snapshot, resolve_boot_id, resolve_last_minutes, sample_filter_sql, validate_time_range
+from .database import SnapshotSource, read_snapshot, resolve_boot_id, resolve_last_minutes, sample_filter_sql, validate_time_range
 from .export import _output
 from .storage import quote_identifier
 
@@ -348,7 +348,7 @@ def _roc_pr_auc(scored: Sequence[tuple[float, bool]]) -> tuple[float | None, flo
 
 
 def detect_anomalies(
-    db: str | pathlib.Path,
+    db: SnapshotSource,
     *,
     baseline_label: str | None = None,
     baseline_boot: str | None = None,

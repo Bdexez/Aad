@@ -11,10 +11,19 @@ import time
 
 
 SnapshotSource = str | pathlib.Path | sqlite3.Connection
+_SQLITE_INT_MIN = -(1 << 63)
+_SQLITE_INT_MAX = (1 << 63) - 1
+
+
+def validate_epoch_ms(value: int | None, option: str) -> None:
+    if value is not None and not _SQLITE_INT_MIN <= value <= _SQLITE_INT_MAX:
+        raise ValueError(f"{option} dépasse la plage des horodatages SQLite")
 
 
 def validate_time_range(since: int | None, until: int | None) -> None:
     """Valide une fenêtre semi-ouverte [since, until) en epoch ms."""
+    validate_epoch_ms(since, "--since")
+    validate_epoch_ms(until, "--until")
     if since is not None and until is not None and until <= since:
         raise ValueError("--until doit être supérieur à --since")
 
@@ -34,7 +43,12 @@ def resolve_last_minutes(
     if not math.isfinite(last_minutes) or last_minutes <= 0:
         raise ValueError("--last-minutes doit être un nombre fini > 0")
     now = int(time.time() * 1000) if now_ms_fn is None else now_ms_fn()
-    return now - int(last_minutes * 60_000), None
+    duration_ms = last_minutes * 60_000
+    if not math.isfinite(duration_ms):
+        raise ValueError("--last-minutes dépasse la plage des horodatages SQLite")
+    cutoff = now - int(duration_ms)
+    validate_epoch_ms(cutoff, "--last-minutes")
+    return cutoff, None
 
 
 def resolve_boot_id(

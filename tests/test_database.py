@@ -74,6 +74,12 @@ class ReadSnapshotTest(unittest.TestCase):
             resolve_last_minutes(5.0, 100, None)
         with self.assertRaises(ValueError):
             resolve_last_minutes(0.0, None, None)
+        for since, until in ((-(1 << 63) - 1, None), (None, 1 << 63)):
+            with self.subTest(since=since, until=until), self.assertRaisesRegex(ValueError, "SQLite"):
+                validate_time_range(since, until)
+        for minutes in (1e20, 1e308):
+            with self.subTest(minutes=minutes), self.assertRaisesRegex(ValueError, "--last-minutes"):
+                resolve_last_minutes(minutes, None, None)
 
     def test_resolve_boot_id_picks_most_recent_boot_and_rejects_conflict(self):
         self.storage.insert_samples([

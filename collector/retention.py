@@ -16,7 +16,7 @@ import pathlib
 import sqlite3
 import time
 
-from .database import read_snapshot
+from .database import read_snapshot, validate_epoch_ms
 
 
 def prune_database(
@@ -28,6 +28,7 @@ def prune_database(
     vacuum: bool = False,
 ) -> dict:
     """Purge les mesures, événements (et boots orphelins) antérieurs à `before_ts`."""
+    validate_epoch_ms(before_ts, "--before-ts")
     path = pathlib.Path(db)
     if not path.is_file():
         raise FileNotFoundError(f"base introuvable: {path}")
@@ -182,7 +183,11 @@ def main(argv: Sequence[str] | None = None) -> None:
             if args.keep_days is not None:
                 if not math.isfinite(args.keep_days) or args.keep_days <= 0:
                     parser.error("--keep-days doit être un nombre fini > 0")
-                before_ts = int(time.time() * 1000) - int(args.keep_days * 86_400_000)
+                duration_ms = args.keep_days * 86_400_000
+                if not math.isfinite(duration_ms):
+                    parser.error("--keep-days dépasse la plage des horodatages SQLite")
+                before_ts = int(time.time() * 1000) - int(duration_ms)
+                validate_epoch_ms(before_ts, "--keep-days")
             else:
                 before_ts = args.before_ts
             result = prune_database(

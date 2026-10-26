@@ -7,6 +7,7 @@ import math
 import pathlib
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from collector import detector as detector_module
 from collector.detector import benchmark_configs, check_model_compatibility, detect_anomalies, tune_threshold
@@ -480,6 +481,15 @@ class BaselineDetectorTest(unittest.TestCase):
         self.assertIsNotNone(res["evaluation"]["pr_auc"])
         # 1 pic négatif isolé (90°C) devance les 4 positifs (82..88°C) -> AP exacte = (1/2+2/3+3/4+4/5)/4
         self.assertAlmostEqual(res["evaluation"]["pr_auc"], (0.5 + 2 / 3 + 0.75 + 0.8) / 4)
+
+    def test_partial_score_export_is_removed_if_header_cannot_be_written(self):
+        self.seed_experiment()
+        output = self.db.with_suffix(".csv")
+        with patch.object(detector_module.csv, "writer") as writer:
+            writer.return_value.writerow.side_effect = OSError("destination full")
+            with self.assertRaisesRegex(OSError, "destination full"):
+                detect_anomalies(self.db, baseline_label="normal", export_scores=output)
+        self.assertFalse(output.exists())
 
     def test_benchmark_configs_ranks_strategies_by_auc_and_f1(self):
         self.seed_experiment()

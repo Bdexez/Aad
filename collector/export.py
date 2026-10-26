@@ -270,7 +270,7 @@ def export_events(
 
 
 @contextmanager
-def _output(destination: str):
+def _output(destination: str | pathlib.Path):
     if destination == "-":
         yield sys.stdout
         return

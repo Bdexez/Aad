@@ -16,6 +16,7 @@ import sqlite3
 from .analyze import _numeric_metrics, analyze_dataset, audit_labels, check_physical_bounds
 from .database import SnapshotSource, read_snapshot, resolve_boot_id, resolve_last_minutes, sample_filter_sql, validate_time_range
 from .detector import detect_anomalies
+from .export import _output
 from .report import dataset_report
 from .storage import quote_identifier
 
@@ -248,13 +249,8 @@ def write_html_report(
         threshold=threshold, min_samples=min_samples,
     )
     dest = pathlib.Path(output)
-    stream = dest.open("x", encoding="utf-8")
-    try:
-        with stream:
-            stream.write(html_text)
-    except BaseException:
-        dest.unlink(missing_ok=True)
-        raise
+    with _output(dest) as stream:
+        stream.write(html_text)
     return dest
 
 

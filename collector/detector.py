@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 from collections import deque
 from collections.abc import Sequence
+from contextlib import nullcontext
 import csv
 from dataclasses import dataclass
 import json
@@ -90,14 +91,9 @@ def save_baseline_model(
         payload["grouped_features"] = {
             k: [_serialize_feature(f) for f in v] for k, v in grouped_features.items()
         }
-    stream = target.open("x", encoding="utf-8")
-    try:
-        with stream:
-            json.dump(payload, stream, ensure_ascii=False, indent=2)
-            stream.write("\n")
-    except BaseException:
-        target.unlink(missing_ok=True)
-        raise
+    with _output(target) as stream:
+        json.dump(payload, stream, ensure_ascii=False, indent=2)
+        stream.write("\n")
     return target
 
 
@@ -575,13 +571,12 @@ def detect_anomalies(
         has_group = group_by is not None
 
         scores_path = pathlib.Path(export_scores) if export_scores is not None else None
-        scores_stream = scores_path.open("x", encoding="utf-8", newline="") if scores_path is not None else None
-        scores_writer = csv.writer(scores_stream, lineterminator="\n") if scores_stream is not None else None
-        if scores_writer is not None:
-            scores_writer.writerow(["ts", "boot_id", "score", "max_abs_z", "rms_z", "top_sensor", "exceeds_threshold"])
-        smooth_window: deque[float] = deque(maxlen=smooth)
-        previous: tuple[str, int] | None = None
-        try:
+        with _output(scores_path) if scores_path is not None else nullcontext() as scores_stream:
+            scores_writer = csv.writer(scores_stream, lineterminator="\n") if scores_stream is not None else None
+            if scores_writer is not None:
+                scores_writer.writerow(["ts", "boot_id", "score", "max_abs_z", "rms_z", "top_sensor", "exceeds_threshold"])
+            smooth_window: deque[float] = deque(maxlen=smooth)
+            previous: tuple[str, int] | None = None
             for row in cursor:
                 boot, ts = row[:2]
                 values = row[2 : 2 + n_feat]
@@ -654,15 +649,6 @@ def detect_anomalies(
                             fn += 1
                         else:
                             tn += 1
-        except BaseException:
-            if scores_stream is not None:
-                scores_stream.close()
-            if scores_path is not None:
-                scores_path.unlink(missing_ok=True)
-            raise
-        if scores_stream is not None:
-            scores_stream.close()
-
         flush_run()
 
         event_cols = {row[1] for row in conn.execute("PRAGMA table_info(events)")}
@@ -736,14 +722,9 @@ def detect_anomalies(
             }
             for ep in episodes
         ]
-        stream = lbl_path.open("x", encoding="utf-8")
-        try:
-            with stream:
-                json.dump(candidates, stream, ensure_ascii=False, indent=2)
-                stream.write("\n")
-        except BaseException:
-            lbl_path.unlink(missing_ok=True)
-            raise
+        with _output(lbl_path) as stream:
+            json.dump(candidates, stream, ensure_ascii=False, indent=2)
+            stream.write("\n")
 
     result = {
         "baseline": baseline_meta,
@@ -1017,22 +998,17 @@ def tune_threshold(
     roc_auc, pr_auc = _roc_pr_auc(eval_scores)
     if export_curve is not None:
         curve_path = pathlib.Path(export_curve)
-        stream = curve_path.open("x", encoding="utf-8", newline="")
-        try:
-            with stream:
-                writer = csv.writer(stream, lineterminator="\n")
-                writer.writerow(["threshold", "episodes", "tp", "fp", "fn", "tn", "tpr", "fpr", "precision", "recall", "f1"])
-                for r in results:
-                    tpr = r["tp"] / (r["tp"] + r["fn"]) if (r["tp"] + r["fn"]) else None
-                    fpr = r["fp"] / (r["fp"] + r["tn"]) if (r["fp"] + r["tn"]) else None
-                    fmt_opt = lambda v: "" if v is None else f"{v:.6f}"
-                    writer.writerow([
-                        r["threshold"], r["episodes"], r["tp"], r["fp"], r["fn"], r["tn"],
-                        fmt_opt(tpr), fmt_opt(fpr), fmt_opt(r["precision"]), fmt_opt(r["recall"]), fmt_opt(r["f1"]),
-                    ])
-        except BaseException:
-            curve_path.unlink(missing_ok=True)
-            raise
+        with _output(curve_path) as stream:
+            writer = csv.writer(stream, lineterminator="\n")
+            writer.writerow(["threshold", "episodes", "tp", "fp", "fn", "tn", "tpr", "fpr", "precision", "recall", "f1"])
+            for r in results:
+                tpr = r["tp"] / (r["tp"] + r["fn"]) if (r["tp"] + r["fn"]) else None
+                fpr = r["fp"] / (r["fp"] + r["tn"]) if (r["fp"] + r["tn"]) else None
+                fmt_opt = lambda v: "" if v is None else f"{v:.6f}"
+                writer.writerow([
+                    r["threshold"], r["episodes"], r["tp"], r["fp"], r["fn"], r["tn"],
+                    fmt_opt(tpr), fmt_opt(fpr), fmt_opt(r["precision"]), fmt_opt(r["recall"]), fmt_opt(r["f1"]),
+                ])
     return {
         "eval_label": eval_label,
         "samples": len(scored),

@@ -51,9 +51,11 @@ def _fetch_sparklines(
     until: int | None,
     max_points: int = 120,
 ) -> dict[str, list[float]]:
+    if max_points < 1:
+        raise ValueError("le nombre maximal de points doit être >= 1")
     where, params = sample_filter_sql(boot_id=boot_id, since=since, until=until, alias="s")
     with read_snapshot(db) as conn:
-        metrics, _ = _numeric_metrics(conn)
+        metrics, order_column = _numeric_metrics(conn)
         if not metrics:
             return {}
         total, min_ts, max_ts = conn.execute(
@@ -62,18 +64,19 @@ def _fetch_sparklines(
         if not total or min_ts is None or max_ts is None:
             return {name: [] for name, _ in metrics}
         names = [name for name, _ in metrics]
-        if total <= max_points or max_ts <= min_ts:
+        if total <= max_points:
             proj = ", ".join(f"s.{quote_identifier(n)}" for n in names)
             rows = conn.execute(
-                f"SELECT {proj} FROM samples AS s{where} ORDER BY s.ts", params
+                f"SELECT {proj} FROM samples AS s{where} ORDER BY s.ts, s.{quote_identifier(order_column)}", params,
             ).fetchall()
         else:
-            bucket = max(1, (max_ts - min_ts + 1) // max_points)
+            bucket = (max_ts - min_ts + max_points) // max_points
             aggs = ", ".join(f"AVG(s.{quote_identifier(n)})" for n in names)
             rows = conn.execute(
                 f"SELECT {aggs} FROM samples AS s{where}"
-                " GROUP BY (s.ts / ?) ORDER BY (s.ts / ?)",
-                [*params, bucket, bucket],
+                " GROUP BY CAST((s.ts - ?) / ? AS INTEGER)"
+                " ORDER BY MIN(s.ts)",
+                [*params, min_ts, bucket],
             ).fetchall()
     series: dict[str, list[float]] = {n: [] for n in names}
     for row in rows:

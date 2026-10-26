@@ -87,6 +87,20 @@ class HtmlReportTest(unittest.TestCase):
         self.assertIn("Violations de bornes physiques (1)", doc)
         self.assertIn("cpu_util", doc)
 
+    def test_sparklines_bound_points_for_irregular_and_duplicate_timestamps(self):
+        self.storage.insert_samples([
+            {"ts": ts, "boot_id": "a", "temp_c": value}
+            for value, ts in enumerate(range(101, 106))
+        ] + [
+            {"ts": 110, "boot_id": "b", "temp_c": value}
+            for value in range(5)
+        ])
+        options = dict(since=None, until=None, max_points=3)
+        first = html_module._fetch_sparklines(self.db, boot_id="a", **options)
+        duplicates = html_module._fetch_sparklines(self.db, boot_id="b", **options)
+        self.assertEqual(first["temp_c"], [0.5, 2.5, 4.0])
+        self.assertEqual(duplicates["temp_c"], [2.0])
+
 
 if __name__ == "__main__":
     unittest.main()

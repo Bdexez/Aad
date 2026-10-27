@@ -155,9 +155,16 @@ class Storage:
             coltype = types.get(field, "REAL")
             if coltype not in COLUMN_TYPES:
                 raise ValueError(f"type de colonne invalide: {coltype!r}")
-            self.conn.execute(f'ALTER TABLE samples ADD COLUMN "{field}" {coltype}')
-            self._columns.add(field)
-            log.info("colonne ajoutée: %s %s", field, coltype)
+            try:
+                self.conn.execute(f'ALTER TABLE samples ADD COLUMN "{field}" {coltype}')
+            except sqlite3.OperationalError:
+                # Une autre connexion peut avoir ajouté le capteur depuis l'ouverture.
+                self._columns = self._existing_columns()
+                if field not in self._columns:
+                    raise
+            else:
+                self._columns.add(field)
+                log.info("colonne ajoutée: %s %s", field, coltype)
 
     def register_boot(self, boot_id: str, ts: int, kernel: str) -> None:
         self.conn.execute(

@@ -335,6 +335,13 @@ class StorageTest(unittest.TestCase):
         with self.assertRaises(sqlite3.ProgrammingError):
             storage.conn.execute("SELECT 1")
 
+    def test_existing_connections_accept_columns_added_by_another_writer(self):
+        with Storage(self.db, SCHEMA) as competing:
+            competing.ensure_columns(["shared_sensor"])
+            self.storage.ensure_columns(["shared_sensor"])
+            self.storage.insert_samples([{"ts": 2, "boot_id": "a", "shared_sensor": 45.0}])
+            self.assertEqual(competing.conn.execute("SELECT shared_sensor FROM samples").fetchall(), [(45.0,)])
+
 
 if __name__ == "__main__":
     unittest.main()

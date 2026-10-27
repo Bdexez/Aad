@@ -19,7 +19,10 @@ _MAD_SCALE = 0.6744897501960817
 
 
 def _is_finite_number(value: object) -> TypeGuard[int | float]:
-    return isinstance(value, (int, float)) and math.isfinite(value)
+    try:
+        return isinstance(value, (int, float)) and math.isfinite(value)
+    except OverflowError:
+        return False
 
 
 def _percentage(part: int, total: int) -> float | None:

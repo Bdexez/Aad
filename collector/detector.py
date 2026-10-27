@@ -60,12 +60,12 @@ def _deserialize_feature(item: object) -> FeatureBaseline:
     slope = item.get("slope", 0.0)
     if (
         not isinstance(col, str)
-        or not isinstance(center, (int, float)) or not math.isfinite(center)
-        or not isinstance(scale, (int, float)) or not math.isfinite(scale) or scale <= 0
+        or not _is_finite_number(center)
+        or not _is_finite_number(scale) or scale <= 0
         or method not in ("mad", "std")
         or not isinstance(present, int) or present < 0
-        or (intercept is not None and (not isinstance(intercept, (int, float)) or not math.isfinite(intercept)))
-        or not isinstance(slope, (int, float)) or not math.isfinite(slope)
+        or (intercept is not None and not _is_finite_number(intercept))
+        or not _is_finite_number(slope)
     ):
         raise ValueError(f"paramètres invalides pour la métrique {col!r}")
     return FeatureBaseline(
@@ -92,7 +92,7 @@ def save_baseline_model(
             k: [_serialize_feature(f) for f in v] for k, v in grouped_features.items()
         }
     with _output(target) as stream:
-        json.dump(payload, stream, ensure_ascii=False, indent=2)
+        json.dump(payload, stream, ensure_ascii=False, allow_nan=False, indent=2)
         stream.write("\n")
     return target
 
@@ -102,20 +102,30 @@ def load_baseline_model(
 ) -> tuple[dict, list[FeatureBaseline], dict[str, list[FeatureBaseline]]]:
     """Charge et valide un modèle de référence JSON."""
     raw = json.loads(pathlib.Path(path).read_text(encoding="utf-8"))
-    if not isinstance(raw, dict) or raw.get("version") != 1:
+    if not isinstance(raw, dict) or type(raw.get("version")) is not int or raw["version"] != 1:
         raise ValueError("modèle de référence invalide ou version non supportée")
     items = raw.get("features")
     if not isinstance(items, list) or not items:
         raise ValueError("le modèle ne contient aucune métrique")
     features = [_deserialize_feature(item) for item in items]
+    if len({feature.column for feature in features}) != len(features):
+        raise ValueError("métriques dupliquées dans le modèle de référence")
     grouped: dict[str, list[FeatureBaseline]] = {}
     raw_grouped = raw.get("grouped_features")
-    if isinstance(raw_grouped, dict):
-        for k, v in raw_grouped.items():
-            if not isinstance(k, str) or not isinstance(v, list):
-                raise ValueError("grouped_features invalide dans le modèle")
-            grouped[k] = [_deserialize_feature(item) for item in v]
+    if raw_grouped is not None and not isinstance(raw_grouped, dict):
+        raise ValueError("grouped_features invalide dans le modèle")
+    for key, items in (raw_grouped or {}).items():
+        if not isinstance(items, list):
+            raise ValueError("grouped_features invalide dans le modèle")
+        group_features = [_deserialize_feature(item) for item in items]
+        if len({feature.column for feature in group_features}) != len(group_features):
+            raise ValueError(f"métriques dupliquées dans le régime {key!r}")
+        grouped[key] = group_features
     meta = raw.get("baseline") if isinstance(raw.get("baseline"), dict) else {}
+    for key in ("control_for", "group_by"):
+        value = meta.get(key)
+        if value is not None and (not isinstance(value, str) or not value):
+            raise ValueError(f"champ {key} invalide dans le modèle de référence")
     return meta, features, grouped
 
 

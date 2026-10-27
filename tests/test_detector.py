@@ -249,6 +249,22 @@ class BaselineDetectorTest(unittest.TestCase):
         self.assertAlmostEqual(second["evaluation"]["f1"], 1.0)
         self.assertEqual(second["baseline"]["loaded_from"], str(model_path))
 
+    def test_rejects_malformed_statistical_models_before_scoring(self):
+        self.seed_experiment()
+        model = self.db.with_suffix(".json")
+        detect_anomalies(self.db, baseline_label="normal", save_model=model)
+        raw = json.loads(model.read_text())
+        cases = (
+            ({**raw, "baseline": {"group_by": []}}, "group_by"),
+            ({**raw, "features": raw["features"] * 2}, "dupliquées"),
+            ({**raw, "features": [{**raw["features"][0], "center": 10**400}]}, "métrique"),
+        )
+        for data, error in cases:
+            with self.subTest(error=error):
+                model.write_text(json.dumps(data))
+                with self.assertRaisesRegex(ValueError, error):
+                    detector_module.load_baseline_model(model)
+
     def test_control_for_scores_residuals_so_hot_under_load_is_normal_and_hot_at_idle_is_anomalous(self):
         # Relation normale : temp_c ≈ 40 + 40 * cpu_util ± 1°C
         self.storage.ensure_columns(["cpu_util"])

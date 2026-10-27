@@ -154,7 +154,10 @@ def save_model(path: str | pathlib.Path, detector: NeuralDetector, training: dic
 
 def load_model(path: str | pathlib.Path) -> NeuralDetector:
     data = json.loads(pathlib.Path(path).read_text(encoding="utf-8"))
-    if not isinstance(data, dict) or data.get("kind") != "aad-autoencoder" or data.get("version") != 1:
+    if (
+        not isinstance(data, dict) or data.get("kind") != "aad-autoencoder"
+        or type(data.get("version")) is not int or data["version"] != 1
+    ):
         raise ValueError("modèle d'autoencodeur invalide ou version non supportée")
     columns = data.get("columns")
     threshold = data.get("threshold")
@@ -163,7 +166,7 @@ def load_model(path: str | pathlib.Path) -> NeuralDetector:
     if (
         not isinstance(columns, list) or len(columns) < 2
         or not all(isinstance(c, str) and c for c in columns) or len(set(columns)) != len(columns)
-        or type(threshold) not in (int, float) or not math.isfinite(threshold) or threshold < 0
+        or type(threshold) not in (int, float) or not _is_finite_number(threshold) or threshold < 0
         or type(calibration_until) is not int or not isinstance(params, dict)
     ):
         raise ValueError("métadonnées invalides dans le modèle d'autoencodeur")

@@ -27,5 +27,7 @@ class AutoencoderTest(unittest.TestCase):
             fit_autoencoder([[0., 1.], [1., math.nan]], hidden_size=1)
         with self.assertRaisesRegex(ValueError, "métriques constantes"):
             fit_autoencoder([[0., 1.], [1., 1.]], hidden_size=1)
+        with self.assertRaisesRegex(ValueError, "métriques constantes"):
+            fit_autoencoder([[float(i), 0.1] for i in range(300)], hidden_size=1)
         with self.assertRaisesRegex(ValueError, "--hidden-size"):
             fit_autoencoder([[0., 1.], [1., 2.]], hidden_size=2)

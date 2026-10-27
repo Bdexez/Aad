@@ -60,10 +60,12 @@ def fit_autoencoder(
         raise ValueError("époques, graine ou taux d'apprentissage invalide")
 
     with np.errstate(over="raise", invalid="raise", divide="raise"):
+        if (values.min(axis=0) == values.max(axis=0)).any():
+            raise ValueError("retirez les métriques constantes des colonnes d'entraînement")
         center = values.mean(axis=0)
         scale = values.std(axis=0)
         if (scale == 0).any():
-            raise ValueError("retirez les métriques constantes des colonnes d'entraînement")
+            raise ValueError("la dispersion de certaines métriques est trop petite pour être représentée")
         scaled = (values - center) / scale
 
         rng = np.random.default_rng(seed)

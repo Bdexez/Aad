@@ -111,11 +111,13 @@ class Storage:
                 raise ValueError("migration impossible: sample_id existe déjà comme métrique")
             definitions = ["sample_id INTEGER PRIMARY KEY"]
             for _, name, coltype, required, default, _ in columns:
-                definition = f"{quote_identifier(name)} {coltype}"
+                definition = quote_identifier(name)
+                if coltype:
+                    definition += f" {quote_identifier(coltype)}"
                 if required or name == "ts":
                     definition += " NOT NULL"
                 if default is not None:
-                    definition += f" DEFAULT {default}"
+                    definition += f" DEFAULT ({default})"
                 definitions.append(definition)
             names = ", ".join(quote_identifier(col[1]) for col in columns)
             objects = self.conn.execute(
@@ -188,7 +190,7 @@ class Storage:
         if dropped:
             log.warning("colonnes inconnues ignorées: %s", ", ".join(sorted(dropped)))
 
-        quoted = ",".join(f'"{c}"' for c in cols)
+        quoted = ",".join(quote_identifier(c) for c in cols)
         placeholders = ",".join("?" * len(cols))
         sql = f"INSERT INTO samples ({quoted}) VALUES ({placeholders})"
         self.conn.execute("BEGIN")

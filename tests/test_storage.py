@@ -166,6 +166,24 @@ class StorageTest(unittest.TestCase):
         self.assertTrue(migrated.add_event(1, "kmsg", "mce", dedup="boot:1"))
         self.assertFalse(migrated.add_event(1, "kmsg", "mce", dedup="boot:1"))
 
+    def test_legacy_sensor_keeps_its_type_default_expression_and_quoted_name(self):
+        path = self.db.with_name("legacy-sensor.db")
+        with sqlite3.connect(path) as old:
+            old.execute(
+                'CREATE TABLE samples (ts INTEGER PRIMARY KEY, boot_id TEXT NOT NULL,'
+                ' "board""temp" "DOUBLE PRECISION" DEFAULT (40 + 2))'
+            )
+            old.execute("INSERT INTO samples (ts, boot_id) VALUES (1, 'a')")
+        old.close()
+
+        with Storage(path, SCHEMA) as migrated:
+            migrated.insert_samples([{"ts": 2, "boot_id": "a", 'board"temp': 50.0}])
+            migrated.insert_samples([{"ts": 3, "boot_id": "a"}])
+            self.assertEqual(migrated.conn.execute('SELECT "board""temp" FROM samples ORDER BY ts').fetchall(),
+                             [(42.0,), (50.0,), (42.0,)])
+            columns = {row[1]: row[2] for row in migrated.conn.execute("PRAGMA table_info(samples)")}
+            self.assertEqual(columns['board"temp'], "DOUBLE PRECISION")
+
     def test_same_timestamp_keeps_all_samples_in_and_across_boots(self):
         self.storage.ensure_columns(["value"])
         rows = [

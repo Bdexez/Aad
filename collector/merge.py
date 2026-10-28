@@ -105,14 +105,8 @@ def merge_databases(
                     cursor = conn.execute(
                         f"SELECT {proj} FROM samples ORDER BY {quote_identifier(order_col)}"
                     )
-                    batch: list[dict] = []
-                    for row in cursor:
-                        batch.append(dict(zip(src_cols, row)))
-                        if len(batch) >= _BATCH_SIZE:
-                            total_samples += target.insert_samples(batch)
-                            batch.clear()
-                    if batch:
-                        total_samples += target.insert_samples(batch)
+                    while batch := cursor.fetchmany(_BATCH_SIZE):
+                        total_samples += target._insert_sample_rows(src_cols, batch)
 
                     # 3. events (déduplication via dedup)
                     if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='events'").fetchone():

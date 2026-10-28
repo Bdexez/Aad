@@ -8,6 +8,7 @@ gratuite — et savoir le justifier vaut mieux que de l'utiliser par réflexe.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 import logging
 import pathlib
 import re
@@ -190,12 +191,16 @@ class Storage:
         if dropped:
             log.warning("colonnes inconnues ignorées: %s", ", ".join(sorted(dropped)))
 
-        quoted = ",".join(quote_identifier(c) for c in cols)
-        placeholders = ",".join("?" * len(cols))
+        return self._insert_sample_rows(cols, [[row.get(c) for c in cols] for row in rows])
+
+    def _insert_sample_rows(self, columns: Sequence[str], rows: Sequence[Sequence[object]]) -> int:
+        """Écrit des lignes déjà alignées avec les colonnes de destination."""
+        quoted = ",".join(quote_identifier(c) for c in columns)
+        placeholders = ",".join("?" * len(columns))
         sql = f"INSERT INTO samples ({quoted}) VALUES ({placeholders})"
         self.conn.execute("BEGIN")
         try:
-            self.conn.executemany(sql, [[row.get(c) for c in cols] for row in rows])
+            self.conn.executemany(sql, rows)
             self.conn.execute("COMMIT")
         except BaseException:
             # Ctrl+C doit aussi libérer la transaction : l'arrêt du collector

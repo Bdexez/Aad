@@ -13,6 +13,7 @@ from contextlib import ExitStack
 import json
 import pathlib
 import sqlite3
+import stat
 
 from .database import read_snapshot
 from .main import SCHEMA
@@ -32,9 +33,15 @@ def merge_databases(
     if len(sources) < 2:
         raise ValueError("au moins deux bases sources sont requises pour une fusion")
     src_paths = [pathlib.Path(s) for s in sources]
+    seen_sources: set[tuple[int, int]] = set()
     for path in src_paths:
-        if not path.is_file():
-            raise FileNotFoundError(f"base source introuvable: {path}")
+        info = path.stat()
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError(f"la base source doit être un fichier: {path}")
+        identity = info.st_dev, info.st_ino
+        if identity in seen_sources:
+            raise ValueError(f"base source fournie plusieurs fois: {path}")
+        seen_sources.add(identity)
     dest = pathlib.Path(destination)
     if dest.exists():
         raise FileExistsError(f"la destination existe déjà: {dest}")

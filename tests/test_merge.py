@@ -86,6 +86,14 @@ class MergeDatabasesTest(unittest.TestCase):
         self.assertEqual(result["columns"], ["fan_rpm", "note", "temp_c"])
         self.assertEqual(verify_database(self.db2)["counts"]["samples"], 2)
 
+    def test_refuses_the_same_source_under_multiple_paths(self):
+        alias = self.root / "alias.db"
+        alias.symlink_to(self.db1)
+        dest = self.root / "merged.db"
+        with self.assertRaisesRegex(ValueError, "plusieurs fois"):
+            merge_databases([self.db1, alias], dest)
+        self.assertFalse(dest.exists())
+
     def test_cli_json_and_validation(self):
         dest = self.root / "cli_merged.db"
         with redirect_stdout(io.StringIO()) as out:

@@ -94,6 +94,16 @@ class MergeDatabasesTest(unittest.TestCase):
             merge_databases([self.db1, alias], dest)
         self.assertFalse(dest.exists())
 
+    def test_keeps_the_earliest_boot_start_when_sources_are_supplied_out_of_order(self):
+        with Storage(self.db2, SCHEMA) as storage:
+            storage.conn.execute("UPDATE boots SET ts_first=3000 WHERE boot_id='b1'")
+        dest = self.root / "merged.db"
+        result = merge_databases([self.db2, self.db1], dest)
+        self.assertEqual(result["boots"], 2)
+        with sqlite3.connect(dest) as conn:
+            self.assertEqual(conn.execute("SELECT ts_first FROM boots WHERE boot_id='b1'").fetchone()[0], 1000)
+        conn.close()
+
     def test_cli_json_and_validation(self):
         dest = self.root / "cli_merged.db"
         with redirect_stdout(io.StringIO()) as out:

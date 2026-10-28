@@ -73,7 +73,6 @@ def merge_databases(
         # Créer la destination atomiquement (nettoyée si échec)
         dest.parent.mkdir(parents=True, exist_ok=True)
         dest.open("xb").close()
-        total_boots = 0
         total_samples = 0
         events_inserted = 0
         events_skipped = 0
@@ -90,12 +89,14 @@ def merge_databases(
                         for boot_id, ts_first, kernel, notes in conn.execute(
                             "SELECT boot_id, ts_first, kernel, notes FROM boots"
                         ):
-                            cur = target.conn.execute(
-                                "INSERT OR IGNORE INTO boots (boot_id, ts_first, kernel, notes)"
-                                " VALUES (?, ?, ?, ?)",
+                            target.conn.execute(
+                                "INSERT INTO boots (boot_id, ts_first, kernel, notes) VALUES (?, ?, ?, ?)"
+                                " ON CONFLICT(boot_id) DO UPDATE SET ts_first = excluded.ts_first,"
+                                " kernel = COALESCE(excluded.kernel, boots.kernel),"
+                                " notes = COALESCE(excluded.notes, boots.notes)"
+                                " WHERE excluded.ts_first < boots.ts_first",
                                 (boot_id, ts_first, kernel, notes),
                             )
-                            total_boots += cur.rowcount
 
                     # 2. samples (par lots pour rester borné en RAM)
                     src_cols = [name for name in source_columns if name != "sample_id"]
@@ -138,6 +139,7 @@ def merge_databases(
                         ins, skp = target.import_labels(entries)
                         labels_inserted += ins
                         labels_skipped += skp
+                total_boots = target.conn.execute("SELECT COUNT(*) FROM boots").fetchone()[0]
         except BaseException:
             dest.unlink(missing_ok=True)
             for suffix in ("-wal", "-shm"):

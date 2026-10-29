@@ -29,6 +29,7 @@ class FeatureEngineeringTest(unittest.TestCase):
         self.assertEqual(decoded["gpu_throttle_hw_thermal"], 1)
         self.assertEqual(decoded["gpu_throttle_idle"], 0)
         self.assertTrue(all(v is None for v in decode_throttle_mask(None).values()))
+        self.assertTrue(all(v is None for v in decode_throttle_mask(4.5).values()))
 
     def test_deltas_and_rolling_reset_across_boots_without_imputing_nulls(self):
         self.storage.insert_samples([
@@ -141,6 +142,19 @@ class FeatureEngineeringTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, expected):
                     export_features(self.db, target, fmt=fmt, **kwargs)
                 self.assertEqual(target.getvalue(), "")
+
+    def test_feature_export_keeps_invalid_legacy_values_missing(self):
+        self.storage.insert_samples([
+            {"ts": 1000, "boot_id": "a", "temp_c": "broken"},
+            {"ts": 2000, "boot_id": "a", "temp_c": float("inf")},
+            {"ts": 3000, "boot_id": "a", "temp_c": 40.0},
+        ])
+        target = io.StringIO()
+        export_features(self.db, target, fmt="jsonl", columns=["temp_c"], deltas=True, rolling=2)
+        rows = [json.loads(line) for line in target.getvalue().splitlines()]
+        self.assertEqual([row["temp_c"] for row in rows], [None, None, 40.0])
+        self.assertEqual([row["temp_c_delta"] for row in rows], [None, None, None])
+        self.assertEqual([row["temp_c_roll2_mean"] for row in rows], [None, None, 40.0])
 
 
 if __name__ == "__main__":

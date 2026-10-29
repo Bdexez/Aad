@@ -20,6 +20,7 @@ import sqlite3
 import sys
 from typing import TextIO
 
+from .analysis_core import _is_finite_number
 from .database import read_snapshot, resolve_boot_id, resolve_last_minutes, sample_filter_sql, validate_time_range
 from .export import _output
 from .storage import quote_identifier
@@ -37,7 +38,7 @@ THROTTLE_FLAGS: tuple[tuple[str, int], ...] = (
 
 def decode_throttle_mask(mask: float | int | None) -> dict[str, int | None]:
     """Décompose un bitmask NVML en indicateurs binaires explicites (0/1/None)."""
-    if mask is None or (isinstance(mask, float) and not math.isfinite(mask)) or mask < 0:
+    if not _is_finite_number(mask) or mask < 0 or int(mask) != mask:
         return {name: None for name, _ in THROTTLE_FLAGS}
     bits = int(mask)
     return {name: int(bool(bits & flag)) for name, flag in THROTTLE_FLAGS}
@@ -91,7 +92,8 @@ class _RollingStats:
             delta = mean_right - mean_left
             mean = mean_left + delta * (n_right / count)
             m2 = m2_left + m2_right + delta * delta * (n_left * n_right / count)
-        return mean, math.sqrt(max(0.0, m2 / (count - 1))) if count > 1 else None
+        std = math.sqrt(max(0.0, m2 / (count - 1))) if count > 1 and math.isfinite(m2) else None
+        return mean if math.isfinite(mean) else None, std
 
 
 def export_features(
@@ -232,7 +234,8 @@ def export_features(
             row_out: list = list(values[:metric_offset])
             throttle_val = None
             for offset, col in enumerate(selected_metrics):
-                val = values[metric_offset + offset]
+                raw = values[metric_offset + offset]
+                val = raw if _is_finite_number(raw) else None
                 if col == "gpu_throttle_mask":
                     throttle_val = val
                 row_out.append(val)
@@ -243,8 +246,8 @@ def export_features(
                     else:
                         delta = val - prev
                         rate = (delta / dt_s) if dt_s is not None else None
-                    row_out.append(delta)
-                    row_out.append(rate)
+                    row_out.append(delta if _is_finite_number(delta) else None)
+                    row_out.append(rate if _is_finite_number(rate) else None)
                     prev_vals[col] = val
                 if rolling is not None:
                     r_mean, r_std = windows[col].append(val)
@@ -267,7 +270,7 @@ def export_features(
             else:
                 record = dict(zip(out_cols, row_out))
                 record[label_col] = labels
-                target.write(json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n")
+                target.write(json.dumps(record, ensure_ascii=False, allow_nan=False, separators=(",", ":")) + "\n")
 
         count = 0
         previous_pk = None

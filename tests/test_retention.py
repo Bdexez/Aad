@@ -59,6 +59,19 @@ class RetentionTest(unittest.TestCase):
             retention_module.main(["--db", str(self.db), "--before-ts", "300", "--vacuum"])
         self.assertEqual(exc.exception.code, 2)
 
+    def test_retention_preserves_recent_boots_and_boots_with_retained_events(self):
+        with Storage(self.db, SCHEMA) as storage:
+            storage.register_boot("waiting-first-flush", 600, "6.12")
+            storage.register_boot("critical-evidence", 150, "6.12")
+            storage.add_event(300, "kmsg", "mce", "critical", boot_id="critical-evidence")
+
+        dry = prune_database(self.db, before_ts=300)
+        applied = prune_database(self.db, before_ts=300, dry_run=False)
+        self.assertEqual((dry["boots"], applied["boots"]), (1, 1))
+        with Storage(self.db, SCHEMA) as storage:
+            boots = {r[0] for r in storage.conn.execute("SELECT boot_id FROM boots")}
+        self.assertEqual(boots, {"new-boot", "waiting-first-flush", "critical-evidence"})
+
     def test_prune_boot_removes_only_selected_boot_and_respects_dry_run(self):
         dry = prune_boot(self.db, boot_id="old-boot", dry_run=True)
         self.assertEqual((dry["samples"], dry["boots"]), (2, 1))

@@ -16,7 +16,19 @@ import pathlib
 import sqlite3
 import time
 
-from .database import read_snapshot, validate_epoch_ms
+from .database import has_event_boot_id, read_snapshot, validate_epoch_ms
+
+
+def _expired_boots(conn: sqlite3.Connection, before_ts: int) -> tuple[str, list[int]]:
+    where = (
+        " WHERE ts_first < ? AND NOT EXISTS (SELECT 1 FROM samples AS s"
+        " WHERE s.boot_id = boots.boot_id AND s.ts >= ?)"
+    )
+    params = [before_ts, before_ts]
+    if has_event_boot_id(conn):
+        where += " AND NOT EXISTS (SELECT 1 FROM events AS e WHERE e.boot_id = boots.boot_id AND e.ts >= ?)"
+        params.append(before_ts)
+    return where, params
 
 
 def prune_database(
@@ -37,11 +49,8 @@ def prune_database(
         with read_snapshot(path) as conn:
             samples_n = conn.execute("SELECT COUNT(*) FROM samples WHERE ts < ?", (before_ts,)).fetchone()[0]
             events_n = conn.execute("SELECT COUNT(*) FROM events WHERE ts < ?", (before_ts,)).fetchone()[0]
-            boots_n = conn.execute(
-                "SELECT COUNT(*) FROM boots WHERE boot_id NOT IN"
-                " (SELECT DISTINCT boot_id FROM samples WHERE ts >= ?)",
-                (before_ts,),
-            ).fetchone()[0]
+            boots_where, boots_params = _expired_boots(conn, before_ts)
+            boots_n = conn.execute("SELECT COUNT(*) FROM boots" + boots_where, boots_params).fetchone()[0]
             labels_n = (
                 conn.execute(
                     "SELECT COUNT(*) FROM labels WHERE ts_end IS NOT NULL AND ts_end <= ?",
@@ -66,9 +75,8 @@ def prune_database(
         try:
             samples_n = conn.execute("DELETE FROM samples WHERE ts < ?", (before_ts,)).rowcount
             events_n = conn.execute("DELETE FROM events WHERE ts < ?", (before_ts,)).rowcount
-            boots_n = conn.execute(
-                "DELETE FROM boots WHERE boot_id NOT IN (SELECT DISTINCT boot_id FROM samples)"
-            ).rowcount
+            boots_where, boots_params = _expired_boots(conn, before_ts)
+            boots_n = conn.execute("DELETE FROM boots" + boots_where, boots_params).rowcount
             labels_n = (
                 conn.execute(
                     "DELETE FROM labels WHERE ts_end IS NOT NULL AND ts_end <= ?",

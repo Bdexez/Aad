@@ -14,15 +14,16 @@ import time
 from .database import read_snapshot
 
 _EXPECTED_TABLES = ("samples", "boots", "events", "labels")
-_EXPECTED_INDEXES = (
-    "idx_samples_ts",
-    "idx_samples_boot",
-    "idx_events_ts",
-    "idx_events_kind",
-    "idx_events_boot",
-    "idx_events_dedup",
-    "idx_labels_ts",
-)
+# Nom -> table, colonnes, unicité, index partiel.
+_EXPECTED_INDEXES = {
+    "idx_samples_ts": ("samples", ("ts",), False, False),
+    "idx_samples_boot": ("samples", ("boot_id", "ts"), False, False),
+    "idx_events_ts": ("events", ("ts",), False, False),
+    "idx_events_kind": ("events", ("kind", "ts"), False, False),
+    "idx_events_boot": ("events", ("boot_id", "ts"), False, False),
+    "idx_events_dedup": ("events", ("dedup",), True, True),
+    "idx_labels_ts": ("labels", ("ts_start", "ts_end"), False, False),
+}
 
 
 def _sidecar_size(path: pathlib.Path, suffix: str) -> int:
@@ -48,10 +49,20 @@ def verify_database(db: str | pathlib.Path, *, snapshot: sqlite3.Connection | No
         if "samples" in missing:
             raise ValueError("la base ne contient pas de table samples")
         existing_indexes = {
-            row[0]
-            for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'index'")
+            name: (table, bool(unique), bool(partial))
+            for table in _EXPECTED_TABLES
+            for _, name, unique, _, partial in conn.execute(f'PRAGMA index_list("{table}")')
         }
-        missing_indexes = [idx for idx in _EXPECTED_INDEXES if idx not in existing_indexes]
+        missing_indexes = []
+        invalid_indexes = []
+        for name, (table, columns, unique, partial) in _EXPECTED_INDEXES.items():
+            current = existing_indexes.get(name)
+            if current is None:
+                missing_indexes.append(name)
+                continue
+            actual_columns = tuple(row[2] for row in conn.execute(f'PRAGMA index_info("{name}")'))
+            if current != (table, unique, partial) or actual_columns != columns:
+                invalid_indexes.append(name)
         counts = {
             table: int(conn.execute(f'SELECT COUNT(*) FROM "{table}"').fetchone()[0])
             for table in _EXPECTED_TABLES
@@ -69,6 +80,7 @@ def verify_database(db: str | pathlib.Path, *, snapshot: sqlite3.Connection | No
         "journal_mode": journal_mode,
         "missing_tables": missing,
         "missing_indexes": missing_indexes,
+        "invalid_indexes": invalid_indexes,
         "counts": counts,
         "size": {
             "db_bytes": db_bytes,
@@ -145,6 +157,8 @@ def main(argv: Sequence[str] | None = None) -> None:
                 print(f"base valide ({result['journal_mode']}, {size_kb:.1f} KiB) : {counts}")
                 if result["missing_indexes"]:
                     print(f"index manquants : {', '.join(result['missing_indexes'])}")
+                if result["invalid_indexes"]:
+                    print(f"index non conformes : {', '.join(result['invalid_indexes'])}")
             return
         destination = backup_database(args.db, args.output, timeout=args.timeout)
     except (ValueError, OSError, sqlite3.Error) as exc:

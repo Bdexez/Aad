@@ -128,3 +128,15 @@ class BackupTest(unittest.TestCase):
         self.assertTrue(res_missing["ok"])
         self.assertIn("idx_samples_boot", res_missing["missing_indexes"])
         self.assertIn("idx_events_dedup", res_missing["missing_indexes"])
+
+    def test_verify_reports_indexes_with_wrong_columns_or_uniqueness(self):
+        self.storage.conn.executescript(
+            "DROP INDEX idx_events_dedup;"
+            "CREATE INDEX idx_events_dedup ON events(dedup) WHERE dedup IS NOT NULL;"
+            "DROP INDEX idx_samples_boot;"
+            "CREATE INDEX idx_samples_boot ON samples(ts, boot_id);"
+        )
+        result = verify_database(self.db)
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["missing_indexes"], [])
+        self.assertEqual(result["invalid_indexes"], ["idx_samples_boot", "idx_events_dedup"])

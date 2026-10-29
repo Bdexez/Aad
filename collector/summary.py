@@ -47,6 +47,7 @@ def campaign_summary(
 
     healthy = (
         integrity["ok"]
+        and not integrity["invalid_indexes"]
         and bounds["total_violations"] == 0
         and len(labels["empty_windows"]) == 0
     )
@@ -104,6 +105,9 @@ def format_summary_markdown(result: dict) -> str:
     ]
     if missing_idx:
         lines.append(f"| Index manquants | {', '.join(f'`{i}`' for i in missing_idx)} |")
+    invalid_idx = result["integrity"].get("invalid_indexes")
+    if invalid_idx:
+        lines.append(f"| Index non conformes | {', '.join(f'`{i}`' for i in invalid_idx)} |")
     return "\n".join(lines)
 
 
@@ -154,6 +158,8 @@ def main(argv: Sequence[str] | None = None) -> None:
     missing_idx = result["integrity"].get("missing_indexes") or []
     if missing_idx:
         print(f"Index manq. : {', '.join(missing_idx)}")
+    if integrity["invalid_indexes"]:
+        print(f"Index non conformes : {', '.join(integrity['invalid_indexes'])}")
 
 
 if __name__ == "__main__":

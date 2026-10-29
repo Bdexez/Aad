@@ -23,6 +23,7 @@ _EXPECTED_INDEXES = {
     "idx_events_boot": ("events", ("boot_id", "ts"), False, False),
     "idx_events_dedup": ("events", ("dedup",), True, True),
     "idx_labels_ts": ("labels", ("ts_start", "ts_end"), False, False),
+    "idx_labels_name_window": ("labels", ("label", "ts_start", "ts_end"), False, False),
 }
 
 

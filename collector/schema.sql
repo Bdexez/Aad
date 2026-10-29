@@ -54,3 +54,4 @@ CREATE TABLE IF NOT EXISTS labels (
     notes    TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_labels_ts ON labels(ts_start, ts_end);
+CREATE INDEX IF NOT EXISTS idx_labels_name_window ON labels(label, ts_start, ts_end);

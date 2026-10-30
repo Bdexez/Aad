@@ -323,7 +323,8 @@ database:
   the Iglewicz-Hoaglin modified z-score (`--columns` restricts the check).
 - **Label quality audit (`--check-labels`)**: lists empty windows, open windows,
   windows with zero matching samples, window overlaps (distinguishing same-label
-  from cross-label overlaps) and multi-label sample counts.
+  from cross-label overlaps) and multi-label sample counts. The JSON report
+  identifies labels that apply to samples from multiple boots in the selected window.
 - **Temporal drift (`--drift`)**: splits the observed time span into `--slices`
   equal windows (default 2) and ranks numeric metrics by standardized shift
   between the first and last slices.

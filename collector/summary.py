@@ -74,6 +74,7 @@ def campaign_summary(
             "open_windows": len(labels["open_windows"]),
             "empty_windows": len(labels["empty_windows"]),
             "sampleless_windows": len(labels["sampleless_windows"]),
+            "multi_boot_windows": len(labels["multi_boot_windows"]),
             "cross_label_overlap_samples": labels["cross_label_overlap_samples"],
         },
     }

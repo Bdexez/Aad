@@ -517,19 +517,28 @@ def audit_labels(
         non_empty = [w for w in windows if w["ts_end"] is None or w["ts_end"] > w["ts_start"]]
 
         sampleless_windows = []
+        multi_boot_windows = []
+        scope_boots = [boot_id] if boot_id is not None else []
+        if non_empty and boot_id is None:
+            scope_boots = [row[0] for row in conn.execute(
+                f"SELECT DISTINCT s.boot_id FROM samples AS s{where} ORDER BY s.boot_id", params,
+            )]
         for w in non_empty:
-            if w["ts_end"] is None:
-                sample = conn.execute(
-                    f"SELECT 1 FROM samples AS s{prefix}s.ts >= ? LIMIT 1",
-                    [*params, w["ts_start"]],
-                ).fetchone()
-            else:
-                sample = conn.execute(
-                    f"SELECT 1 FROM samples AS s{prefix}s.ts >= ? AND s.ts < ? LIMIT 1",
-                    [*params, w["ts_start"], w["ts_end"]],
-                ).fetchone()
-            if sample is None:
+            start = w["ts_start"] if since is None else max(w["ts_start"], since)
+            end = w["ts_end"]
+            if until is not None:
+                end = until if end is None else min(end, until)
+            matching_boots = []
+            for candidate in scope_boots:
+                window_where, window_params = sample_filter_sql(boot_id=candidate, since=start, until=end)
+                if conn.execute(
+                    f"SELECT 1 FROM samples{window_where} LIMIT 1", window_params,
+                ).fetchone() is not None:
+                    matching_boots.append(candidate)
+            if not matching_boots:
                 sampleless_windows.append(w)
+            elif len(matching_boots) > 1:
+                multi_boot_windows.append({**w, "boot_ids": matching_boots})
 
         overlaps = []
         for i, a in enumerate(non_empty):
@@ -574,6 +583,7 @@ def audit_labels(
         "empty_windows": empty_windows,
         "open_windows": open_windows,
         "sampleless_windows": sampleless_windows,
+        "multi_boot_windows": multi_boot_windows,
         "overlaps": overlaps,
         "cross_label_overlap_samples": cross_label_overlap_samples,
     }
@@ -2224,6 +2234,8 @@ def main(argv: Sequence[str] | None = None) -> None:
         print(f"  Fenêtres vides : {len(result['empty_windows'])}")
         print(f"  Fenêtres ouvertes : {len(result['open_windows'])}")
         print(f"  Fenêtres sans mesure : {len(result['sampleless_windows'])}")
+        if result["multi_boot_windows"]:
+            print(f"  Fenêtres couvrant plusieurs boots : {len(result['multi_boot_windows'])}")
         cross = [ov for ov in result["overlaps"] if not ov["same_label"]]
         print(
             f"  Chevauchements : {len(result['overlaps'])} "

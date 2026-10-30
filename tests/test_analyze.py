@@ -286,6 +286,19 @@ class AnalyzeDatasetTest(unittest.TestCase):
         self.assertEqual([w["id"] for w in result["empty_windows"]], [empty])
         self.assertEqual([(o["overlap_start"], o["overlap_end"]) for o in result["overlaps"]], [(100, 200)])
 
+    def test_label_audit_reports_windows_with_measurements_from_multiple_boots(self):
+        self.storage.insert_samples([
+            {"ts": 100, "boot_id": "a"},
+            {"ts": 180, "boot_id": "b"},
+            {"ts": 200, "boot_id": "c"},
+        ])
+        label = self.storage.start_label(100, "normal")
+        self.storage.end_label(200, label)
+        audit = audit_labels(self.db)
+        self.assertEqual([(w["id"], w["boot_ids"]) for w in audit["multi_boot_windows"]], [(label, ["a", "b"])])
+        self.assertEqual(audit_labels(self.db, until=180)["multi_boot_windows"], [])
+        self.assertEqual(audit_labels(self.db, boot_id="a")["multi_boot_windows"], [])
+
     def test_audit_labels_detects_empty_open_sampleless_and_cross_overlaps(self):
         self.storage.insert_samples([
             {"ts": 100, "boot_id": "a", "temp_c": 40.0},

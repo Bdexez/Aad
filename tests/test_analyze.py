@@ -271,6 +271,21 @@ class AnalyzeDatasetTest(unittest.TestCase):
             analyze_module.main(["--db", str(self.db), "--outliers", "--columns", "temp_c"])
         self.assertIn("outliers=1/10", out.getvalue())
 
+    def test_label_audit_limits_windows_and_overlap_bounds_to_the_requested_period(self):
+        old = self.storage.start_label(50, "old")
+        self.storage.end_label(100, old)
+        a = self.storage.start_label(70, "a")
+        self.storage.end_label(300, a)
+        self.storage.start_label(90, "b")
+        empty = self.storage.start_label(100, "empty-at-start")
+        self.storage.end_label(100, empty)
+        self.storage.start_label(200, "after")
+
+        result = audit_labels(self.db, since=100, until=200)
+        self.assertEqual(result["total_windows"], 3)
+        self.assertEqual([w["id"] for w in result["empty_windows"]], [empty])
+        self.assertEqual([(o["overlap_start"], o["overlap_end"]) for o in result["overlaps"]], [(100, 200)])
+
     def test_audit_labels_detects_empty_open_sampleless_and_cross_overlaps(self):
         self.storage.insert_samples([
             {"ts": 100, "boot_id": "a", "temp_c": 40.0},

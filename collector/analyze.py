@@ -492,10 +492,21 @@ def audit_labels(
     validate_time_range(since, until)
     where, params = sample_filter_sql(boot_id=boot_id, since=since, until=until, alias="s")
     prefix = (where + " AND ") if where else " WHERE "
+    label_filters = []
+    label_params: list[int] = []
+    if since is not None:
+        # Une fenêtre vide appartient au périmètre si son début y est inclus.
+        label_filters.append("(ts_end IS NULL OR ts_end > ? OR (ts_end <= ts_start AND ts_start >= ?))")
+        label_params.extend((since, since))
+    if until is not None:
+        label_filters.append("ts_start < ?")
+        label_params.append(until)
+    label_where = " WHERE " + " AND ".join(label_filters) if label_filters else ""
     with read_snapshot(db) as conn:
         _numeric_metrics(conn)  # valide la présence de samples
         rows = conn.execute(
-            "SELECT id, ts_start, ts_end, label, notes FROM labels ORDER BY ts_start, id"
+            "SELECT id, ts_start, ts_end, label, notes FROM labels" + label_where + " ORDER BY ts_start, id",
+            label_params,
         ).fetchall()
         windows = [
             {"id": r[0], "ts_start": r[1], "ts_end": r[2], "label": r[3], "notes": r[4]}
@@ -508,32 +519,37 @@ def audit_labels(
         sampleless_windows = []
         for w in non_empty:
             if w["ts_end"] is None:
-                count = conn.execute(
-                    f"SELECT COUNT(*) FROM samples AS s{prefix}s.ts >= ?",
+                sample = conn.execute(
+                    f"SELECT 1 FROM samples AS s{prefix}s.ts >= ? LIMIT 1",
                     [*params, w["ts_start"]],
-                ).fetchone()[0]
+                ).fetchone()
             else:
-                count = conn.execute(
-                    f"SELECT COUNT(*) FROM samples AS s{prefix}s.ts >= ? AND s.ts < ?",
+                sample = conn.execute(
+                    f"SELECT 1 FROM samples AS s{prefix}s.ts >= ? AND s.ts < ? LIMIT 1",
                     [*params, w["ts_start"], w["ts_end"]],
-                ).fetchone()[0]
-            if count == 0:
+                ).fetchone()
+            if sample is None:
                 sampleless_windows.append(w)
 
         overlaps = []
         for i, a in enumerate(non_empty):
-            for b in non_empty[i + 1 :]:
+            for j in range(i + 1, len(non_empty)):
+                b = non_empty[j]
                 if a["ts_end"] is not None and b["ts_start"] >= a["ts_end"]:
                     break  # trié par ts_start : aucun suivant ne peut chevaucher a
                 if b["ts_end"] is not None and a["ts_start"] >= b["ts_end"]:
                     continue
                 ov_start = max(a["ts_start"], b["ts_start"])
+                if since is not None:
+                    ov_start = max(ov_start, since)
                 if a["ts_end"] is None:
                     ov_end = b["ts_end"]
                 elif b["ts_end"] is None:
                     ov_end = a["ts_end"]
                 else:
                     ov_end = min(a["ts_end"], b["ts_end"])
+                if until is not None:
+                    ov_end = until if ov_end is None else min(ov_end, until)
                 overlaps.append({
                     "id_a": a["id"],
                     "label_a": a["label"],

@@ -121,6 +121,7 @@ def train_detector(
         raise ValueError("au moins deux mesures d'entraînement et une mesure de calibration complètes sont requises")
 
     network = fit_autoencoder(training, hidden_size=hidden_size, epochs=epochs, seed=seed)
+    training_scores = _root_mean_square(network.residuals(training))
     calibration_scores = np.sort(_root_mean_square(network.residuals(calibration)))
     threshold = float(calibration_scores[math.ceil(quantile * len(calibration_scores)) - 1])
     return NeuralDetector(tuple(selected), network, threshold, calibration_until), {
@@ -131,6 +132,11 @@ def train_detector(
         "calibration_until": calibration_until,
         "training": training_stats,
         "calibration": calibration_stats,
+        "median_rmse": {
+            "training": float(np.median(training_scores)),
+            "calibration": float(np.median(calibration_scores)),
+        },
+        "hidden_size": hidden_size,
         "quantile": quantile,
         "epochs": epochs,
         "seed": seed,

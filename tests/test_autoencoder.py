@@ -50,6 +50,8 @@ class NeuralDetectorTest(unittest.TestCase):
         model, training = self.train(sample_limit=300)
         self.assertEqual(training["training"], {"complete": 512, "incomplete": 0, "used": 300})
         self.assertEqual(training["calibration"], {"complete": 64, "incomplete": 1, "used": 64})
+        self.assertEqual(training["hidden_size"], 1)
+        self.assertLessEqual(training["median_rmse"]["calibration"], model.threshold)
         self.assertGreater(model.threshold, 0)
         save_model(self.model, model, training)
         with self.assertRaises(FileExistsError):

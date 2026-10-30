@@ -137,6 +137,8 @@ class BaselineDetectorTest(unittest.TestCase):
         self.assertEqual([(ep["ts_start"], ep["sample_count"]) for ep in result["episodes"]], [(19000, 1)])
         self.assertEqual((result["target"]["scored_samples"], result["target"]["unscored_samples"]), (1, 1))
         self.assertEqual(result["evaluation"]["unscored_positives"], 1)
+        self.assertEqual(result["evaluation"]["f1"], 2 / 3)
+        self.assertEqual(result["evaluation"]["scored_only"]["f1"], 1.0)
         tuned = tune_threshold(self.db, **options, thresholds=[4.0])
         self.assertEqual((tuned["best"]["tp"], tuned["best"]["fn"]), (1, 1))
         self.assertEqual((tuned["scored_samples"], tuned["unscored_positives"]), (1, 1))

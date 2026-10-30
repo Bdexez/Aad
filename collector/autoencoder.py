@@ -216,7 +216,7 @@ def score_detector(
     if writer is not None:
         writer.writerow(["ts", "boot_id", "sample_id", "reconstruction_rmse", "top_sensor", "anomalous", "eval_positive"])
 
-    total = complete = anomalous = missed_positive = 0
+    total = complete = anomalous = unscored_positives = 0
     tp = fp = fn = tn = 0
     eval_scores: list[tuple[float, bool]] = []
     with read_snapshot(db) as conn:
@@ -255,25 +255,27 @@ def score_detector(
                             fp += prediction
                             tn += 1 - prediction
                 else:
-                    missed_positive += positive
+                    unscored_positives += positive
                 if writer is not None:
                     writer.writerow([ts, boot, sample_id, score, sensor, prediction, positive if eval_label else None])
 
+    unscored = total - complete
     result = {
         "columns": list(detector.columns),
         "threshold": detector.threshold,
         "target": {"boot_id": boot_id, "since": since, "until": until},
         "samples": total,
         "scored_samples": complete,
-        "unscored_samples": total - complete,
+        "unscored_samples": unscored,
         "anomalous_samples": anomalous,
     }
     if eval_label is not None:
         roc_auc, pr_auc = _roc_pr_auc(eval_scores)
         result["evaluation"] = {
             "label": eval_label,
-            "unscored_positives": missed_positive,
-            **_f1_metrics(tp, fp, fn, tn),
+            "unscored_positives": unscored_positives,
+            **_f1_metrics(tp, fp, fn + unscored_positives, tn + unscored - unscored_positives),
+            "scored_only": _f1_metrics(tp, fp, fn, tn),
             "roc_auc": roc_auc,
             "pr_auc": pr_auc,
         }

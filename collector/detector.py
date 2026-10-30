@@ -758,10 +758,12 @@ def detect_anomalies(
     }
     if eval_label is not None:
         roc_auc, pr_auc = _roc_pr_auc(eval_scores)
+        unscored_negatives = total_samples - scored_samples - unscored_positives
         result["evaluation"] = {
             "label": eval_label,
             "unscored_positives": unscored_positives,
             **_f1_metrics(tp, fp, fn, tn),
+            "scored_only": _f1_metrics(tp, fp, fn - unscored_positives, tn - unscored_negatives),
             "roc_auc": roc_auc,
             "pr_auc": pr_auc,
             **(episode_eval or {}),

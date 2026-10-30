@@ -351,8 +351,9 @@ selected workload/context metric and scores residuals instead of raw values.
 Models can be saved and reused via `--save-model` / `--load-model`. Passing
 `--eval-label` computes sample-level `tp`, `fp`, `fn`, `tn`, `precision`,
 `recall` and `f1`. The JSON report counts measurements that received a score
-and reports unscored positives. F1 uses the full target, treating unscored rows
-as negative predictions. ROC-AUC and average precision use scored rows.
+and reports unscored positives. Top-level F1 uses the full target, treating
+unscored rows as negative predictions. `scored_only` reports the confusion
+metrics for rows with scores. ROC-AUC and average precision use scored rows.
 
 ### Neural autoencoder
 
@@ -371,9 +372,9 @@ controls uniform reservoir sampling and initialization. The versioned JSON
 model stores the selected metrics, parameters, training metadata and threshold.
 
 `score` defaults to measurements at or after the model's calibration cutoff.
-`--eval-label` computes precision, recall, F1, ROC-AUC and average precision
-on scored measurements. Rows with incomplete inputs have no score, and the
-summary counts them separately, including how many carry the evaluation label.
+`--eval-label` reports precision, recall and F1 both across the full target
+and under `scored_only`. ROC-AUC and average precision use scored rows.
+The summary counts incomplete inputs, including how many carry the evaluation label.
 See the [README command examples](../README.md#neural-anomaly-detection).
 
 ### Backing up during collection

@@ -96,7 +96,8 @@ class NeuralDetectorTest(unittest.TestCase):
         self.assertEqual((summary["samples"], summary["scored_samples"], summary["unscored_samples"]), (3, 2, 1))
         self.assertEqual(summary["anomalous_samples"], 1)
         self.assertEqual(summary["evaluation"]["unscored_positives"], 1)
-        self.assertEqual(summary["evaluation"]["f1"], 1.0)
+        self.assertEqual(summary["evaluation"]["f1"], 2 / 3)
+        self.assertEqual(summary["evaluation"]["scored_only"]["f1"], 1.0)
         with scores.open(newline="") as stream:
             records = list(csv.DictReader(stream))
         self.assertEqual([r["ts"] for r in records], ["900", "901", "902"])

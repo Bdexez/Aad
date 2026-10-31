@@ -90,6 +90,8 @@ class AnalyzeDatasetTest(unittest.TestCase):
         self.assertEqual(boot_a["clock_regressions"], 1)
         self.assertEqual(boot_a["min_dt_ms"], 1000)
         self.assertAlmostEqual(boot_a["median_dt_ms"], 1000.0)
+        self.assertAlmostEqual(boot_a["p95_dt_ms"], 4400.0)
+        self.assertAlmostEqual(boot_a["mean_dt_ms"], 2000.0)
         self.assertEqual(boot_a["max_dt_ms"], 5000)
         self.assertEqual(boot_a["gaps"], 1)
 

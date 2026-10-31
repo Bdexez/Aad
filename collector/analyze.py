@@ -9,6 +9,7 @@ Fournit trois diagnostics essentiels avant d'entraîner un modèle d'anomalies :
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 from collections.abc import Sequence
 import json
 import math
@@ -33,6 +34,22 @@ from .database import (
 from .storage import quote_identifier
 
 
+def _interval_quantile(histogram: Sequence[tuple[int, int]], count: int, q: float) -> float | None:
+    if not count:
+        return None
+    position = (count - 1) * q
+    lower_rank, upper_rank = math.floor(position), math.ceil(position)
+    lower_value = None
+    seen = 0
+    for interval, frequency in histogram:
+        seen += frequency
+        if lower_value is None and seen > lower_rank:
+            lower_value = interval
+        if seen > upper_rank:
+            return lower_value + (interval - lower_value) * (position - lower_rank)
+    raise ValueError("histogramme de cadence incompatible avec le nombre d'intervalles")
+
+
 def _compute_cadence(
     conn: sqlite3.Connection,
     order_col: str,
@@ -51,27 +68,28 @@ def _compute_cadence(
     samples = 0
     duplicates = 0
     regressions = 0
-    positive_dts: list[int] = []
+    positive_dts: Counter[int] = Counter()
 
     def finish_boot() -> None:
         if current_boot is None:
             return
-        positive_dts.sort()
-        median_dt = _quantile(positive_dts, 0.5)
-        p95_dt = _quantile(positive_dts, 0.95)
+        histogram = sorted(positive_dts.items())
+        interval_count = sum(positive_dts.values())
+        median_dt = _interval_quantile(histogram, interval_count, 0.5)
+        p95_dt = _interval_quantile(histogram, interval_count, 0.95)
         gaps = 0
         if median_dt is not None and median_dt > 0:
             threshold = gap_factor * median_dt
-            gaps = sum(1 for dt in positive_dts if dt > threshold)
+            gaps = sum(count for dt, count in histogram if dt > threshold)
         boots.append({
             "boot_id": current_boot,
             "samples": samples,
             "intervals": max(0, samples - 1),
-            "min_dt_ms": positive_dts[0] if positive_dts else None,
+            "min_dt_ms": histogram[0][0] if histogram else None,
             "median_dt_ms": median_dt,
             "p95_dt_ms": p95_dt,
-            "max_dt_ms": positive_dts[-1] if positive_dts else None,
-            "mean_dt_ms": sum(positive_dts) / len(positive_dts) if positive_dts else None,
+            "max_dt_ms": histogram[-1][0] if histogram else None,
+            "mean_dt_ms": sum(dt * n for dt, n in histogram) / interval_count if interval_count else None,
             "duplicate_timestamps": duplicates,
             "clock_regressions": regressions,
             "gaps": gaps,
@@ -85,7 +103,7 @@ def _compute_cadence(
             samples = 1
             duplicates = 0
             regressions = 0
-            positive_dts = []
+            positive_dts.clear()
             continue
         samples += 1
         dt = ts - prev_ts
@@ -94,7 +112,7 @@ def _compute_cadence(
         elif dt < 0:
             regressions += 1
         else:
-            positive_dts.append(dt)
+            positive_dts[dt] += 1
         prev_ts = ts
 
     finish_boot()

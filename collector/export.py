@@ -7,6 +7,7 @@ from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 import csv
 import json
+import math
 import pathlib
 import sqlite3
 import sys
@@ -18,6 +19,13 @@ from .database import (
     validate_epoch_ms, validate_time_range,
 )
 from .storage import quote_identifier
+
+
+def _json_row(columns: Sequence[str], row: tuple) -> dict:
+    return {
+        column: None if isinstance(value, float) and not math.isfinite(value) else value
+        for column, value in zip(columns, row)
+    }
 
 
 def _iter_samples(
@@ -134,9 +142,9 @@ def export_jsonl(
         )
         count = 0
         for values, labels in rows:
-            record = dict(zip(selected, values))
+            record = _json_row(selected, values)
             record["labels"] = labels
-            target.write(json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n")
+            target.write(json.dumps(record, ensure_ascii=False, allow_nan=False, separators=(",", ":")) + "\n")
             count += 1
         return count
 
@@ -210,7 +218,7 @@ def export_downsampled(
         else:
             for row in cursor:
                 target.write(
-                    json.dumps(dict(zip(header, row)), ensure_ascii=False, separators=(",", ":"))
+                    json.dumps(_json_row(header, row), ensure_ascii=False, allow_nan=False, separators=(",", ":"))
                     + "\n"
                 )
                 count += 1
@@ -266,7 +274,7 @@ def export_events(
         else:
             for row in cursor:
                 target.write(
-                    json.dumps(dict(zip(fields, row)), ensure_ascii=False, separators=(",", ":"))
+                    json.dumps(_json_row(fields, row), ensure_ascii=False, allow_nan=False, separators=(",", ":"))
                     + "\n"
                 )
                 count += 1

@@ -155,6 +155,14 @@ class ExportTest(unittest.TestCase):
         self.assertIsNone(records[1]["temperature"])
         self.assertEqual(records[1]["labels"], [])
 
+    def test_jsonl_uses_null_for_nonfinite_measurements(self):
+        self.storage.insert_samples([{"ts": 100, "boot_id": "a", "temperature": float("inf"), "note": "legacy"}])
+        target = io.StringIO()
+        export_jsonl(self.db, target)
+        row = json.loads(target.getvalue())
+        self.assertIsNone(row["temperature"])
+        self.assertEqual(row["note"], "legacy")
+
     def test_export_events_supports_csv_jsonl_and_filters(self):
         self.storage.add_event(100, "kmsg", "gpu_reset", "critical", "hang", "b:1")
         self.storage.add_event(200, "collector", "start", "info", "period=1.0s")

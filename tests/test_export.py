@@ -195,6 +195,22 @@ class ExportTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             export_downsampled(self.db, io.StringIO(), bucket_ms=1000, columns=["note"])
 
+    def test_downsample_uses_computed_buckets_when_source_has_a_reserved_name(self):
+        self.storage.ensure_columns(["bucket_ts"])
+        self.storage.insert_samples([
+            {"ts": 1100, "boot_id": "a", "bucket_ts": 9000, "temperature": 40.0},
+            {"ts": 1900, "boot_id": "a", "bucket_ts": 2000, "temperature": 50.0},
+        ])
+        target = io.StringIO()
+        with self.assertRaisesRegex(ValueError, "bucket_ts"):
+            export_downsampled(self.db, target, bucket_ms=1000)
+        self.assertEqual(target.getvalue(), "")
+        count = export_downsampled(self.db, target, bucket_ms=1000, fmt="jsonl", columns=["temperature"])
+        self.assertEqual(count, 1)
+        self.assertEqual(json.loads(target.getvalue()), {
+            "bucket_ts": 1000, "boot_id": "a", "sample_count": 2, "temperature": 45.0,
+        })
+
     def test_exclude_columns_works_in_csv_and_jsonl_and_rejects_conflict(self):
         self.storage.insert_samples([{"ts": 100, "boot_id": "a", "temperature": 42.5, "note": "ok"}])
         out = io.StringIO()

@@ -12,7 +12,11 @@ import sqlite3
 import sys
 from typing import TextIO
 
-from .database import read_snapshot, resolve_boot_id, resolve_last_minutes, sample_filter_sql, validate_time_range
+from .analysis_core import _numeric_metrics
+from .database import (
+    read_snapshot, resolve_boot_id, resolve_last_minutes, sample_filter_sql,
+    validate_epoch_ms, validate_time_range,
+)
 from .storage import quote_identifier
 
 
@@ -156,19 +160,16 @@ def export_downsampled(
     """
     if columns is not None and exclude_columns is not None:
         raise ValueError("--columns et --exclude-columns sont mutuellement exclusifs")
-    if bucket_ms <= 0:
+    if type(bucket_ms) is not int or bucket_ms <= 0:
         raise ValueError("--bucket-ms doit être un entier > 0")
+    validate_epoch_ms(bucket_ms, "--bucket-ms")
     if fmt not in ("csv", "jsonl"):
         raise ValueError(f"format non supporté: {fmt!r}")
     validate_time_range(since, until)
     where, params = sample_filter_sql(boot_id=boot_id, since=since, until=until, alias="s")
     with read_snapshot(db) as conn:
-        fields = conn.execute("PRAGMA table_info(samples)").fetchall()
-        numeric = [
-            field[1]
-            for field in fields
-            if field[1] not in ("sample_id", "ts", "boot_id") and (field[2] or "").upper() != "TEXT"
-        ]
+        metrics, _ = _numeric_metrics(conn)
+        numeric = [name for name, _ in metrics]
         if columns is None:
             excluded = set(exclude_columns or ())
             selected = [c for c in numeric if c not in excluded]
@@ -181,6 +182,9 @@ def export_downsampled(
                 raise ValueError(f"colonnes numériques inconnues: {', '.join(sorted(unknown))}")
             if len(set(selected)) != len(selected):
                 raise ValueError("colonnes dupliquées")
+        collisions = {"bucket_ts", "sample_count"} & set(selected)
+        if collisions:
+            raise ValueError(f"noms réservés à l'agrégation: {', '.join(sorted(collisions))}")
         header = ["bucket_ts", "boot_id", "sample_count", *selected]
         aggs = ", ".join(f"AVG(s.{quote_identifier(col)})" for col in selected)
         select_aggs = f", {aggs}" if aggs else ""
@@ -192,7 +196,7 @@ def export_downsampled(
         sql = (
             f"SELECT {bucket_expr} AS bucket_ts, s.boot_id, COUNT(*){select_aggs}"
             f" FROM samples AS s{where}"
-            " GROUP BY s.boot_id, bucket_ts"
+            " GROUP BY s.boot_id, 1"
             " ORDER BY bucket_ts, s.boot_id"
         )
         cursor = conn.execute(sql, [bucket_ms, bucket_ms, bucket_ms, bucket_ms, bucket_ms, *params])

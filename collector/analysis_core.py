@@ -9,6 +9,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 import math
 import sqlite3
+import sys
 from typing import TypeGuard
 
 from .storage import quote_identifier
@@ -23,6 +24,11 @@ def _is_finite_number(value: object) -> TypeGuard[int | float]:
         return isinstance(value, (int, float)) and math.isfinite(value)
     except OverflowError:
         return False
+
+
+def _finite_sql(quoted_column: str) -> str:
+    limit = sys.float_info.max
+    return f"CASE WHEN {quoted_column} BETWEEN {-limit} AND {limit} THEN {quoted_column} END"
 
 
 def _percentage(part: int, total: int) -> float | None:

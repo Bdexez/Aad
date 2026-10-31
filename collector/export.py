@@ -13,7 +13,7 @@ import sqlite3
 import sys
 from typing import TextIO
 
-from .analysis_core import _numeric_metrics
+from .analysis_core import _finite_sql, _numeric_metrics
 from .database import (
     read_snapshot, resolve_boot_id, resolve_last_minutes, sample_filter_sql,
     validate_epoch_ms, validate_time_range,
@@ -194,7 +194,7 @@ def export_downsampled(
         if collisions:
             raise ValueError(f"noms réservés à l'agrégation: {', '.join(sorted(collisions))}")
         header = ["bucket_ts", "boot_id", "sample_count", *selected]
-        aggs = ", ".join(f"AVG(s.{quote_identifier(col)})" for col in selected)
+        aggs = ", ".join(f"AVG({_finite_sql('s.' + quote_identifier(col))})" for col in selected)
         select_aggs = f", {aggs}" if aggs else ""
         # Division entière SQLite (tronque vers 0) ; ajustement pour ts négatifs.
         bucket_expr = (

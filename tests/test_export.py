@@ -219,6 +219,17 @@ class ExportTest(unittest.TestCase):
             "bucket_ts": 1000, "boot_id": "a", "sample_count": 2, "temperature": 45.0,
         })
 
+    def test_downsample_averages_only_finite_numeric_measurements(self):
+        self.storage.insert_samples([
+            {"ts": 1100, "boot_id": "a", "temperature": 40.0},
+            {"ts": 1200, "boot_id": "a", "temperature": "broken"},
+            {"ts": 1300, "boot_id": "a", "temperature": float("inf")},
+        ])
+        target = io.StringIO()
+        export_downsampled(self.db, target, bucket_ms=1000, fmt="jsonl")
+        self.assertEqual(json.loads(target.getvalue())["temperature"], 40.0)
+        self.assertEqual(json.loads(target.getvalue())["sample_count"], 3)
+
     def test_exclude_columns_works_in_csv_and_jsonl_and_rejects_conflict(self):
         self.storage.insert_samples([{"ts": 100, "boot_id": "a", "temperature": 42.5, "note": "ok"}])
         out = io.StringIO()

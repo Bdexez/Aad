@@ -26,9 +26,13 @@ def _is_finite_number(value: object) -> TypeGuard[int | float]:
         return False
 
 
-def _finite_sql(quoted_column: str) -> str:
+def _finite_condition(quoted_column: str) -> str:
     limit = sys.float_info.max
-    return f"CASE WHEN {quoted_column} BETWEEN {-limit} AND {limit} THEN {quoted_column} END"
+    return f"{quoted_column} BETWEEN {-limit} AND {limit}"
+
+
+def _finite_sql(quoted_column: str) -> str:
+    return f"CASE WHEN {_finite_condition(quoted_column)} THEN {quoted_column} END"
 
 
 def _percentage(part: int, total: int) -> float | None:
@@ -149,6 +153,19 @@ def _average_ranks(values: Sequence[float]) -> list[float]:
     return ranks
 
 
+def _pearson_from_sums(sxy: float | None, sxx: float | None, syy: float | None) -> float | None:
+    if not (_is_finite_number(sxy) and _is_finite_number(sxx) and _is_finite_number(syy)):
+        return None
+    if sxx <= 0.0 or syy <= 0.0:
+        return None
+    product = sxx * syy
+    if 0 < product < math.inf:
+        coefficient = sxy / math.sqrt(product)
+    else:
+        coefficient = (sxy / math.sqrt(sxx)) / math.sqrt(syy)
+    return max(-1.0, min(1.0, coefficient))
+
+
 def _pearson_lists(xs: Sequence[float], ys: Sequence[float]) -> float | None:
     """Corrélation de Pearson en mémoire sur deux séquences finies de même taille."""
     n = len(xs)
@@ -157,12 +174,9 @@ def _pearson_lists(xs: Sequence[float], ys: Sequence[float]) -> float | None:
     mx = sum(xs) / n
     my = sum(ys) / n
     sxy = sum((x - mx) * (y - my) for x, y in zip(xs, ys))
-    sxx = sum((x - mx) ** 2 for x in xs)
-    syy = sum((y - my) ** 2 for y in ys)
-    denom = math.sqrt(max(0.0, sxx) * max(0.0, syy))
-    if denom <= 0.0:
-        return None
-    return max(-1.0, min(1.0, sxy / denom))
+    sxx = sum((x - mx) * (x - mx) for x in xs)
+    syy = sum((y - my) * (y - my) for y in ys)
+    return _pearson_from_sums(sxy, sxx, syy)
 
 
 def _spearman_lists(xs: Sequence[float], ys: Sequence[float]) -> float | None:

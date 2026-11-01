@@ -21,8 +21,12 @@ from .analysis_core import (
     _MAD_SCALE,
     _META_COLUMNS,
     _compute_numeric_stats,
+    _finite_condition,
     _fmt,
+    _is_finite_number,
     _numeric_metrics,
+    _pearson_from_sums,
+    _pearson_lists,
     _percentage,
     _quantile,
     _spearman_lists,
@@ -323,7 +327,7 @@ def correlate_metric(
             for col in others:
                 qc = quote_identifier(col)
                 rows = conn.execute(
-                    f"SELECT {qt}, {qc} FROM samples AS s{prefix}{qt} IS NOT NULL AND {qc} IS NOT NULL",
+                    f"SELECT {qt}, {qc} FROM samples AS s{prefix}{_finite_condition(qt)} AND {_finite_condition(qc)}",
                     params,
                 ).fetchall()
                 pairs = len(rows)
@@ -345,7 +349,7 @@ def correlate_metric(
             p1_exprs = []
             for col in others:
                 qc = quote_identifier(col)
-                cond = f"{qt} IS NOT NULL AND {qc} IS NOT NULL"
+                cond = f"{_finite_condition(qt)} AND {_finite_condition(qc)}"
                 p1_exprs.append(
                     f"COUNT(CASE WHEN {cond} THEN 1 END),"
                     f" AVG(CASE WHEN {cond} THEN {qt} END),"
@@ -363,9 +367,9 @@ def correlate_metric(
             for idx, col in enumerate(others):
                 pairs, mx, my = p1_row[idx * 3 : (idx + 1) * 3]
                 pairs_by_col[col] = pairs
-                if pairs >= min_pairs and mx is not None and my is not None:
+                if pairs >= min_pairs and _is_finite_number(mx) and _is_finite_number(my):
                     qc = quote_identifier(col)
-                    cond = f"{qt} IS NOT NULL AND {qc} IS NOT NULL"
+                    cond = f"{_finite_condition(qt)} AND {_finite_condition(qc)}"
                     p2_exprs.append(
                         f"SUM(CASE WHEN {cond} THEN ({qt} - ?) * ({qc} - ?) END),"
                         f" SUM(CASE WHEN {cond} THEN ({qt} - ?) * ({qt} - ?) END),"
@@ -382,11 +386,7 @@ def correlate_metric(
                 ).fetchone()
                 for pos, col, _ in p2_cols:
                     sxy, sxx, syy = p2_row[pos * 3 : (pos + 1) * 3]
-                    if sxy is None or sxx is None or syy is None:
-                        r_by_col[col] = None
-                        continue
-                    denom = math.sqrt(max(0.0, sxx) * max(0.0, syy))
-                    r_by_col[col] = max(-1.0, min(1.0, sxy / denom)) if denom > 0.0 else None
+                    r_by_col[col] = _pearson_from_sums(sxy, sxx, syy)
 
             for col in others:
                 r = r_by_col.get(col)
@@ -1087,7 +1087,7 @@ def detect_collinearity(
             qa = quote_identifier(col_a)
             for col_b in selected[i + 1 :]:
                 qb = quote_identifier(col_b)
-                cond = f"{qa} IS NOT NULL AND {qb} IS NOT NULL"
+                cond = f"{_finite_condition(qa)} AND {_finite_condition(qb)}"
                 if method == "spearman":
                     rows = conn.execute(
                         f"SELECT {qa}, {qb} FROM samples AS s{prefix}{cond}",
@@ -1107,7 +1107,7 @@ def detect_collinearity(
                         f" FROM samples AS s{where}",
                         params,
                     ).fetchone()
-                    if n < min_pairs or ma is None or mb is None:
+                    if n < min_pairs or not (_is_finite_number(ma) and _is_finite_number(mb)):
                         continue
                     sxy, sxx, syy = conn.execute(
                         f"SELECT SUM(CASE WHEN {cond} THEN ({qa} - ?) * ({qb} - ?) END),"
@@ -1116,12 +1116,9 @@ def detect_collinearity(
                         f" FROM samples AS s{where}",
                         [ma, mb, ma, ma, mb, mb, *params],
                     ).fetchone()
-                    if sxy is None or sxx is None or syy is None:
+                    r = _pearson_from_sums(sxy, sxx, syy)
+                    if r is None:
                         continue
-                    denom = math.sqrt(max(0.0, sxx) * max(0.0, syy))
-                    if denom <= 0.0:
-                        continue
-                    r = max(-1.0, min(1.0, sxy / denom))
                 if abs(r) >= r_threshold:
                     pairs_found.append({
                         "column_a": col_a,
@@ -1289,20 +1286,11 @@ def lag_correlate(
             for i in range(lag, len(series)):
                 y = series[i][0]
                 x = series[i - lag][1]
-                if x is not None and y is not None:
+                if _is_finite_number(x) and _is_finite_number(y):
                     xs.append(float(x))
                     ys.append(float(y))
         n = len(xs)
-        r: float | None = None
-        if n >= min_pairs:
-            mx = sum(xs) / n
-            my = sum(ys) / n
-            sxy = sum((x - mx) * (y - my) for x, y in zip(xs, ys))
-            sxx = sum((x - mx) ** 2 for x in xs)
-            syy = sum((y - my) ** 2 for y in ys)
-            denom = math.sqrt(max(0.0, sxx) * max(0.0, syy))
-            if denom > 0.0:
-                r = max(-1.0, min(1.0, sxy / denom))
+        r = _pearson_lists(xs, ys) if n >= min_pairs else None
         lags.append({
             "lag": lag,
             "pairs": n,

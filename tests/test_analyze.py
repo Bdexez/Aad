@@ -82,6 +82,25 @@ class AnalyzeDatasetTest(unittest.TestCase):
         self.assertEqual(stats["mean"], 45.0)
         self.assertAlmostEqual(stats["std"], 50.0 ** 0.5)
 
+    def test_correlation_modes_use_pairs_of_finite_numeric_measurements(self):
+        self.storage.ensure_columns(["power_w"])
+        self.storage.insert_samples([
+            {"ts": 1000, "boot_id": "a", "temp_c": 40.0, "power_w": 10.0},
+            {"ts": 2000, "boot_id": "a", "temp_c": 50.0, "power_w": 20.0},
+            {"ts": 3000, "boot_id": "a", "temp_c": 60.0, "power_w": 30.0},
+            {"ts": 4000, "boot_id": "a", "temp_c": "broken", "power_w": 10.0},
+            {"ts": 5000, "boot_id": "a", "temp_c": 25.0, "power_w": float("inf")},
+        ])
+        for method in ("pearson", "spearman"):
+            with self.subTest(method=method):
+                result = correlate_metric(self.db, "temp_c", method=method)
+                power = next(row for row in result["correlations"] if row["column"] == "power_w")
+                self.assertEqual((power["pairs"], power["r"]), (3, 1.0))
+                redundant = detect_collinearity(self.db, r_threshold=1.0, method=method, columns=["temp_c", "power_w"])
+                self.assertEqual(redundant["collinear_pairs"][0]["pairs"], 3)
+        lag = lag_correlate(self.db, "temp_c", "power_w", max_lag=0)["best"]
+        self.assertEqual((lag["pairs"], lag["r"]), (3, 1.0))
+
     def test_cadence_detects_gaps_duplicates_and_clock_regressions(self):
         self.storage.insert_samples([
             {"ts": 1000, "boot_id": "a"},

@@ -87,6 +87,17 @@ class HtmlReportTest(unittest.TestCase):
         self.assertIn("Violations de bornes physiques (1)", doc)
         self.assertIn("cpu_util", doc)
 
+    def test_report_handles_invalid_numeric_readings_in_statistics_and_sparklines(self):
+        self.storage.insert_samples([
+            {"ts": 1000, "boot_id": "a", "temp_c": 40.0},
+            {"ts": 2000, "boot_id": "a", "temp_c": 50.0},
+            {"ts": 3000, "boot_id": "a", "temp_c": "broken"},
+            {"ts": 4000, "boot_id": "a", "temp_c": float("inf")},
+        ])
+        doc = render_html_report(self.db)
+        self.assertIn("<td>2 / 4 (2 invalide(s))</td>", doc)
+        self.assertIn("<polyline", doc)
+
     def test_sparklines_bound_points_for_irregular_and_duplicate_timestamps(self):
         self.storage.insert_samples([
             {"ts": ts, "boot_id": "a", "temp_c": value}

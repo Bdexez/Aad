@@ -13,7 +13,8 @@ import html
 import pathlib
 import sqlite3
 
-from .analyze import _numeric_metrics, analyze_dataset, audit_labels, check_physical_bounds
+from .analysis_core import _finite_sql, _is_finite_number, _numeric_metrics
+from .analyze import analyze_dataset, audit_labels, check_physical_bounds
 from .database import SnapshotSource, read_snapshot, resolve_boot_id, resolve_last_minutes, sample_filter_sql, validate_time_range
 from .detector import detect_anomalies
 from .export import _output
@@ -72,7 +73,7 @@ def _fetch_sparklines(
             ).fetchall()
         else:
             bucket = (max_ts - min_ts + max_points) // max_points
-            aggs = ", ".join(f"AVG(s.{quote_identifier(n)})" for n in names)
+            aggs = ", ".join(f"AVG({_finite_sql('s.' + quote_identifier(n))})" for n in names)
             rows = conn.execute(
                 f"SELECT {aggs} FROM samples AS s{where}"
                 " GROUP BY CAST((s.ts - ?) / ? AS INTEGER)"
@@ -82,13 +83,13 @@ def _fetch_sparklines(
     series: dict[str, list[float]] = {n: [] for n in names}
     for row in rows:
         for name, val in zip(names, row):
-            if val is not None:
+            if _is_finite_number(val):
                 series[name].append(float(val))
     return series
 
 
 def _fmt(v: float | None, digits: int = 2) -> str:
-    return "n/a" if v is None else f"{v:.{digits}f}"
+    return f"{v:.{digits}f}" if _is_finite_number(v) else "n/a"
 
 
 def render_html_report(
@@ -136,7 +137,8 @@ def render_html_report(
     )
     metric_rows = "".join(
         f"<tr><td><code>{esc(m['column'])}</code>{' <span class=\"tag\">constante</span>' if m['is_constant'] else ''}</td>"
-        f"<td>{m['present']} / {samples['count']}</td>"
+        f"<td>{m['present']} / {samples['count']}"
+        f"{' ({} invalide(s))'.format(m['invalid']) if m['invalid'] else ''}</td>"
         f"<td>{_fmt(m['min'])}</td><td>{_fmt(m['mean'])}</td><td>{_fmt(m['std'])}</td><td>{_fmt(m['max'])}</td>"
         f"<td>{_sparkline_svg(sparks.get(m['column'], []))}</td></tr>"
         for m in ana["metrics"]

@@ -22,6 +22,7 @@ from .analysis_core import (
     _META_COLUMNS,
     _compute_numeric_stats,
     _finite_condition,
+    _finite_sql,
     _fmt,
     _is_finite_number,
     _numeric_metrics,
@@ -451,7 +452,7 @@ def detect_outliers(
             values = [
                 row[0]
                 for row in conn.execute(
-                    f"SELECT {qc} FROM samples AS s{prefix}{qc} IS NOT NULL ORDER BY {qc}",
+                    f"SELECT {qc} FROM samples AS s{prefix}{_finite_condition(qc)} ORDER BY {qc}",
                     params,
                 )
             ]
@@ -1348,7 +1349,7 @@ def detect_clipping(
         if selected:
             p1_exprs = []
             for col in selected:
-                qc = quote_identifier(col)
+                qc = _finite_sql(quote_identifier(col))
                 p1_exprs.append(f"COUNT({qc}), MIN({qc}), MAX({qc})")
             p1_row = conn.execute(
                 "SELECT " + ", ".join(p1_exprs) + " FROM samples AS s" + where, params

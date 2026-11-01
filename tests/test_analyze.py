@@ -81,6 +81,10 @@ class AnalyzeDatasetTest(unittest.TestCase):
         self.assertEqual((stats["present"], stats["invalid"], stats["min"], stats["max"]), (2, 2, 40.0, 50.0))
         self.assertEqual(stats["mean"], 45.0)
         self.assertAlmostEqual(stats["std"], 50.0 ** 0.5)
+        outliers = detect_outliers(self.db, columns=["temp_c"])["metrics"][0]
+        clipping = detect_clipping(self.db, columns=["temp_c"])["clipped_metrics"][0]
+        self.assertEqual((outliers["present"], outliers["median"]), (2, 45.0))
+        self.assertEqual((clipping["present"], clipping["min"], clipping["max"]), (2, 40.0, 50.0))
 
     def test_correlation_modes_use_pairs_of_finite_numeric_measurements(self):
         self.storage.ensure_columns(["power_w"])

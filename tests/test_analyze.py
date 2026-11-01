@@ -70,6 +70,18 @@ class AnalyzeDatasetTest(unittest.TestCase):
         self.assertTrue(stuck["is_constant"])
         self.assertAlmostEqual(stuck["std"], 0.0)
 
+    def test_numeric_stats_exclude_and_count_invalid_legacy_values(self):
+        self.storage.insert_samples([
+            {"ts": 1000, "boot_id": "a", "temp_c": 40.0},
+            {"ts": 2000, "boot_id": "a", "temp_c": 50.0},
+            {"ts": 3000, "boot_id": "a", "temp_c": "broken"},
+            {"ts": 4000, "boot_id": "a", "temp_c": float("inf")},
+        ])
+        stats = {row["column"]: row for row in analyze_dataset(self.db)["metrics"]}["temp_c"]
+        self.assertEqual((stats["present"], stats["invalid"], stats["min"], stats["max"]), (2, 2, 40.0, 50.0))
+        self.assertEqual(stats["mean"], 45.0)
+        self.assertAlmostEqual(stats["std"], 50.0 ** 0.5)
+
     def test_cadence_detects_gaps_duplicates_and_clock_regressions(self):
         self.storage.insert_samples([
             {"ts": 1000, "boot_id": "a"},

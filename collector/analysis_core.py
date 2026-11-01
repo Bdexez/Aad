@@ -73,14 +73,21 @@ def _compute_numeric_stats(
     """Statistiques descriptives en deux passes SQLite (O(1) mémoire Python)."""
     if not metrics:
         return []
-    agg_exprs = []
-    for name, _ in metrics:
-        q = quote_identifier(name)
-        agg_exprs.append(f"COUNT({q}), MIN({q}), MAX({q}), AVG({q})")
-    row = conn.execute(
-        "SELECT " + ", ".join(agg_exprs) + " FROM samples AS s" + where,
-        params,
-    ).fetchone()
+    def aggregates(expressions: Sequence[str]) -> tuple:
+        parts = [f"COUNT({expr}), MIN({expr}), MAX({expr}), AVG({expr})" for expr in expressions]
+        return conn.execute("SELECT " + ", ".join(parts) + " FROM samples AS s" + where, params).fetchone()
+
+    expressions = [quote_identifier(name) for name, _ in metrics]
+    raw = aggregates(expressions)
+    invalid_columns = [
+        idx for idx in range(len(metrics))
+        if raw[idx * 4] and not all(_is_finite_number(v) for v in raw[idx * 4 + 1 : idx * 4 + 3])
+    ]
+    row = raw
+    if invalid_columns:
+        for idx in invalid_columns:
+            expressions[idx] = _finite_sql(expressions[idx])
+        row = aggregates(expressions)
 
     pass1: list[tuple[str, str, int, float | None, float | None, float | None]] = []
     var_exprs: list[str] = []
@@ -88,10 +95,11 @@ def _compute_numeric_stats(
     var_indices: list[int] = []
     for idx, (name, coltype) in enumerate(metrics):
         present, minimum, maximum, mean = row[idx * 4 : (idx + 1) * 4]
+        mean = mean if _is_finite_number(mean) else None
         pass1.append((name, coltype, present, minimum, maximum, mean))
         if present > 1 and mean is not None:
-            q = quote_identifier(name)
-            var_exprs.append(f"SUM(({q} - ?) * ({q} - ?))")
+            expr = expressions[idx]
+            var_exprs.append(f"SUM(({expr} - ?) * ({expr} - ?))")
             var_params.extend((mean, mean))
             var_indices.append(idx)
 
@@ -103,7 +111,7 @@ def _compute_numeric_stats(
         ).fetchone()
         for idx, sum_sq in zip(var_indices, sq_row):
             present = pass1[idx][2]
-            if sum_sq is not None and present > 1:
+            if _is_finite_number(sum_sq) and present > 1:
                 stds[idx] = math.sqrt(max(0.0, sum_sq) / (present - 1))
 
     result = []
@@ -112,6 +120,7 @@ def _compute_numeric_stats(
             "column": name,
             "type": coltype,
             "present": present,
+            "invalid": raw[idx * 4] - present,
             "missing": total_samples - present,
             "coverage_pct": _percentage(present, total_samples),
             "min": minimum,

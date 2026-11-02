@@ -557,6 +557,17 @@ class AnalyzeDatasetTest(unittest.TestCase):
             analyze_module.main(["--db", str(self.db), "--lag-correlate", "temp_c", "power_w", "--max-lag", "4"])
         self.assertIn("meilleur lag=2", out.getvalue())
 
+    def test_lag_correlation_excludes_pairs_across_clock_regressions(self):
+        self.storage.ensure_columns(["power_w"])
+        observations = [(100, 1.0, 40.0), (200, 2.0, 50.0), (120, 10.0, 60.0), (220, 20.0, 70.0)]
+        self.storage.insert_samples([
+            {"ts": ts, "boot_id": "a", "power_w": power, "temp_c": temp}
+            for ts, power, temp in observations
+        ])
+        lags = lag_correlate(self.db, "temp_c", "power_w", max_lag=2, min_pairs=2)["lags"]
+        self.assertEqual([row["pairs"] for row in lags], [4, 2, 0])
+        self.assertAlmostEqual(lags[1]["r"], 1.0)
+
     def test_detect_clipping_flags_sensors_pinned_at_ceiling_and_ignores_constants(self):
         # temp_c plafonne à 95°C sur 50 % des ticks ; stuck est constante (ignorée).
         values = [50.0, 60.0, 70.0, 80.0, 90.0, 95.0, 95.0, 95.0, 95.0, 95.0]

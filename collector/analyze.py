@@ -9,7 +9,7 @@ Fournit trois diagnostics essentiels avant d'entraîner un modèle d'anomalies :
 from __future__ import annotations
 
 import argparse
-from collections import Counter
+from collections import Counter, deque
 from collections.abc import Sequence
 import json
 import math
@@ -20,6 +20,7 @@ import sqlite3
 from .analysis_core import (
     _MAD_SCALE,
     _META_COLUMNS,
+    _OnlineCovariance,
     _compute_numeric_stats,
     _finite_condition,
     _finite_sql,
@@ -27,7 +28,6 @@ from .analysis_core import (
     _is_finite_number,
     _numeric_metrics,
     _pearson_from_sums,
-    _pearson_lists,
     _percentage,
     _quantile,
     _spearman_lists,
@@ -1259,8 +1259,7 @@ def lag_correlate(
     """Corrélation croisée décalée entre `source[t - lag]` et `target[t]` par boot.
 
     Mesure le temps de réponse physique (ex. inertie thermique entre puissance
-    `rapl_pkg_watts` et température `k10temp_tctl`), sans jamais apparier entre
-    deux boots distincts.
+    `rapl_pkg_watts` et température `k10temp_tctl`) avec un tampon par segment.
     """
     if max_lag < 0:
         raise ValueError("--max-lag doit être >= 0")
@@ -1277,27 +1276,28 @@ def lag_correlate(
         qt = quote_identifier(target_column)
         qs = quote_identifier(source_column)
         cursor = conn.execute(
-            f"SELECT s.boot_id, s.{qt}, s.{qs} FROM samples AS s{where}"
+            f"SELECT s.boot_id, s.ts, s.{qt}, s.{qs} FROM samples AS s{where}"
             f" ORDER BY s.boot_id, s.{quote_identifier(order_col)}",
             params,
         )
-        per_boot: dict[str, list[tuple[float | None, float | None]]] = {}
-        for b, t_val, s_val in cursor:
-            per_boot.setdefault(b, []).append((t_val, s_val))
+        accumulated = [_OnlineCovariance() for _ in range(max_lag + 1)]
+        history: deque[float | None] = deque(maxlen=max_lag + 1)
+        previous: tuple[str, int] | None = None
+        for boot, ts, target_value, source_value in cursor:
+            if starts_sample_segment(previous, boot, ts):
+                history.clear()
+            previous = boot, ts
+            history.appendleft(float(source_value) if _is_finite_number(source_value) else None)
+            if _is_finite_number(target_value):
+                y = float(target_value)
+                for stats, x in zip(accumulated, history):
+                    if x is not None:
+                        stats.add(x, y)
 
     lags: list[dict] = []
-    for lag in range(max_lag + 1):
-        xs: list[float] = []
-        ys: list[float] = []
-        for series in per_boot.values():
-            for i in range(lag, len(series)):
-                y = series[i][0]
-                x = series[i - lag][1]
-                if _is_finite_number(x) and _is_finite_number(y):
-                    xs.append(float(x))
-                    ys.append(float(y))
-        n = len(xs)
-        r = _pearson_lists(xs, ys) if n >= min_pairs else None
+    for lag, stats in enumerate(accumulated):
+        n = stats.pairs
+        r = stats.correlation() if n >= min_pairs else None
         lags.append({
             "lag": lag,
             "pairs": n,

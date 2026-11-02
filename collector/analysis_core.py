@@ -7,6 +7,7 @@ modules d'analyse, de détection d'anomalies et de rapport HTML.
 from __future__ import annotations
 
 from collections.abc import Sequence
+from dataclasses import dataclass
 import math
 import sqlite3
 import sys
@@ -177,6 +178,31 @@ def _pearson_lists(xs: Sequence[float], ys: Sequence[float]) -> float | None:
     sxx = sum((x - mx) * (x - mx) for x in xs)
     syy = sum((y - my) * (y - my) for y in ys)
     return _pearson_from_sums(sxy, sxx, syy)
+
+
+@dataclass(slots=True)
+class _OnlineCovariance:
+    """Moments centrés mis à jour en une passe avec la méthode de Welford."""
+
+    pairs: int = 0
+    mean_x: float = 0.0
+    mean_y: float = 0.0
+    sxy: float = 0.0
+    sxx: float = 0.0
+    syy: float = 0.0
+
+    def add(self, x: float, y: float) -> None:
+        self.pairs += 1
+        dx = x - self.mean_x
+        dy = y - self.mean_y
+        self.mean_x += dx / self.pairs
+        self.mean_y += dy / self.pairs
+        self.sxy += dx * (y - self.mean_y)
+        self.sxx += dx * (x - self.mean_x)
+        self.syy += dy * (y - self.mean_y)
+
+    def correlation(self) -> float | None:
+        return _pearson_from_sums(self.sxy, self.sxx, self.syy)
 
 
 def _spearman_lists(xs: Sequence[float], ys: Sequence[float]) -> float | None:

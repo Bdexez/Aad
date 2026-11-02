@@ -459,6 +459,18 @@ class AnalyzeDatasetTest(unittest.TestCase):
             analyze_module.main(["--db", str(self.db), "--stuck-runs", "--min-run", "3", "--columns", "temp_c"])
         self.assertIn("max=4", out.getvalue())
 
+    def test_detect_changepoints_does_not_compare_across_missing_values_or_clock_regressions(self):
+        observations = {
+            "missing": [(1, 40.0), (2, 40.0), (3, 40.0), (4, "broken"), (5, 65.0), (6, 65.0), (7, 65.0)],
+            "regression": [(11, 40.0), (12, 40.0), (13, 40.0), (10, 65.0), (11, 65.0), (12, 65.0)],
+        }
+        self.storage.insert_samples([
+            {"ts": ts, "boot_id": boot, "temp_c": value}
+            for boot, series in observations.items() for ts, value in series
+        ])
+        result = detect_changepoints(self.db, "temp_c", window=3)
+        self.assertEqual(result["changepoints"], [])
+
     def test_detect_changepoints_locates_step_shift(self):
         rows = [
             {"ts": 1000 * (i + 1), "boot_id": "a", "temp_c": 45.0 + (i % 3) * 0.5} for i in range(10)

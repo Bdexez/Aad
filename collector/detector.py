@@ -20,7 +20,10 @@ import pathlib
 import sqlite3
 
 from .analysis_core import _MAD_SCALE, _is_finite_number, _numeric_metrics, _quantile
-from .database import SnapshotSource, read_snapshot, resolve_boot_id, resolve_last_minutes, sample_filter_sql, validate_time_range
+from .database import (
+    SnapshotSource, read_snapshot, resolve_boot_id, resolve_last_minutes, sample_filter_sql,
+    starts_sample_segment, validate_time_range,
+)
 from .export import _output
 from .storage import quote_identifier
 
@@ -241,13 +244,6 @@ def _directional_mag(z: float, direction: str) -> float:
     if direction == "low":
         return -z if z < 0.0 else 0.0
     return abs(z)
-
-
-def _starts_segment(previous: tuple[str, int] | None, boot: str, ts: int, max_gap_ms: int | None) -> bool:
-    if previous is None or boot != previous[0]:
-        return True
-    elapsed = ts - previous[1]
-    return elapsed < 0 or (max_gap_ms is not None and elapsed > max_gap_ms)
 
 
 def _score_sample(
@@ -600,7 +596,7 @@ def detect_anomalies(
                 is_pos = bool(row[idx]) if eval_label is not None else False
                 total_samples += 1
 
-                if _starts_segment(previous, boot, ts, max_gap_ms):
+                if starts_sample_segment(previous, boot, ts, max_gap_ms):
                     smooth_window.clear()
                     flush_run()
                 previous = boot, ts
@@ -949,7 +945,7 @@ def tune_threshold(
         previous: tuple[str, int] | None = None
         for row in cursor:
             boot, ts = row[:2]
-            starts_segment = _starts_segment(previous, boot, ts, max_gap_ms)
+            starts_segment = starts_sample_segment(previous, boot, ts, max_gap_ms)
             if starts_segment:
                 smooth_window.clear()
             previous = boot, ts

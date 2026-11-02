@@ -34,7 +34,7 @@ from .analysis_core import (
 )
 from .database import (
     SnapshotSource, has_event_boot_id, read_snapshot, resolve_boot_id, resolve_last_minutes,
-    sample_filter_sql, validate_time_range,
+    sample_filter_sql, starts_sample_segment, validate_time_range,
 )
 from .storage import quote_identifier
 
@@ -855,7 +855,7 @@ def detect_stuck_runs(
 ) -> dict:
     """Détecte les séquences consécutives de valeurs identiques (capteur figé).
 
-    Réinitialise le suivi à chaque changement de `boot_id` ou de valeur `NULL`.
+    Réinitialise le suivi aux changements de boot, retours d'horloge et mesures invalides.
     Utile pour repérer un capteur gelé après une veille ou un blocage de pilote
     alors que la sonde n'est pas constante sur l'ensemble du dataset.
     """
@@ -888,7 +888,7 @@ def detect_stuck_runs(
             state: list[list] = [[None, 0, None, None] for _ in selected]
             # Par colonne : [run_count, stuck_samples, longest_len, longest_val, longest_boot, longest_start, longest_end]
             agg: list[list] = [[0, 0, 0, None, None, None, None] for _ in selected]
-            current_boot: str | None = None
+            previous: tuple[str, int] | None = None
 
             def flush_col(idx: int, boot_name: str | None) -> None:
                 val, length, start_ts, end_ts = state[idx]
@@ -906,25 +906,24 @@ def detect_stuck_runs(
 
             for row in cursor:
                 boot, ts = row[0], row[1]
-                if boot != current_boot:
-                    if current_boot is not None:
-                        for i in range(len(selected)):
-                            flush_col(i, current_boot)
-                    current_boot = boot
+                if previous is not None and starts_sample_segment(previous, boot, ts):
+                    for i in range(len(selected)):
+                        flush_col(i, previous[0])
+                previous = boot, ts
                 for i, val in enumerate(row[2:]):
-                    if val is None:
-                        flush_col(i, current_boot)
+                    if not _is_finite_number(val):
+                        flush_col(i, boot)
                         continue
                     cur_val, cur_len, cur_start, _ = state[i]
                     if cur_len > 0 and val == cur_val:
                         state[i][1] = cur_len + 1
                         state[i][3] = ts
                     else:
-                        flush_col(i, current_boot)
+                        flush_col(i, boot)
                         state[i] = [val, 1, ts, ts]
-            if current_boot is not None:
+            if previous is not None:
                 for i in range(len(selected)):
-                    flush_col(i, current_boot)
+                    flush_col(i, previous[0])
 
             for col, a in zip(selected, agg):
                 if a[0] > 0:
@@ -1149,7 +1148,7 @@ def detect_missing_blocks(
     min_run: int = 5,
     columns: Sequence[str] | None = None,
 ) -> dict:
-    """Détecte les coupures contiguës de valeurs NULL par métrique numérique et par boot.
+    """Détecte les coupures contiguës de valeurs manquantes ou invalides par boot.
 
     Utile pour repérer une sonde disparue à chaud (GPU en runtime PM, pilote
     hwmon déchargé) ou un reader désactivé en cours de collecte.
@@ -1183,7 +1182,7 @@ def detect_missing_blocks(
             state: list[list] = [[0, None, None] for _ in selected]
             # [block_count, missing_samples, longest_len, longest_boot, longest_start, longest_end]
             agg: list[list] = [[0, 0, 0, None, None, None] for _ in selected]
-            current_boot: str | None = None
+            previous: tuple[str, int] | None = None
 
             def flush_col(idx: int, boot_name: str | None) -> None:
                 length, start_ts, end_ts = state[idx]
@@ -1200,23 +1199,22 @@ def detect_missing_blocks(
 
             for row in cursor:
                 boot, ts = row[0], row[1]
-                if boot != current_boot:
-                    if current_boot is not None:
-                        for i in range(len(selected)):
-                            flush_col(i, current_boot)
-                    current_boot = boot
+                if previous is not None and starts_sample_segment(previous, boot, ts):
+                    for i in range(len(selected)):
+                        flush_col(i, previous[0])
+                previous = boot, ts
                 for i, val in enumerate(row[2:]):
-                    if val is None:
+                    if not _is_finite_number(val):
                         if state[i][0] == 0:
                             state[i] = [1, ts, ts]
                         else:
                             state[i][0] += 1
                             state[i][2] = ts
                     else:
-                        flush_col(i, current_boot)
-            if current_boot is not None:
+                        flush_col(i, boot)
+            if previous is not None:
                 for i in range(len(selected)):
-                    flush_col(i, current_boot)
+                    flush_col(i, previous[0])
 
             for col, a in zip(selected, agg):
                 if a[0] > 0:

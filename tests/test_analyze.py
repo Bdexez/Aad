@@ -105,6 +105,14 @@ class AnalyzeDatasetTest(unittest.TestCase):
         lag = lag_correlate(self.db, "temp_c", "power_w", max_lag=0)["best"]
         self.assertEqual((lag["pairs"], lag["r"]), (3, 1.0))
 
+    def test_sensor_runs_break_on_clock_regressions_and_count_invalid_readings_as_missing(self):
+        observations = [(1000, 50.0), (2000, 50.0), (1500, 50.0), (1600, "broken"), (1700, float("inf"))]
+        self.storage.insert_samples([{"ts": ts, "boot_id": "a", "temp_c": value} for ts, value in observations])
+        stuck = detect_stuck_runs(self.db, min_run=2, columns=["temp_c"])["stuck_metrics"][0]
+        missing = detect_missing_blocks(self.db, min_run=2, columns=["temp_c"])["missing_blocks"][0]
+        self.assertEqual((stuck["longest_ts_start"], stuck["longest_ts_end"], stuck["longest_run"]), (1000, 2000, 2))
+        self.assertEqual((missing["longest_ts_start"], missing["longest_ts_end"], missing["longest_block"]), (1600, 1700, 2))
+
     def test_cadence_detects_gaps_duplicates_and_clock_regressions(self):
         self.storage.insert_samples([
             {"ts": 1000, "boot_id": "a"},

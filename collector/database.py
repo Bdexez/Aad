@@ -106,6 +106,15 @@ def has_event_boot_id(conn: sqlite3.Connection) -> bool:
     return any(row[1] == "boot_id" for row in conn.execute("PRAGMA table_info(events)"))
 
 
+def starts_sample_segment(
+    previous: tuple[str, int] | None, boot: str, ts: int, max_gap_ms: int | None = None,
+) -> bool:
+    if previous is None or boot != previous[0]:
+        return True
+    elapsed = ts - previous[1]
+    return elapsed < 0 or (max_gap_ms is not None and elapsed > max_gap_ms)
+
+
 @contextmanager
 def read_snapshot(path: SnapshotSource, *, timeout: float = 5.0) -> Iterator[sqlite3.Connection]:
     """Ouvre un snapshot ou emprunte un snapshot actif appartenant à l'appelant."""

@@ -247,6 +247,34 @@ def _fit_baseline(
     return total, fitted, skipped
 
 
+def _fit_grouped_baseline(
+    conn: sqlite3.Connection,
+    selected: Sequence[str],
+    where: str,
+    params: Sequence[str | int],
+    control_for: str | None,
+    group_by: str | None,
+) -> tuple[int, list[FeatureBaseline], list[str], dict[str, list[FeatureBaseline]]]:
+    fit_cols = [col for col in selected if col != group_by]
+    count, fitted, skipped = _fit_baseline(conn, fit_cols, where, params, control_for=control_for)
+    grouped: dict[str, list[FeatureBaseline]] = {}
+    if group_by is not None:
+        column = quote_identifier(group_by)
+        prefix = (where + " AND ") if where else " WHERE "
+        values = conn.execute(
+            f"SELECT DISTINCT s.{column} FROM samples AS s{prefix}s.{column} IS NOT NULL", params,
+        ).fetchall()
+        for (value,) in values:
+            try:
+                _, features, _ = _fit_baseline(
+                    conn, fit_cols, f"{prefix}s.{column} = ?", [*params, value], control_for=control_for,
+                )
+            except ValueError:
+                continue
+            grouped[str(value)] = features
+    return count, fitted, skipped, grouped
+
+
 def _directional_mag(z: float, direction: str) -> float:
     if direction == "high":
         return z if z > 0.0 else 0.0
@@ -455,30 +483,10 @@ def detect_anomalies(
                 raise ValueError(f"colonne de contrôle introuvable: {control_for!r}")
             if group_by is not None and group_by not in all_cols:
                 raise ValueError(f"colonne de régime introuvable: {group_by!r}")
-            fit_cols = [c for c in selected if c != group_by]
-            baseline_count, fitted, skipped = _fit_baseline(
-                conn, fit_cols, base_where, base_params, control_for=control_for,
+            baseline_count, fitted, skipped, grouped_lists = _fit_grouped_baseline(
+                conn, selected, base_where, base_params, control_for, group_by,
             )
-            grouped_lists: dict[str, list[FeatureBaseline]] = {}
-            if group_by is not None:
-                qg = quote_identifier(group_by)
-                g_prefix = (base_where + " AND ") if base_where else " WHERE "
-                g_vals = [
-                    r[0]
-                    for r in conn.execute(
-                        f"SELECT DISTINCT s.{qg} FROM samples AS s{g_prefix}s.{qg} IS NOT NULL",
-                        base_params,
-                    )
-                ]
-                for g_val in g_vals:
-                    gw = f"{g_prefix}s.{qg} = ?"
-                    gp = [*base_params, g_val]
-                    try:
-                        _, gf, _ = _fit_baseline(conn, fit_cols, gw, gp, control_for=control_for)
-                    except ValueError:
-                        continue
-                    grouped_lists[str(g_val)] = gf
-                    grouped_fitted[str(g_val)] = {fb.column: fb for fb in gf}
+            grouped_fitted = {key: {fb.column: fb for fb in columns} for key, columns in grouped_lists.items()}
             baseline_meta = {
                 "label": baseline_label,
                 "boot_id": baseline_boot,
@@ -914,26 +922,10 @@ def tune_threshold(
                 raise ValueError(f"colonne de contrôle introuvable: {control_for!r}")
             if group_by is not None and group_by not in all_cols:
                 raise ValueError(f"colonne de régime introuvable: {group_by!r}")
-            fit_cols = [c for c in selected if c != group_by]
-            _, fitted, _ = _fit_baseline(conn, fit_cols, base_where, base_params, control_for=control_for)
-            if group_by is not None:
-                qg = quote_identifier(group_by)
-                g_prefix = (base_where + " AND ") if base_where else " WHERE "
-                g_vals = [
-                    r[0]
-                    for r in conn.execute(
-                        f"SELECT DISTINCT s.{qg} FROM samples AS s{g_prefix}s.{qg} IS NOT NULL",
-                        base_params,
-                    )
-                ]
-                for g_val in g_vals:
-                    try:
-                        _, gf, _ = _fit_baseline(
-                            conn, fit_cols, f"{g_prefix}s.{qg} = ?", [*base_params, g_val], control_for=control_for,
-                        )
-                    except ValueError:
-                        continue
-                    grouped_fitted[str(g_val)] = {fb.column: fb for fb in gf}
+            _, fitted, _, grouped_lists = _fit_grouped_baseline(
+                conn, selected, base_where, base_params, control_for, group_by,
+            )
+            grouped_fitted = {key: {fb.column: fb for fb in columns} for key, columns in grouped_lists.items()}
 
         projection = ", ".join(f"s.{quote_identifier(fb.column)}" for fb in fitted)
         control_select = f", s.{quote_identifier(control_for)}" if control_for is not None else ""

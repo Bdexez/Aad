@@ -1415,7 +1415,7 @@ def _fit_ols_sql(
 ) -> dict:
     qt = quote_identifier(temp_col)
     qp = quote_identifier(power_col)
-    cond = f"{qt} IS NOT NULL AND {qp} IS NOT NULL"
+    cond = f"{_finite_condition(qt)} AND {_finite_condition(qp)}"
     n, mt, mp, max_t, max_p = conn.execute(
         f"SELECT COUNT(CASE WHEN {cond} THEN 1 END),"
         f" AVG(CASE WHEN {cond} THEN {qt} END),"
@@ -1428,6 +1428,8 @@ def _fit_ols_sql(
     r_th = None
     t_idle = None
     r_sq = None
+    mt = mt if _is_finite_number(mt) else None
+    mp = mp if _is_finite_number(mp) else None
     if n >= min_pairs and mt is not None and mp is not None:
         sxy, sxx, syy = conn.execute(
             f"SELECT SUM(CASE WHEN {cond} THEN ({qp} - ?) * ({qt} - ?) END),"
@@ -1436,12 +1438,13 @@ def _fit_ols_sql(
             f" FROM samples AS s{where}",
             [mp, mt, mp, mp, mt, mt, *params],
         ).fetchone()
-        if sxy is not None and sxx is not None and sxx > 0.0:
-            r_th = sxy / sxx
-            t_idle = mt - r_th * mp
-            if syy is not None and syy > 0.0:
-                r = max(-1.0, min(1.0, sxy / math.sqrt(sxx * syy)))
-                r_sq = r * r
+        if _is_finite_number(sxy) and _is_finite_number(sxx) and sxx > 0.0:
+            slope = sxy / sxx
+            offset = mt - slope * mp
+            if _is_finite_number(slope) and _is_finite_number(offset):
+                r_th, t_idle = slope, offset
+            r = _pearson_from_sums(sxy, sxx, syy)
+            r_sq = r * r if r is not None else None
     return {
         "pairs": n,
         "r_th_c_per_w": r_th,

@@ -104,6 +104,8 @@ class AnalyzeDatasetTest(unittest.TestCase):
                 self.assertEqual(redundant["collinear_pairs"][0]["pairs"], 3)
         lag = lag_correlate(self.db, "temp_c", "power_w", max_lag=0)["best"]
         self.assertEqual((lag["pairs"], lag["r"]), (3, 1.0))
+        thermal = thermal_profile(self.db, "temp_c", "power_w")["overall"]
+        self.assertEqual((thermal["pairs"], thermal["r_th_c_per_w"], thermal["t_idle_c"]), (3, 1.0, 30.0))
 
     def test_sensor_runs_break_on_clock_regressions_and_count_invalid_readings_as_missing(self):
         observations = [(1000, 50.0), (2000, 50.0), (1500, 50.0), (1600, "broken"), (1700, float("inf"))]

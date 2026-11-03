@@ -470,6 +470,7 @@ class BaselineDetectorTest(unittest.TestCase):
         import csv
 
         self.seed_experiment()
+        self.storage.insert_samples([{"ts": 17000, "boot_id": "a", "temp_c": 85.0, "fan_rpm": 1200.0}])
         scores_csv = self.db.with_name("scores.csv")
         detect_anomalies(
             self.db, baseline_label="normal", since=11000,
@@ -477,9 +478,11 @@ class BaselineDetectorTest(unittest.TestCase):
         )
         with scores_csv.open(encoding="utf-8", newline="") as f:
             rows = list(csv.DictReader(f))
-        self.assertEqual(len(rows), 7)
+        self.assertEqual(len(rows), 8)
         self.assertEqual(rows[-1]["top_sensor"], "temp_c")
         self.assertEqual(rows[-1]["exceeds_threshold"], "1")
+        self.assertEqual([r["ts"] for r in rows[-2:]], ["17000", "17000"])
+        self.assertEqual([r["sample_id"] for r in rows[-2:]], ["17", "18"])
         with self.assertRaises(FileExistsError):
             detect_anomalies(self.db, baseline_label="normal", since=11000, export_scores=scores_csv)
 

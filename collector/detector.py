@@ -503,9 +503,12 @@ def detect_anomalies(
             eval_select = f", ({clause}) AS is_eval_positive"
             query_params.extend(e_params)
         query_params.extend(target_params)
+        sample_select = ""
+        if export_scores is not None:
+            sample_select = ", s.sample_id" if order_col == "sample_id" else ", NULL"
 
         cursor = conn.execute(
-            f"SELECT s.boot_id, s.ts, {projection}{control_select}{group_select}{eval_select}"
+            f"SELECT s.boot_id, s.ts, {projection}{control_select}{group_select}{eval_select}{sample_select}"
             f" FROM samples AS s{target_where}"
             f" ORDER BY s.boot_id, s.{quote_identifier(order_col)}",
             query_params,
@@ -580,7 +583,9 @@ def detect_anomalies(
         with _output(scores_path) if scores_path is not None else nullcontext() as scores_stream:
             scores_writer = csv.writer(scores_stream, lineterminator="\n") if scores_stream is not None else None
             if scores_writer is not None:
-                scores_writer.writerow(["ts", "boot_id", "score", "max_abs_z", "rms_z", "top_sensor", "exceeds_threshold"])
+                scores_writer.writerow([
+                    "ts", "boot_id", "score", "max_abs_z", "rms_z", "top_sensor", "exceeds_threshold", "sample_id",
+                ])
             smooth_window: deque[float] = deque(maxlen=smooth)
             previous: tuple[str, int] | None = None
             for row in cursor:
@@ -631,6 +636,7 @@ def detect_anomalies(
                         f"{rms_z:.6f}" if sample is not None else "",
                         top_sensor,
                         int(exceeds),
+                        row[-1],
                     ])
 
                 if exceeds:

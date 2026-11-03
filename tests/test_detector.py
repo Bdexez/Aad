@@ -197,6 +197,16 @@ class BaselineDetectorTest(unittest.TestCase):
         self.assertEqual(exc.exception.code, 2)
         self.assertIn("référence", err.getvalue())
 
+        invalid_modes = (
+            ["--export-curve", str(self.db.with_suffix(".csv"))],
+            ["--thresholds", "3.0"],
+            ["--tune-threshold", "--eval-label", "airflow_blocked", "--export-labels", "unused.json"],
+        )
+        for flags in invalid_modes:
+            with self.subTest(flags=flags), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as exc:
+                detector_module.main(["--db", str(self.db), "--baseline-label", "normal", *flags])
+            self.assertEqual(exc.exception.code, 2)
+
     def test_scoring_and_calibration_split_at_large_gaps_and_clock_regressions(self):
         self.seed_experiment()
         self.storage.insert_samples([
@@ -318,13 +328,14 @@ class BaselineDetectorTest(unittest.TestCase):
         self.seed_experiment()
         tuned = tune_threshold(
             self.db,
-            baseline_label="normal",
-            eval_label="airflow_blocked",
+            baseline_label=" normal ",
+            eval_label=" airflow_blocked ",
             since=11000,
             thresholds=[1.0, 4.0, 50.0],
             min_samples=3,
         )
         self.assertEqual(tuned["best"]["threshold"], 4.0)
+        self.assertEqual(tuned["eval_label"], "airflow_blocked")
         self.assertAlmostEqual(tuned["best"]["f1"], 1.0)
 
         with redirect_stdout(io.StringIO()) as out:

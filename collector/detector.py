@@ -140,6 +140,15 @@ def _label_exists_clause(label: str) -> tuple[str, list[str]]:
     )
 
 
+def _normalize_label(label: str | None, option: str) -> str | None:
+    if label is None:
+        return None
+    stripped = label.strip()
+    if not stripped:
+        raise ValueError(f"{option} ne peut pas être vide")
+    return stripped
+
+
 def _scoped_where(
     *,
     boot_id: str | None = None,
@@ -402,18 +411,9 @@ def detect_anomalies(
         raise ValueError("--load-model et --save-model sont mutuellement exclusifs")
     validate_time_range(baseline_since, baseline_until)
     validate_time_range(since, until)
-    if baseline_label is not None:
-        baseline_label = baseline_label.strip()
-        if not baseline_label:
-            raise ValueError("--baseline-label ne peut pas être vide")
-    if target_label is not None:
-        target_label = target_label.strip()
-        if not target_label:
-            raise ValueError("--target-label ne peut pas être vide")
-    if eval_label is not None:
-        eval_label = eval_label.strip()
-        if not eval_label:
-            raise ValueError("--eval-label ne peut pas être vide")
+    baseline_label = _normalize_label(baseline_label, "--baseline-label")
+    target_label = _normalize_label(target_label, "--target-label")
+    eval_label = _normalize_label(eval_label, "--eval-label")
 
     base_where, base_params = _scoped_where(
         boot_id=baseline_boot, since=baseline_since, until=baseline_until, label=baseline_label,
@@ -852,10 +852,12 @@ def tune_threshold(
         raise ValueError("--smooth doit être >= 1")
     if max_gap_ms is not None and max_gap_ms < 1:
         raise ValueError("--max-gap-ms doit être >= 1")
+    baseline_label = _normalize_label(baseline_label, "--baseline-label")
+    target_label = _normalize_label(target_label, "--target-label")
+    eval_label = _normalize_label(eval_label, "--eval-label")
     if calibration_quantile is None:
-        if eval_label is None or not eval_label.strip():
-            raise ValueError("--eval-label ne peut pas être vide")
-        eval_label = eval_label.strip()
+        if eval_label is None:
+            raise ValueError("renseignez --eval-label pour calibrer par F1")
     else:
         if not 0 < calibration_quantile < 1:
             raise ValueError("--calibrate-quantile doit être compris strictement entre 0 et 1")
@@ -1271,6 +1273,17 @@ def main(argv: Sequence[str] | None = None) -> None:
         parser.error("--tune-threshold et --benchmark nécessitent --eval-label")
     if args.benchmark and args.load_model is not None:
         parser.error("--benchmark nécessite une référence --baseline-* (pas --load-model)")
+    if args.export_curve is not None and not args.tune_threshold:
+        parser.error("--export-curve nécessite --tune-threshold")
+    if args.thresholds is not None and not (args.tune_threshold or args.benchmark):
+        parser.error("--thresholds nécessite --tune-threshold ou --benchmark")
+    score_only_options = args.save_model, args.export_scores, args.export_labels
+    alternate_mode = any((
+        args.tune_threshold, args.benchmark, args.calibrate_quantile is not None,
+        args.check_model, args.inspect_model,
+    ))
+    if alternate_mode and any(option is not None for option in score_only_options):
+        parser.error("--save-model, --export-scores et --export-labels s'appliquent au mode détection")
 
     try:
         since, until = resolve_last_minutes(args.last_minutes, args.since, args.until)

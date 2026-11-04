@@ -389,8 +389,8 @@ python -m collector.backup --db data/metrics.db --output data/metrics-backup.db 
 
 The backup uses SQLite's online backup API and includes committed transactions
 from the active WAL. It never migrates or modifies the source. The destination
-must be a new file; after `quick_check`, its journal mode is changed to DELETE
-so the resulting database is self-contained, with no WAL sidecars to copy.
+must be a new file. A staged copy passes `quick_check` and switches to DELETE
+journal mode before publication, producing a self-contained database.
 It can be opened by the collector, exporter or report tool.
 
 The copying deadline defaults to 30 seconds and must be finite and positive.

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import errno
 import pathlib
 import sqlite3
 import tempfile
@@ -73,6 +74,29 @@ class BackupTest(unittest.TestCase):
         self.assertFalse(self.destination.exists())
         backup_database(self.db, self.destination)
         self.assertTrue(self.destination.is_file())
+
+    def test_backup_keeps_a_destination_created_concurrently_during_copy(self):
+        callbacks = 0
+
+        def monotonic():
+            nonlocal callbacks
+            callbacks += 1
+            if callbacks == 2:
+                self.assertFalse(self.destination.exists())
+                self.destination.write_bytes(b"other writer")
+            return 0.0
+
+        with mock.patch("collector.backup.time.monotonic", side_effect=monotonic):
+            with self.assertRaises(FileExistsError):
+                backup_database(self.db, self.destination)
+        self.assertEqual(self.destination.read_bytes(), b"other writer")
+        self.assertEqual(list(self.destination.parent.glob(".aad-*")), [])
+
+    def test_backup_can_publish_on_a_filesystem_without_hard_links(self):
+        error = OSError(errno.EOPNOTSUPP, "hard links unavailable")
+        with mock.patch.object(pathlib.Path, "hardlink_to", side_effect=error):
+            backup_database(self.db, self.destination)
+        self.assertEqual(verify_database(self.destination)["counts"]["samples"], 2)
 
     def test_invalid_timeout_is_rejected_before_creating_files(self):
         for timeout in (0, -1, float("nan"), float("inf"), -float("inf")):

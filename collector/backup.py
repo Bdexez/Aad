@@ -11,7 +11,7 @@ import pathlib
 import sqlite3
 import time
 
-from .database import read_snapshot
+from .database import read_snapshot, stage_database
 
 _EXPECTED_TABLES = ("samples", "boots", "events", "labels")
 # Nom -> table, colonnes, unicité, index partiel.
@@ -117,19 +117,12 @@ def backup_database(
 
     # L'attente SQLite par défaut de 5 s masquerait les petits délais choisis
     # par l'utilisateur. L'API backup réessaie avec son propre callback borné.
-    with read_snapshot(db, timeout=0.0) as source:
-        # Création exclusive avant que SQLite ouvre le fichier : protège aussi
-        # la source si elle a été choisie par erreur comme destination.
-        destination.open("xb").close()
-        try:
-            with closing(sqlite3.connect(destination, isolation_level=None)) as target:
-                source.backup(target, pages=256, progress=check_deadline, sleep=0.05)
-                if target.execute("PRAGMA quick_check").fetchone()[0] != "ok":
-                    raise sqlite3.DatabaseError("la copie SQLite ne passe pas quick_check")
-                target.execute("PRAGMA journal_mode=DELETE")
-        except BaseException:
-            destination.unlink(missing_ok=True)
-            raise
+    with read_snapshot(db, timeout=0.0) as source, stage_database(destination) as staged:
+        with closing(sqlite3.connect(staged, isolation_level=None)) as target:
+            source.backup(target, pages=256, progress=check_deadline, sleep=0.05)
+            if target.execute("PRAGMA quick_check").fetchone()[0] != "ok":
+                raise sqlite3.DatabaseError("la copie SQLite ne passe pas quick_check")
+            target.execute("PRAGMA journal_mode=DELETE")
     return destination
 
 

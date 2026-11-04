@@ -4,9 +4,12 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterator
 from contextlib import closing, contextmanager
+import errno
 import math
 import pathlib
+import shutil
 import sqlite3
+import tempfile
 import time
 
 
@@ -113,6 +116,30 @@ def starts_sample_segment(
         return True
     elapsed = ts - previous[1]
     return elapsed < 0 or (max_gap_ms is not None and elapsed > max_gap_ms)
+
+
+@contextmanager
+def stage_database(destination: pathlib.Path) -> Iterator[pathlib.Path]:
+    """Prépare un nouveau fichier SQLite avant de le publier sans écrasement."""
+    if destination.exists() or destination.is_symlink():
+        raise FileExistsError(f"la destination existe déjà: {destination}")
+    with tempfile.TemporaryDirectory(prefix=".aad-", dir=destination.parent) as directory:
+        staged = pathlib.Path(directory) / "database.sqlite"
+        yield staged
+        try:
+            destination.hardlink_to(staged)
+        except OSError as exc:
+            if exc.errno not in (errno.EOPNOTSUPP, errno.EPERM, errno.ENOSYS, errno.EXDEV):
+                raise
+            # Certains systèmes de fichiers amovibles ne disposent pas de liens physiques.
+            with staged.open("rb") as source:
+                stream = destination.open("xb")
+                try:
+                    with stream:
+                        shutil.copyfileobj(source, stream)
+                except BaseException:
+                    destination.unlink(missing_ok=True)
+                    raise
 
 
 @contextmanager

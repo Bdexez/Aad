@@ -15,7 +15,7 @@ import pathlib
 import sqlite3
 import stat
 
-from .database import read_snapshot
+from .database import read_snapshot, stage_database
 from .main import SCHEMA
 from .storage import COLUMN_TYPES, Storage, quote_identifier
 
@@ -70,78 +70,73 @@ def merge_databases(
                     )
                 col_types[name] = ctype
 
-        # Créer la destination atomiquement (nettoyée si échec)
         dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.open("xb").close()
         total_samples = 0
         events_inserted = 0
         events_skipped = 0
         labels_inserted = 0
         labels_skipped = 0
-        try:
-            with Storage(dest, schema) as target:
-                ordered_cols = sorted(col_types)
-                target.ensure_columns(ordered_cols, col_types)
+        with stage_database(dest) as staged, Storage(staged, schema) as target:
+            ordered_cols = sorted(col_types)
+            target.ensure_columns(ordered_cols, col_types)
 
-                for conn, source_columns in source_tables:
-                    # 1. boots
-                    if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='boots'").fetchone():
-                        for boot_id, ts_first, kernel, notes in conn.execute(
-                            "SELECT boot_id, ts_first, kernel, notes FROM boots"
-                        ):
-                            target.conn.execute(
-                                "INSERT INTO boots (boot_id, ts_first, kernel, notes) VALUES (?, ?, ?, ?)"
-                                " ON CONFLICT(boot_id) DO UPDATE SET ts_first = excluded.ts_first,"
-                                " kernel = COALESCE(excluded.kernel, boots.kernel),"
-                                " notes = COALESCE(excluded.notes, boots.notes)"
-                                " WHERE excluded.ts_first < boots.ts_first",
-                                (boot_id, ts_first, kernel, notes),
-                            )
-
-                    # 2. samples (par lots pour rester borné en RAM)
-                    src_cols = [name for name in source_columns if name != "sample_id"]
-                    proj = ", ".join(quote_identifier(c) for c in src_cols)
-                    order_col = "sample_id" if "sample_id" in source_columns else "ts"
-                    cursor = conn.execute(
-                        f"SELECT {proj} FROM samples ORDER BY {quote_identifier(order_col)}"
-                    )
-                    while batch := cursor.fetchmany(_BATCH_SIZE):
-                        total_samples += target._insert_sample_rows(src_cols, batch)
-
-                    # 3. events (déduplication via dedup)
-                    if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='events'").fetchone():
-                        ev_cols = {f[1] for f in conn.execute("PRAGMA table_info(events)").fetchall()}
-                        dedup_expr = "dedup" if "dedup" in ev_cols else "NULL"
-                        boot_expr = "boot_id" if "boot_id" in ev_cols else "NULL"
-                        event_rows = conn.execute(
-                            f"SELECT ts, source, kind, severity, message, {dedup_expr}, {boot_expr}"
-                            " FROM events ORDER BY ts"
+            for conn, source_columns in source_tables:
+                # 1. boots
+                if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='boots'").fetchone():
+                    for boot_id, ts_first, kernel, notes in conn.execute(
+                        "SELECT boot_id, ts_first, kernel, notes FROM boots"
+                    ):
+                        target.conn.execute(
+                            "INSERT INTO boots (boot_id, ts_first, kernel, notes) VALUES (?, ?, ?, ?)"
+                            " ON CONFLICT(boot_id) DO UPDATE SET ts_first = excluded.ts_first,"
+                            " kernel = COALESCE(excluded.kernel, boots.kernel),"
+                            " notes = COALESCE(excluded.notes, boots.notes)"
+                            " WHERE excluded.ts_first < boots.ts_first",
+                            (boot_id, ts_first, kernel, notes),
                         )
-                        with target.conn:
-                            target.conn.execute("BEGIN")
-                            for ts, source, kind, severity, message, dedup, boot_id in event_rows:
-                                if target.add_event(ts, source, kind, severity or "", message or "", dedup, boot_id=boot_id):
-                                    events_inserted += 1
-                                else:
-                                    events_skipped += 1
 
-                    # 4. labels (idempotent sur (ts_start, ts_end, label))
-                    if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='labels'").fetchone():
-                        entries = [
-                            {"ts_start": r[0], "ts_end": r[1], "label": r[2], "notes": r[3] or ""}
-                            for r in conn.execute(
-                                "SELECT ts_start, ts_end, label, notes FROM labels ORDER BY ts_start, id"
-                            )
-                        ]
-                        ins, skp = target.import_labels(entries)
-                        labels_inserted += ins
-                        labels_skipped += skp
-                total_boots = target.conn.execute("SELECT COUNT(*) FROM boots").fetchone()[0]
-        except BaseException:
-            dest.unlink(missing_ok=True)
-            for suffix in ("-wal", "-shm"):
-                dest.with_name(dest.name + suffix).unlink(missing_ok=True)
-            raise
+                # 2. samples (par lots pour rester borné en RAM)
+                src_cols = [name for name in source_columns if name != "sample_id"]
+                proj = ", ".join(quote_identifier(c) for c in src_cols)
+                order_col = "sample_id" if "sample_id" in source_columns else "ts"
+                cursor = conn.execute(
+                    f"SELECT {proj} FROM samples ORDER BY {quote_identifier(order_col)}"
+                )
+                while batch := cursor.fetchmany(_BATCH_SIZE):
+                    total_samples += target._insert_sample_rows(src_cols, batch)
+
+                # 3. events (déduplication via dedup)
+                if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='events'").fetchone():
+                    ev_cols = {f[1] for f in conn.execute("PRAGMA table_info(events)").fetchall()}
+                    dedup_expr = "dedup" if "dedup" in ev_cols else "NULL"
+                    boot_expr = "boot_id" if "boot_id" in ev_cols else "NULL"
+                    event_rows = conn.execute(
+                        f"SELECT ts, source, kind, severity, message, {dedup_expr}, {boot_expr}"
+                        " FROM events ORDER BY ts"
+                    )
+                    with target.conn:
+                        target.conn.execute("BEGIN")
+                        for ts, source, kind, severity, message, dedup, boot_id in event_rows:
+                            if target.add_event(ts, source, kind, severity or "", message or "", dedup, boot_id=boot_id):
+                                events_inserted += 1
+                            else:
+                                events_skipped += 1
+
+                # 4. labels (idempotent sur (ts_start, ts_end, label))
+                if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='labels'").fetchone():
+                    entries = [
+                        {"ts_start": r[0], "ts_end": r[1], "label": r[2], "notes": r[3] or ""}
+                        for r in conn.execute(
+                            "SELECT ts_start, ts_end, label, notes FROM labels ORDER BY ts_start, id"
+                        )
+                    ]
+                    ins, skp = target.import_labels(entries)
+                    labels_inserted += ins
+                    labels_skipped += skp
+            total_boots = target.conn.execute("SELECT COUNT(*) FROM boots").fetchone()[0]
+            busy, _, _ = target.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+            if busy:
+                raise sqlite3.OperationalError("la fusion ne peut pas finaliser son journal WAL")
 
     return {
         "destination": str(dest),

@@ -94,6 +94,21 @@ class MergeDatabasesTest(unittest.TestCase):
             merge_databases([self.db1, alias], dest)
         self.assertFalse(dest.exists())
 
+    def test_merge_keeps_a_destination_created_before_publication(self):
+        dest = self.root / "merged.db"
+        insert = Storage._insert_sample_rows
+
+        def append_with_competing_output(target, columns, rows):
+            if not dest.exists():
+                dest.write_bytes(b"competing output")
+            return insert(target, columns, rows)
+
+        with patch.object(Storage, "_insert_sample_rows", append_with_competing_output):
+            with self.assertRaises(FileExistsError):
+                merge_databases([self.db1, self.db2], dest)
+        self.assertEqual(dest.read_bytes(), b"competing output")
+        self.assertEqual(list(self.root.glob(".aad-*")), [])
+
     def test_keeps_the_earliest_boot_start_when_sources_are_supplied_out_of_order(self):
         with Storage(self.db2, SCHEMA) as storage:
             storage.conn.execute("UPDATE boots SET ts_first=3000 WHERE boot_id='b1'")

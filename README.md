@@ -167,6 +167,8 @@ python -m collector.merge --output merged.db part1.db part2.db
 
 The SQLite backup includes committed WAL transactions while collection continues, checks the copy and produces a standalone database file. It refuses to overwrite existing files. `--timeout` limits copying (30 seconds by default); pending samples still buffered in RAM are included only after the collector flushes them.
 
+Merge reads each source from one snapshot and publishes the completed database to a new file.
+
 ## Design
 
 Each reader owns one source, discovers it during setup and returns a dictionary of values on each tick. A missing source disables itself; read failures are tracked without bringing down the acquisition loop.

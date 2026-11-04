@@ -512,8 +512,8 @@ def detect_anomalies(
             query_params.extend(e_params)
         query_params.extend(target_params)
         sample_select = ""
-        if export_scores is not None:
-            sample_select = ", s.sample_id" if order_col == "sample_id" else ", NULL"
+        if export_scores is not None or eval_label is not None:
+            sample_select = f", s.{quote_identifier(order_col)}"
 
         cursor = conn.execute(
             f"SELECT s.boot_id, s.ts, {projection}{control_select}{group_select}{eval_select}{sample_select}"
@@ -528,10 +528,11 @@ def detect_anomalies(
         # Pour l'évaluation : on attend la fin de chaque run pour savoir s'il atteint min_samples.
         tp = fp = fn = tn = 0
         eval_scores: list[tuple[float, bool]] = []
+        positive_runs: list[tuple[str, int, int]] = []
 
-        run_boot: str | None = None
-        run_ts_start: int | None = None
-        run_ts_end: int | None = None
+        run_boot = ""
+        run_ts_start = run_ts_end = 0
+        run_key_start = run_key_end = 0
         run_len = 0
         run_peak = 0.0
         run_rms_sum = 0.0
@@ -540,7 +541,7 @@ def detect_anomalies(
         run_contrib: dict[str, tuple[float, float, float, float]] = {}
 
         def flush_run() -> None:
-            nonlocal run_boot, run_ts_start, run_ts_end, run_len, run_peak, run_rms_sum
+            nonlocal run_len, run_peak, run_rms_sum
             nonlocal run_eval_pos, run_contrib, anomalous_samples, tp, fp, fn, tn
             if run_len == 0:
                 return
@@ -549,6 +550,8 @@ def detect_anomalies(
                 if eval_label is not None:
                     tp += run_eval_pos
                     fp += run_len - run_eval_pos
+                    if run_eval_pos:
+                        positive_runs.append((run_boot, run_key_start, run_key_end))
                 ranked = sorted(
                     run_contrib.items(),
                     key=lambda kv: (-kv[1][0], kv[0]),
@@ -574,9 +577,6 @@ def detect_anomalies(
                 # Run trop court -> prédit négatif.
                 fn += run_eval_pos
                 tn += run_len - run_eval_pos
-            run_boot = None
-            run_ts_start = None
-            run_ts_end = None
             run_len = 0
             run_peak = 0.0
             run_rms_sum = 0.0
@@ -607,6 +607,7 @@ def detect_anomalies(
                 if has_group:
                     idx += 1
                 is_pos = bool(row[idx]) if eval_label is not None else False
+                sample_key = row[-1] if sample_select else ts
                 total_samples += 1
 
                 if starts_sample_segment(previous, boot, ts, max_gap_ms):
@@ -644,14 +645,16 @@ def detect_anomalies(
                         f"{rms_z:.6f}" if sample is not None else "",
                         top_sensor,
                         int(exceeds),
-                        row[-1],
+                        sample_key if order_col == "sample_id" else None,
                     ])
 
                 if exceeds:
                     if run_len == 0:
                         run_boot = boot
                         run_ts_start = ts
+                        run_key_start = sample_key
                     run_ts_end = ts
+                    run_key_end = sample_key
                     run_len += 1
                     if sample_score > run_peak:
                         run_peak = sample_score
@@ -696,22 +699,18 @@ def detect_anomalies(
         if eval_label is not None:
             # Une annotation compte seulement si la cible contient une mesure de sa fenêtre.
             gt_scope = (target_where + " AND ") if target_where else " WHERE "
-            gt_rows = conn.execute(
-                "SELECT gt.id, gt.ts_start, gt.ts_end FROM labels AS gt WHERE gt.label = ?"
+            gt_query = (
+                "SELECT gt.id FROM labels AS gt WHERE gt.label = ?"
                 f" AND EXISTS (SELECT 1 FROM samples AS s{gt_scope}gt.ts_start <= s.ts"
-                " AND (gt.ts_end IS NULL OR s.ts < gt.ts_end)) ORDER BY gt.ts_start, gt.id",
-                [eval_label, *target_params],
-            ).fetchall()
+                " AND (gt.ts_end IS NULL OR s.ts < gt.ts_end)"
+            )
+            gt_params = [eval_label, *target_params]
+            gt_rows = conn.execute(gt_query + ")", gt_params).fetchall()
             matched_gt: set[int] = set()
-            matched_ep = 0
-            for ep in episodes:
-                hit = False
-                for gt_id, gt_start, gt_end in gt_rows:
-                    if gt_start <= ep["ts_end"] and (gt_end is None or ep["ts_start"] < gt_end):
-                        matched_gt.add(gt_id)
-                        hit = True
-                if hit:
-                    matched_ep += 1
+            run_scope = f" AND s.boot_id = ? AND s.{quote_identifier(order_col)} BETWEEN ? AND ?)"
+            for run in positive_runs:
+                matched_gt.update(row[0] for row in conn.execute(gt_query + run_scope, [*gt_params, *run]))
+            matched_ep = len(positive_runs)
             ep_prec = matched_ep / len(episodes) if episodes else None
             ep_rec = len(matched_gt) / len(gt_rows) if gt_rows else None
             ep_f1 = 0.0 if episodes or gt_rows else None

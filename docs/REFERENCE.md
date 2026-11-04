@@ -354,6 +354,8 @@ Models can be saved and reused via `--save-model` / `--load-model`. Passing
 and reports unscored positives. Top-level F1 uses the full target, treating
 unscored rows as negative predictions. `scored_only` reports the confusion
 metrics for rows with scores. ROC-AUC and average precision use scored rows.
+An episode matches a ground-truth window when a sample in that episode carries
+the evaluation label for that window.
 `--export-scores` includes `sample_id` for joining scores to the original measurements.
 `--check-model` reports schema compatibility and finite observation counts in the target window.
 

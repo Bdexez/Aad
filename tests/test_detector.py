@@ -108,6 +108,24 @@ class BaselineDetectorTest(unittest.TestCase):
         self.assertEqual(result["evaluation"]["matched_gt_windows"], 1)
         self.assertEqual(result["evaluation"]["episode_recall"], 1.0)
 
+    def test_episode_matching_requires_positive_samples_in_the_detected_run(self):
+        self.seed_experiment()
+        self.storage.insert_samples([
+            {"ts": 20000, "boot_id": "a", "temp_c": 85.0},
+            {"ts": 22000, "boot_id": "a", "temp_c": 85.0},
+            {"ts": 21000, "boot_id": "b", "temp_c": 50.0},
+        ])
+        self.storage.end_label(21500, self.storage.start_label(20500, "held_out_fault"))
+        result = detect_anomalies(
+            self.db, baseline_label="normal", since=20000, columns=["temp_c"], min_samples=2,
+            eval_label="held_out_fault",
+        )
+        metrics = result["evaluation"]
+        self.assertEqual((metrics["tp"], metrics["fp"], metrics["fn"]), (0, 2, 1))
+        self.assertEqual((metrics["detected_episodes"], metrics["gt_windows"]), (1, 1))
+        self.assertEqual((metrics["matched_episodes"], metrics["matched_gt_windows"]), (0, 0))
+        self.assertEqual(metrics["episode_f1"], 0.0)
+
     def test_f1_is_zero_for_missed_anomalies_and_undefined_without_positives(self):
         self.seed_experiment()
         result = detect_anomalies(

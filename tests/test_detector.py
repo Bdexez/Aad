@@ -546,6 +546,11 @@ class BaselineDetectorTest(unittest.TestCase):
         compat = check_model_compatibility(self.db, model_path)
         self.assertTrue(compat["compatible"])
         self.assertEqual(compat["missing_features"], [])
+        scoped = check_model_compatibility(self.db, model_path, since=14000)
+        self.assertEqual(scoped["target_samples"], 4)
+        self.assertEqual(scoped["feature_observations"], {"temp_c": 4, "fan_rpm": 4})
+        empty = check_model_compatibility(self.db, model_path, since=18000)
+        self.assertEqual(set(empty["features_without_observations"]), {"temp_c", "fan_rpm"})
 
         other_db = self.db.with_name("other_empty.db")
         with Storage(other_db, SCHEMA) as other:

@@ -19,7 +19,7 @@ import math
 import pathlib
 import sqlite3
 
-from .analysis_core import _MAD_SCALE, _is_finite_number, _numeric_metrics, _quantile
+from .analysis_core import _MAD_SCALE, _finite_condition, _is_finite_number, _numeric_metrics, _quantile
 from .database import (
     SnapshotSource, read_snapshot, resolve_boot_id, resolve_last_minutes, sample_filter_sql,
     starts_sample_segment, validate_time_range,
@@ -1143,6 +1143,17 @@ def check_model_compatibility(
 
         control_for = meta.get("control_for")
         control_ok = control_for is None or control_for in numeric_set
+        checked = list(matched)
+        if control_for is not None and control_ok and control_for not in checked:
+            checked.append(control_for)
+        aggregates = ["COUNT(*)"]
+        for column in checked:
+            condition = _finite_condition(f"s.{quote_identifier(column)}")
+            aggregates.append(f"COUNT(CASE WHEN {condition} THEN 1 END)")
+        target_count, *observations = conn.execute(
+            f"SELECT {', '.join(aggregates)} FROM samples AS s{where}", params,
+        ).fetchone()
+        counts = dict(zip(checked, observations))
 
         group_by = meta.get("group_by")
         group_ok = group_by is None or group_by in all_cols
@@ -1168,8 +1179,12 @@ def check_model_compatibility(
         "compatible": compatible,
         "matched_features": matched,
         "missing_features": missing,
+        "target_samples": target_count,
+        "feature_observations": {column: counts[column] for column in matched},
+        "features_without_observations": [column for column in matched if not counts[column]],
         "control_for": control_for,
         "control_for_present": control_ok,
+        "control_observations": counts.get(control_for),
         "group_by": group_by,
         "group_by_present": group_ok,
         "seen_groups": seen_groups,
@@ -1400,6 +1415,9 @@ def main(argv: Sequence[str] | None = None) -> None:
             )
             if result["unseen_groups"]:
                 print(f"  régimes non vus à l'apprentissage : {', '.join(result['unseen_groups'])}", file=stream)
+            if result["features_without_observations"]:
+                empty = ", ".join(result["features_without_observations"])
+                print(f"  métriques sans mesure utilisable sur la cible : {empty}", file=stream)
             return
 
         if args.benchmark:

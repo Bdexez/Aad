@@ -14,6 +14,8 @@ import pathlib
 import re
 import sqlite3
 
+from .database import validate_epoch_ms
+
 log = logging.getLogger(__name__)
 
 #: Les noms de colonnes viennent de labels sysfs (`temp1_label`, zones RAPL,
@@ -257,6 +259,7 @@ class Storage:
     # -- labels : l'annotation manuelle des expériences ---------------------
 
     def start_label(self, ts: int, label: str, notes: str = "") -> int:
+        validate_epoch_ms(ts, "ts_start")
         label = label.strip()
         if not label:
             raise ValueError("le label ne peut pas être vide")
@@ -268,6 +271,7 @@ class Storage:
 
     def end_label(self, ts: int, label_id: int | None = None) -> int:
         """Ferme un label ouvert (ou tous les labels ouverts si id absent)."""
+        validate_epoch_ms(ts, "ts_end")
         if label_id is not None and label_id <= 0:
             raise ValueError("l'identifiant du label doit être > 0")
         where = "ts_end IS NULL"
@@ -348,6 +352,8 @@ class Storage:
                 raise ValueError(f"entrée #{idx}: ts_start entier requis")
             if ts_end is not None and (type(ts_end) is not int or ts_end < ts_start):
                 raise ValueError(f"entrée #{idx}: ts_end doit être None ou entier >= ts_start")
+            validate_epoch_ms(ts_start, f"entrée #{idx}: ts_start")
+            validate_epoch_ms(ts_end, f"entrée #{idx}: ts_end")
             if not isinstance(raw_label, str) or not raw_label.strip():
                 raise ValueError(f"entrée #{idx}: label vide ou invalide")
             if notes is None:

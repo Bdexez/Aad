@@ -41,7 +41,10 @@ KNOWN_LABELS = (
 def human(ts_ms: int | None) -> str:
     if ts_ms is None:
         return "en cours"
-    return dt.datetime.fromtimestamp(ts_ms / 1000).strftime("%Y-%m-%d %H:%M:%S")
+    try:
+        return dt.datetime.fromtimestamp(ts_ms / 1000).strftime("%Y-%m-%d %H:%M:%S")
+    except (OSError, OverflowError, ValueError):
+        return f"{ts_ms} ms"
 
 
 def main(argv: Sequence[str] | None = None) -> None:

@@ -128,6 +128,18 @@ class LabelsTest(unittest.TestCase):
                 label_module.main(["--db", str(self.db), *cmd])
             self.assertEqual(err.exception.code, 2)
 
+    def test_import_rejects_unrepresentable_timestamps_without_inserting_partial_labels(self):
+        path = self.db.with_suffix(".json")
+        path.write_text(json.dumps([
+            {"ts_start": 10, "label": "valid"}, {"ts_start": 1 << 63, "label": "invalid"},
+        ]))
+        with redirect_stderr(io.StringIO()) as err, self.assertRaises(SystemExit) as exc:
+            label_module.main(["--db", str(self.db), "import", str(path)])
+        self.assertEqual(exc.exception.code, 2)
+        self.assertIn("ts_start", err.getvalue())
+        self.assertEqual(self.storage.list_labels(include_closed=True), [])
+        self.assertEqual(label_module.human((1 << 63) - 1), f"{(1 << 63) - 1} ms")
+
     def test_export_and_idempotent_import_roundtrip(self):
         first = self.storage.start_label(100, "normal", "baseline")
         self.storage.end_label(200, first)

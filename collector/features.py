@@ -23,7 +23,7 @@ from typing import TextIO
 from .analysis_core import _is_finite_number
 from .database import read_snapshot, resolve_boot_id, resolve_last_minutes, sample_filter_sql, validate_time_range
 from .export import _output
-from .storage import quote_identifier
+from .storage import column_affinity, quote_identifier
 
 #: Masques NVML officiels (nvmlClocksEventReason* / nvmlClocksThrottleReason*).
 THROTTLE_FLAGS: tuple[tuple[str, int], ...] = (
@@ -140,7 +140,7 @@ def export_features(
         numeric_cols = [
             field[1]
             for field in fields
-            if field[1] not in ("sample_id", "ts", "boot_id") and (field[2] or "").upper() != "TEXT"
+            if field[1] not in ("sample_id", "ts", "boot_id") and column_affinity(field[2]) != "TEXT"
         ]
         if columns is None:
             excluded = set(exclude_columns or ())

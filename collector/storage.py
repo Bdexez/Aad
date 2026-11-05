@@ -42,6 +42,20 @@ def quote_identifier(name: str) -> str:
     return '"' + name.replace('"', '""') + '"'
 
 
+def column_affinity(declaration: str | None) -> str:
+    """Retourne l'affinité SQLite d'un type déclaré, y compris les types historiques."""
+    name = (declaration or "").upper()
+    if "INT" in name:
+        return "INTEGER"
+    if any(fragment in name for fragment in ("CHAR", "CLOB", "TEXT")):
+        return "TEXT"
+    if not name or "BLOB" in name:
+        return "BLOB"
+    if any(fragment in name for fragment in ("REAL", "FLOA", "DOUB")):
+        return "REAL"
+    return "NUMERIC"
+
+
 class Storage:
     def __init__(self, path: str | pathlib.Path, schema: str | pathlib.Path):
         path = pathlib.Path(path)

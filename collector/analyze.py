@@ -36,7 +36,7 @@ from .database import (
     SnapshotSource, has_event_boot_id, read_snapshot, resolve_boot_id, resolve_last_minutes,
     sample_filter_sql, starts_sample_segment, validate_time_range,
 )
-from .storage import quote_identifier
+from .storage import column_affinity, quote_identifier
 
 
 def _interval_quantile(histogram: Sequence[tuple[int, int]], count: int, q: float) -> float | None:
@@ -1811,10 +1811,10 @@ def describe_schema(
         total = conn.execute("SELECT COUNT(*) FROM samples AS s" + where, params).fetchone()[0]
         numeric_cols = [
             (f[1], f[2]) for f in fields
-            if f[1] not in _META_COLUMNS and (f[2] or "").upper() != "TEXT"
+            if f[1] not in _META_COLUMNS and column_affinity(f[2]) != "TEXT"
         ]
         num_stats = {m["column"]: m for m in _compute_numeric_stats(conn, numeric_cols, total, where, params)}
-        text_cols = [f[1] for f in fields if f[1] not in _META_COLUMNS and (f[2] or "").upper() == "TEXT"]
+        text_cols = [f[1] for f in fields if f[1] not in _META_COLUMNS and column_affinity(f[2]) == "TEXT"]
         text_counts: dict[str, int] = {}
         if text_cols:
             row = conn.execute(

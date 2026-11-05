@@ -133,14 +133,15 @@ class MergeDatabasesTest(unittest.TestCase):
         legacy = self.root / "legacy.db"
         with sqlite3.connect(legacy) as conn:
             conn.executescript(
-                "CREATE TABLE samples (ts INTEGER PRIMARY KEY, boot_id TEXT NOT NULL, temp_c REAL);"
+                "CREATE TABLE samples (ts INTEGER PRIMARY KEY, boot_id TEXT NOT NULL,"
+                " temp_c DOUBLE PRECISION, note VARCHAR(30));"
                 "CREATE TABLE boots (boot_id TEXT PRIMARY KEY, ts_first INTEGER NOT NULL, kernel TEXT, notes TEXT);"
                 "CREATE TABLE events (id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL,"
                 " source TEXT NOT NULL, kind TEXT NOT NULL, severity TEXT, message TEXT);"
                 "CREATE TABLE labels (id INTEGER PRIMARY KEY AUTOINCREMENT, ts_start INTEGER NOT NULL,"
                 " ts_end INTEGER, label TEXT NOT NULL, notes TEXT);"
                 "INSERT INTO boots VALUES ('legacy-boot', 500, '6.6', NULL);"
-                "INSERT INTO samples VALUES (500, 'legacy-boot', 38.5);"
+                "INSERT INTO samples VALUES (500, 'legacy-boot', 38.5, 'legacy');"
                 "INSERT INTO events (ts, source, kind, severity, message) VALUES (500, 'kmsg', 'mce', 'error', 'old');"
             )
         conn.close()

@@ -13,7 +13,7 @@ import sqlite3
 import sys
 from typing import TypeGuard
 
-from .storage import quote_identifier
+from .storage import column_affinity, quote_identifier
 
 _META_COLUMNS = frozenset({"sample_id", "ts", "boot_id"})
 #: Facteur de cohérence normale pour le z-score modifié d'Iglewicz & Hoaglin.
@@ -63,7 +63,7 @@ def _numeric_metrics(conn: sqlite3.Connection) -> tuple[list[tuple[str, str]], s
     metrics = [
         (field[1], field[2])
         for field in fields
-        if field[1] not in _META_COLUMNS and (field[2] or "").upper() != "TEXT"
+        if field[1] not in _META_COLUMNS and column_affinity(field[2]) != "TEXT"
     ]
     return metrics, order_col
 

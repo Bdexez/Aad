@@ -17,7 +17,7 @@ import stat
 
 from .database import read_snapshot, stage_database
 from .main import SCHEMA
-from .storage import COLUMN_TYPES, Storage, quote_identifier
+from .storage import COLUMN_TYPES, Storage, column_affinity, quote_identifier
 
 _BATCH_SIZE = 2000
 _META_COLUMNS = frozenset({"sample_id", "ts", "boot_id"})
@@ -60,7 +60,7 @@ def merge_databases(
             for _, name, raw_type, *_ in fields:
                 if name in _META_COLUMNS:
                     continue
-                ctype = (raw_type or "REAL").upper()
+                ctype = column_affinity(raw_type)
                 if ctype not in COLUMN_TYPES:
                     ctype = "REAL"
                 prev = col_types.get(name)

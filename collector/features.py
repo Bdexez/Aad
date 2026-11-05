@@ -181,7 +181,7 @@ def export_features(
             f"SELECT {key}, {projection}, l.id, l.ts_start, l.ts_end, l.label, l.notes"
             " FROM samples AS s LEFT JOIN labels AS l"
             " ON l.ts_start <= s.ts AND (l.ts_end IS NULL OR s.ts < l.ts_end)"
-            + where + f" ORDER BY s.boot_id, s.ts, {key}, l.id",
+            + where + f" ORDER BY s.boot_id, {key}, l.id",
             params,
         )
 
@@ -214,7 +214,7 @@ def export_features(
         idx_boot = query_cols.index("boot_id")
         metric_offset = len(meta_cols)
 
-        # État par boot : réinitialisé à chaque changement de boot_id.
+        # État dans l'ordre d'acquisition, réinitialisé aux frontières temporelles.
         current_boot: str | None = None
         prev_ts: int | None = None
         prev_vals: dict[str, float | None] = {}
@@ -224,7 +224,7 @@ def export_features(
             nonlocal current_boot, prev_ts, prev_vals, windows
             boot = values[idx_boot]
             ts = values[idx_ts]
-            if boot != current_boot:
+            if boot != current_boot or (prev_ts is not None and ts < prev_ts):
                 current_boot = boot
                 prev_ts = None
                 prev_vals = {}

@@ -62,6 +62,17 @@ class FeatureEngineeringTest(unittest.TestCase):
         self.assertEqual(rows[3]["temp_c_roll2_mean"], 30.0)
         self.assertEqual(rows[3]["gpu_throttle_idle"], 1)
 
+    def test_temporal_features_follow_acquisition_order_and_reset_on_clock_regression(self):
+        observations = [(1000, 40.0), (3000, 50.0), (2000, 70.0), (4000, 75.0)]
+        self.storage.insert_samples([{"ts": ts, "boot_id": "a", "temp_c": value} for ts, value in observations])
+        output = io.StringIO()
+        export_features(self.db, output, fmt="jsonl", columns=["temp_c"], deltas=True, rolling=2)
+        rows = [json.loads(line) for line in output.getvalue().splitlines()]
+        self.assertEqual([row["ts"] for row in rows], [1000, 3000, 2000, 4000])
+        self.assertIsNone(rows[2]["temp_c_delta"])
+        self.assertEqual(rows[2]["temp_c_roll2_mean"], 70.0)
+        self.assertEqual(rows[3]["temp_c_rate_s"], 2.5)
+
     def test_cli_exports_csv_and_rejects_invalid_rolling_window(self):
         self.storage.insert_samples([
             {"ts": 1000, "boot_id": "a", "temp_c": 40.0},

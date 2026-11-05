@@ -825,7 +825,7 @@ def _evaluate_scores_at_threshold(
 
 
 def tune_threshold(
-    db: str | pathlib.Path,
+    db: SnapshotSource,
     *,
     eval_label: str | None = None,
     calibration_quantile: float | None = None,
@@ -1063,44 +1063,45 @@ def benchmark_configs(
         variants.append((f"control({control_for})+group({group_by})", control_for, group_by))
 
     runs: list[dict] = []
-    for name, ctrl, grp in variants:
-        for mode in ("max", "rms"):
-            tuned = tune_threshold(
-                db,
-                eval_label=eval_label,
-                baseline_label=baseline_label,
-                baseline_boot=baseline_boot,
-                baseline_since=baseline_since,
-                baseline_until=baseline_until,
-                boot_id=boot_id,
-                since=since,
-                until=until,
-                target_label=target_label,
-                columns=columns,
-                exclude_columns=exclude_columns,
-                control_for=ctrl,
-                group_by=grp,
-                score_mode=mode,
-                direction=direction,
-                smooth=smooth,
-                max_gap_ms=max_gap_ms,
-                thresholds=thresholds,
-                min_samples=min_samples,
-            )
-            runs.append({
-                "name": f"{name}/{mode}",
-                "control_for": ctrl,
-                "group_by": grp,
-                "score_mode": mode,
-                "scored_samples": tuned["scored_samples"],
-                "unscored_samples": tuned["unscored_samples"],
-                "roc_auc": tuned["roc_auc"],
-                "pr_auc": tuned["pr_auc"],
-                "best_threshold": tuned["best"]["threshold"],
-                "best_f1": tuned["best"]["f1"],
-                "best_precision": tuned["best"]["precision"],
-                "best_recall": tuned["best"]["recall"],
-            })
+    with read_snapshot(db) as conn:
+        for name, ctrl, grp in variants:
+            for mode in ("max", "rms"):
+                tuned = tune_threshold(
+                    conn,
+                    eval_label=eval_label,
+                    baseline_label=baseline_label,
+                    baseline_boot=baseline_boot,
+                    baseline_since=baseline_since,
+                    baseline_until=baseline_until,
+                    boot_id=boot_id,
+                    since=since,
+                    until=until,
+                    target_label=target_label,
+                    columns=columns,
+                    exclude_columns=exclude_columns,
+                    control_for=ctrl,
+                    group_by=grp,
+                    score_mode=mode,
+                    direction=direction,
+                    smooth=smooth,
+                    max_gap_ms=max_gap_ms,
+                    thresholds=thresholds,
+                    min_samples=min_samples,
+                )
+                runs.append({
+                    "name": f"{name}/{mode}",
+                    "control_for": ctrl,
+                    "group_by": grp,
+                    "score_mode": mode,
+                    "scored_samples": tuned["scored_samples"],
+                    "unscored_samples": tuned["unscored_samples"],
+                    "roc_auc": tuned["roc_auc"],
+                    "pr_auc": tuned["pr_auc"],
+                    "best_threshold": tuned["best"]["threshold"],
+                    "best_f1": tuned["best"]["f1"],
+                    "best_precision": tuned["best"]["precision"],
+                    "best_recall": tuned["best"]["recall"],
+                })
 
     runs.sort(
         key=lambda r: (

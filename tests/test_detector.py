@@ -557,6 +557,23 @@ class BaselineDetectorTest(unittest.TestCase):
             ])
         self.assertIn("Benchmark (airflow_blocked", out.getvalue())
 
+    def test_benchmark_uses_the_same_target_snapshot_for_every_configuration(self):
+        self.seed_experiment()
+        mutated = False
+
+        def append_after_first_config(db, **options):
+            nonlocal mutated
+            result = tune_threshold(db, **options)
+            if not mutated:
+                self.storage.insert_samples([{"ts": 18000, "boot_id": "a", "temp_c": 50.0}])
+                mutated = True
+            return result
+
+        with patch.object(detector_module, "tune_threshold", append_after_first_config):
+            result = benchmark_configs(self.db, baseline_label="normal", since=11000, eval_label="airflow_blocked")
+        self.assertTrue(mutated)
+        self.assertEqual([run["scored_samples"] for run in result["runs"]], [7, 7])
+
     def test_check_model_compatibility_reports_missing_features_and_unseen_groups(self):
         self.seed_experiment()
         model_path = self.db.with_name("check_model.json")

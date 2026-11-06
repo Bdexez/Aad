@@ -156,7 +156,7 @@ python -m collector.features --db data/metrics.db --deltas --rolling 30 --decode
 
 `--split-ratios` assigns train, validation and test by timestamp across all selected boots. Samples with the same timestamp stay in the same partition. The export writes rows in acquisition order within each boot and resets temporal features when the clock moves backwards.
 
-Use `--split-by boot --split-ratios 0.7 0.15 0.15` to hold out entire boots. Ratios apply to the number of boots, ordered by the earliest selected measurement in each boot. With three boots, `--split-ratios 1 1 1` gives one boot to each partition.
+Use `--split-by boot --split-ratios 0.7 0.15 0.15` to hold out entire boots. Ratios apply to the number of boots, ordered by the earliest selected measurement in each boot. When enough boots qualify, each partition with a positive ratio receives at least one boot.
 
 ## Back up an active collection
 

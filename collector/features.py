@@ -182,6 +182,16 @@ def export_features(
             ).fetchall()
             train_size = math.ceil(len(boots) * train_ratio / ratio_sum)
             train_val_size = math.ceil(len(boots) * (train_ratio + val_ratio) / ratio_sum)
+            positive_splits = sum(ratio > 0 for ratio in (train_ratio, val_ratio, test_ratio))
+            if len(boots) >= positive_splits:
+                # Réserve un boot à chaque partition demandée quand c'est possible.
+                reserve_val = int(val_ratio > 0)
+                reserve_test = int(test_ratio > 0)
+                train_size = min(train_size, len(boots) - reserve_val - reserve_test)
+                train_val_size = (
+                    min(max(train_val_size, train_size + 1), len(boots) - reserve_test)
+                    if val_ratio > 0 else train_size
+                )
             boot_partitions = {
                 boot: _partition(index, train_size, train_val_size) for index, (boot,) in enumerate(boots)
             }

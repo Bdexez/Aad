@@ -147,7 +147,7 @@ class FeatureEngineeringTest(unittest.TestCase):
         self.storage.insert_samples([{"ts": ts, "boot_id": boot, "temp_c": 40.0} for ts, boot in observations])
         with redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()):
             features_module.main([
-                "--db", str(self.db), "--format", "jsonl", "--split-by", "boot", "--split-ratios", "1", "1", "1",
+                "--db", str(self.db), "--format", "jsonl", "--split-by", "boot", "--split-ratios", "0.7", "0.15", "0.15",
             ])
         rows = [json.loads(line) for line in out.getvalue().splitlines()]
         self.assertEqual({(row["boot_id"], row["split"]) for row in rows}, {("z", "train"), ("a", "val"), ("b", "test")})

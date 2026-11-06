@@ -375,6 +375,8 @@ default. `--sample-limit` caps each window's in-memory sample, and `--seed`
 controls uniform reservoir sampling and initialization. The versioned JSON
 model stores the selected metrics, parameters, training metadata and threshold.
 The training summary includes the median reconstruction error in each window.
+It also records SHA-256 digests of the sampled matrices in row order as
+little-endian float64, so repeated runs can verify their inputs.
 
 `score` defaults to measurements at or after the model's calibration cutoff.
 `--eval-label` reports precision, recall and F1 both across the full target

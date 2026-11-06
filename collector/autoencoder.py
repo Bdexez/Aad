@@ -7,6 +7,7 @@ from collections.abc import Sequence
 from contextlib import nullcontext
 import csv
 from dataclasses import dataclass, fields
+from hashlib import sha256
 import json
 import math
 import pathlib
@@ -120,9 +121,11 @@ def train_detector(
     if len(training) < 2 or not calibration:
         raise ValueError("au moins deux mesures d'entraînement et une mesure de calibration complètes sont requises")
 
-    network = fit_autoencoder(training, hidden_size=hidden_size, epochs=epochs, seed=seed)
-    training_scores = _root_mean_square(network.residuals(training))
-    calibration_scores = np.sort(_root_mean_square(network.residuals(calibration)))
+    train_values = np.asarray(training, dtype=float)
+    calibration_values = np.asarray(calibration, dtype=float)
+    network = fit_autoencoder(train_values, hidden_size=hidden_size, epochs=epochs, seed=seed)
+    training_scores = _root_mean_square(network.residuals(train_values))
+    calibration_scores = np.sort(_root_mean_square(network.residuals(calibration_values)))
     threshold = float(calibration_scores[math.ceil(quantile * len(calibration_scores)) - 1])
     return NeuralDetector(tuple(selected), network, threshold, calibration_until), {
         "label": normal_label,
@@ -135,6 +138,10 @@ def train_detector(
         "median_rmse": {
             "training": float(np.median(training_scores)),
             "calibration": float(np.median(calibration_scores)),
+        },
+        "sample_sha256": {
+            "training": sha256(train_values.astype("<f8", copy=False).tobytes()).hexdigest(),
+            "calibration": sha256(calibration_values.astype("<f8", copy=False).tobytes()).hexdigest(),
         },
         "hidden_size": hidden_size,
         "quantile": quantile,

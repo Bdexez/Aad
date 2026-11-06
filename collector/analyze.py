@@ -800,29 +800,34 @@ def check_physical_bounds(
             if bounds is not None:
                 checked.append((col, *bounds))
         violations: list[dict] = []
+        invalid: list[dict] = []
         if checked:
             exprs = []
             query_params: list[float] = []
             for col, lo, hi, _ in checked:
                 qc = quote_identifier(col)
+                finite = _finite_sql(qc)
                 if lo is not None:
-                    exprs.append(f"COUNT(CASE WHEN {qc} < ? THEN 1 END)")
+                    exprs.append(f"COUNT(CASE WHEN ({finite}) < ? THEN 1 END)")
                     query_params.append(lo)
                 else:
                     exprs.append("0")
                 if hi is not None:
-                    exprs.append(f"COUNT(CASE WHEN {qc} > ? THEN 1 END)")
+                    exprs.append(f"COUNT(CASE WHEN ({finite}) > ? THEN 1 END)")
                     query_params.append(hi)
                 else:
                     exprs.append("0")
-                exprs.append(f"MIN({qc})")
-                exprs.append(f"MAX({qc})")
+                exprs.append(f"MIN({finite})")
+                exprs.append(f"MAX({finite})")
+                exprs.append(f"COUNT({qc}) - COUNT({finite})")
             row = conn.execute(
                 "SELECT " + ", ".join(exprs) + " FROM samples AS s" + where,
                 [*query_params, *params],
             ).fetchone()
             for idx, (col, lo, hi, unit) in enumerate(checked):
-                below, above, minimum, maximum = row[idx * 4 : (idx + 1) * 4]
+                below, above, minimum, maximum, rejected = row[idx * 5 : (idx + 1) * 5]
+                if rejected:
+                    invalid.append({"column": col, "count": rejected})
                 if below or above:
                     violations.append({
                         "column": col,
@@ -840,6 +845,8 @@ def check_physical_bounds(
         "window": {"since": since, "until": until},
         "checked_metrics": len(checked),
         "total_violations": sum(v["below_min"] + v["above_max"] for v in violations),
+        "total_invalid": sum(item["count"] for item in invalid),
+        "invalid_measurements": invalid,
         "violations": violations,
     }
 
@@ -2218,6 +2225,8 @@ def main(argv: Sequence[str] | None = None) -> None:
             f"Contrôle des bornes physiques ({result['checked_metrics']} sonde(s) vérifiée(s), "
             f"{result['total_violations']} violation(s)) :"
         )
+        if result["total_invalid"]:
+            print(f"  Mesures numériques invalides : {result['total_invalid']}")
         for v in result["violations"]:
             print(
                 f"  {v['column']} ({v['unit']}) : <min={v['below_min']}, >max={v['above_max']} "

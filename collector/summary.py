@@ -49,6 +49,7 @@ def campaign_summary(
         integrity["ok"]
         and not integrity["invalid_indexes"]
         and bounds["total_violations"] == 0
+        and bounds["total_invalid"] == 0
         and len(labels["empty_windows"]) == 0
     )
     return {
@@ -68,6 +69,7 @@ def campaign_summary(
         "physical_bounds": {
             "checked_metrics": bounds["checked_metrics"],
             "total_violations": bounds["total_violations"],
+            "total_invalid": bounds["total_invalid"],
         },
         "labels_audit": {
             "total_windows": labels["total_windows"],
@@ -109,6 +111,9 @@ def format_summary_markdown(result: dict) -> str:
     invalid_idx = result["integrity"].get("invalid_indexes")
     if invalid_idx:
         lines.append(f"| Index non conformes | {', '.join(f'`{i}`' for i in invalid_idx)} |")
+    invalid_measurements = result["physical_bounds"].get("total_invalid", 0)
+    if invalid_measurements:
+        lines.append(f"| Mesures numériques invalides | {invalid_measurements} |")
     return "\n".join(lines)
 
 
@@ -149,6 +154,8 @@ def main(argv: Sequence[str] | None = None) -> None:
           f"({result['labels_audit']['open_windows']} ouv., {result['labels_audit']['cross_label_overlap_samples']} multi-labels)")
     print(f"Bornes      : {result['physical_bounds']['total_violations']} violation(s) sur "
           f"{result['physical_bounds']['checked_metrics']} sonde(s)")
+    if result["physical_bounds"]["total_invalid"]:
+        print(f"Mesures numériques invalides : {result['physical_bounds']['total_invalid']}")
     proj = result["storage_projection"]
     if proj["estimated_mib_per_day"] is not None:
         print(

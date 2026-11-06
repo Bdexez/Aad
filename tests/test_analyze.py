@@ -427,10 +427,12 @@ class AnalyzeDatasetTest(unittest.TestCase):
         self.storage.insert_samples([
             {"ts": 1000, "boot_id": "a", "cpu_util": 0.5, "k10temp_tctl": 60.0, "rapl_pkg_watts": 45.0},
             {"ts": 2000, "boot_id": "a", "cpu_util": 1.5, "k10temp_tctl": 250.0, "rapl_pkg_watts": -5.0},
+            {"ts": 3000, "boot_id": "a", "cpu_util": "broken"},
         ])
         res = check_physical_bounds(self.db)
         self.assertEqual(res["checked_metrics"], 3)
         self.assertEqual(res["total_violations"], 3)
+        self.assertEqual(res["invalid_measurements"], [{"column": "cpu_util", "count": 1}])
         by_col = {v["column"]: v for v in res["violations"]}
         self.assertEqual(by_col["cpu_util"]["above_max"], 1)
         self.assertEqual(by_col["k10temp_tctl"]["above_max"], 1)

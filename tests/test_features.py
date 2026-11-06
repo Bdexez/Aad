@@ -142,6 +142,16 @@ class FeatureEngineeringTest(unittest.TestCase):
             ("a", 2000, "val"), ("a", 3000, "test"), ("z", 1000, "train"), ("z", 2000, "val"),
         ])
 
+    def test_boot_splits_keep_interleaved_measurements_in_their_boot_partition(self):
+        observations = [(100, "z"), (110, "a"), (120, "b"), (130, "a"), (140, "b"), (150, "z")]
+        self.storage.insert_samples([{"ts": ts, "boot_id": boot, "temp_c": 40.0} for ts, boot in observations])
+        with redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()):
+            features_module.main([
+                "--db", str(self.db), "--format", "jsonl", "--split-by", "boot", "--split-ratios", "1", "1", "1",
+            ])
+        rows = [json.loads(line) for line in out.getvalue().splitlines()]
+        self.assertEqual({(row["boot_id"], row["split"]) for row in rows}, {("z", "train"), ("a", "val"), ("b", "test")})
+
     def test_feature_export_rejects_ambiguous_column_names_before_writing(self):
         self.storage.ensure_columns(["temp_c_delta", "labels"])
         for fmt, kwargs, expected in (

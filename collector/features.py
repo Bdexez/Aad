@@ -96,6 +96,12 @@ class _RollingStats:
         return mean if math.isfinite(mean) else None, std
 
 
+def _partition(value: int, train_end: int | float, val_end: int | float) -> str:
+    if value < train_end:
+        return "train"
+    return "val" if value < val_end else "test"
+
+
 def export_features(
     db: str | pathlib.Path,
     target: TextIO,
@@ -110,6 +116,7 @@ def export_features(
     deltas: bool = False,
     decode_throttle: bool = False,
     split_ratios: tuple[float, float, float] | None = None,
+    split_by: str = "time",
 ) -> int:
     """Exporte mesures + features dérivées + labels en flux depuis un snapshot lecture seule."""
     if columns is not None and exclude_columns is not None:
@@ -118,6 +125,10 @@ def export_features(
         raise ValueError(f"format non supporté: {fmt!r}")
     if rolling is not None and rolling < 2:
         raise ValueError("--rolling doit être >= 2")
+    if split_by not in ("time", "boot"):
+        raise ValueError("--split-by doit valoir 'time' ou 'boot'")
+    if split_by == "boot" and split_ratios is None:
+        raise ValueError("--split-by boot nécessite --split-ratios")
     if split_ratios is not None:
         if len(split_ratios) != 3 or any(not math.isfinite(r) or r < 0 for r in split_ratios):
             raise ValueError("--split-ratios attend 3 nombres finis >= 0 (train val test)")
@@ -163,7 +174,18 @@ def export_features(
         projection = ", ".join(f"s.{quote_identifier(c)}" for c in query_cols)
 
         train_end = val_end = math.inf
-        if split_ratios is not None:
+        boot_partitions: dict[str, str] = {}
+        if split_ratios is not None and split_by == "boot":
+            boots = conn.execute(
+                f"SELECT s.boot_id FROM samples AS s{where} GROUP BY s.boot_id ORDER BY MIN(s.ts), s.boot_id",
+                params,
+            ).fetchall()
+            train_size = math.ceil(len(boots) * train_ratio / ratio_sum)
+            train_val_size = math.ceil(len(boots) * (train_ratio + val_ratio) / ratio_sum)
+            boot_partitions = {
+                boot: _partition(index, train_size, train_val_size) for index, (boot,) in enumerate(boots)
+            }
+        elif split_ratios is not None:
             total = conn.execute("SELECT COUNT(*) FROM samples AS s" + where, params).fetchone()[0]
 
             def cutoff(ratio: Fraction) -> int | float:
@@ -257,12 +279,7 @@ def export_features(
                 decoded = decode_throttle_mask(throttle_val)
                 row_out.extend(decoded[name] for name, _ in THROTTLE_FLAGS)
             if split_ratios is not None:
-                if ts < train_end:
-                    row_out.append("train")
-                elif ts < val_end:
-                    row_out.append("val")
-                else:
-                    row_out.append("test")
+                row_out.append(boot_partitions[boot] if split_by == "boot" else _partition(ts, train_end, val_end))
             prev_ts = ts
 
             if writer is not None:
@@ -316,7 +333,9 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser.add_argument("--decode-throttle", action="store_true",
                         help="décomposer gpu_throttle_mask en flags binaires NVML")
     parser.add_argument("--split-ratios", nargs=3, type=float, metavar=("TRAIN", "VAL", "TEST"),
-                        help="ajouter une partition par horodatage (train/val/test)")
+                        help="ajouter une partition train/val/test")
+    parser.add_argument("--split-by", choices=("time", "boot"), default="time",
+                        help="répartir par horodatage ou par boot complet (défaut : time)")
     args = parser.parse_args(argv)
     try:
         boot_id = resolve_boot_id(args.db, boot_id=args.boot_id, latest_boot=args.latest_boot)
@@ -329,6 +348,7 @@ def main(argv: Sequence[str] | None = None) -> None:
                 rolling=args.rolling, deltas=args.deltas,
                 decode_throttle=args.decode_throttle,
                 split_ratios=tuple(args.split_ratios) if args.split_ratios else None,
+                split_by=args.split_by,
             )
             target.flush()
     except (ValueError, OSError, sqlite3.Error) as exc:

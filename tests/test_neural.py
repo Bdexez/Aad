@@ -12,11 +12,12 @@ class AutoencoderTest(unittest.TestCase):
 
         train = [[50 + 10 * x, 800 + 900 * x, 80 + 20 * x] for x in np.linspace(-1, 1, 512)]
         model = fit_autoencoder(train, hidden_size=1, seed=7)
-        clean = [[50 + 10 * x, 800 + 900 * x, 80 + 20 * x] for x in (-0.75, -0.5, 0, 0.5, 0.75)]
-        anomalies = [[temp + 12, rpm, power] for temp, rpm, power in clean]
+        clean = [[50 + 10 * x, 800 + 900 * x, 80 + 20 * x] for x in (-0.75, -0.5, -0.25, 0)]
+        anomalies = [[temp + 8, rpm, power] for temp, rpm, power in clean]
         clean_mse = (model.residuals(clean) ** 2).mean(axis=1)
         anomaly_mse = (model.residuals(anomalies) ** 2).mean(axis=1)
 
+        self.assertTrue(all(40 <= row[0] <= 60 for row in anomalies))
         self.assertLess(float(clean_mse.max()), 0.08)
         self.assertGreater(float(anomaly_mse.min()), float(clean_mse.max()))
         repeated = fit_autoencoder(train, hidden_size=1, seed=7)

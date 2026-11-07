@@ -17,7 +17,7 @@ import sys
 from typing import TextIO
 
 from .analysis_core import _is_finite_number, _numeric_metrics
-from .database import read_snapshot, resolve_boot_id, sample_filter_sql, validate_time_range
+from .database import has_label_boot_id, read_snapshot, resolve_boot_id, sample_filter_sql, validate_time_range
 from .detector import _f1_metrics, _label_exists_clause, _roc_pr_auc, _scoped_where, _select_columns
 from .export import _output
 from .neural import Autoencoder, _numpy, fit_autoencoder
@@ -48,7 +48,9 @@ def _normal_sample(
     limit: int,
     rng: random.Random,
 ) -> tuple[list[tuple], dict[str, int]]:
-    where, params = _scoped_where(boot_id=boot_id, since=since, until=until, label=label)
+    where, params = _scoped_where(
+        boot_id=boot_id, since=since, until=until, label=label, boot_scoped=has_label_boot_id(conn),
+    )
     cursor = conn.execute(
         f"SELECT {projection} FROM samples AS s{where} ORDER BY s.ts, s.{quote_identifier(order_column)}",
         params,
@@ -223,7 +225,6 @@ def score_detector(
         if not eval_label:
             raise ValueError("--eval-label ne peut pas être vide")
     where, params = sample_filter_sql(boot_id=boot_id, since=since, until=until, alias="s")
-    eval_sql, eval_params = ("0", []) if eval_label is None else _label_exists_clause(eval_label)
 
     writer = csv.writer(csv_target, lineterminator="\n") if csv_target is not None else None
     if writer is not None:
@@ -233,6 +234,9 @@ def score_detector(
     tp = fp = fn = tn = 0
     eval_scores: list[tuple[float, bool]] = []
     with read_snapshot(db) as conn:
+        eval_sql, eval_params = ("0", [])
+        if eval_label is not None:
+            eval_sql, eval_params = _label_exists_clause(eval_label, boot_scoped=has_label_boot_id(conn))
         metrics, order_column = _numeric_metrics(conn)
         _select_columns([name for name, _ in metrics], detector.columns, None)
         projection = ", ".join(f"s.{quote_identifier(column)}" for column in detector.columns)

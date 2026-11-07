@@ -126,6 +126,15 @@ class BaselineDetectorTest(unittest.TestCase):
         self.assertEqual((metrics["matched_episodes"], metrics["matched_gt_windows"]), (0, 0))
         self.assertEqual(metrics["episode_f1"], 0.0)
 
+    def test_scoped_evaluation_labels_do_not_mark_other_boots(self):
+        self.seed_experiment()
+        self.storage.conn.execute("UPDATE labels SET boot_id='a' WHERE label='airflow_blocked'")
+        self.storage.insert_samples([{"ts": 14000, "boot_id": "b", "temp_c": 85.0}])
+        metrics = detect_anomalies(
+            self.db, baseline_label="normal", boot_id="b", min_samples=1, eval_label="airflow_blocked",
+        )["evaluation"]
+        self.assertEqual((metrics["tp"], metrics["fp"], metrics["gt_windows"]), (0, 1, 0))
+
     def test_f1_is_zero_for_missed_anomalies_and_undefined_without_positives(self):
         self.seed_experiment()
         result = detect_anomalies(

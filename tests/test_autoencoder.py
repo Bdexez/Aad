@@ -39,6 +39,8 @@ class NeuralDetectorTest(unittest.TestCase):
                 self.sample(850, 0.0, temp_shift=100),
             ])
             storage.end_label(700, storage.start_label(1, "normal"))
+            storage.conn.execute("UPDATE labels SET boot_id='boot' WHERE label='normal'")
+            storage.insert_samples([self.sample(600, 0.0, temp_shift=100) | {"boot_id": "other"}])
 
     def train(self, **overrides):
         params = dict(columns=self.columns, normal_label="normal", train_until=600, calibration_until=900)

@@ -21,7 +21,7 @@ import sqlite3
 
 from .analysis_core import _MAD_SCALE, _finite_condition, _is_finite_number, _numeric_metrics, _quantile
 from .database import (
-    SnapshotSource, label_applies_sql, read_snapshot, resolve_boot_id, resolve_last_minutes, sample_filter_sql,
+    SnapshotSource, has_label_boot_id, label_applies_sql, read_snapshot, resolve_boot_id, resolve_last_minutes, sample_filter_sql,
     starts_sample_segment, validate_time_range,
 )
 from .export import _output
@@ -132,9 +132,9 @@ def load_baseline_model(
     return meta, features, grouped
 
 
-def _label_exists_clause(label: str) -> tuple[str, list[str]]:
+def _label_exists_clause(label: str, *, boot_scoped: bool = False) -> tuple[str, list[str]]:
     return (
-        f"EXISTS (SELECT 1 FROM labels AS l WHERE l.label = ? AND {label_applies_sql()})",
+        f"EXISTS (SELECT 1 FROM labels AS l WHERE l.label = ? AND {label_applies_sql(boot_scoped=boot_scoped)})",
         [label],
     )
 
@@ -154,10 +154,11 @@ def _scoped_where(
     since: int | None = None,
     until: int | None = None,
     label: str | None = None,
+    boot_scoped: bool = False,
 ) -> tuple[str, list[str | int]]:
     where, params = sample_filter_sql(boot_id=boot_id, since=since, until=until, alias="s")
     if label is not None:
-        clause, l_params = _label_exists_clause(label)
+        clause, l_params = _label_exists_clause(label, boot_scoped=boot_scoped)
         where = (where + " AND " + clause) if where else (" WHERE " + clause)
         params.extend(l_params)
     return where, params
@@ -442,14 +443,15 @@ def detect_anomalies(
     target_label = _normalize_label(target_label, "--target-label")
     eval_label = _normalize_label(eval_label, "--eval-label")
 
-    base_where, base_params = _scoped_where(
-        boot_id=baseline_boot, since=baseline_since, until=baseline_until, label=baseline_label,
-    )
-    target_where, target_params = _scoped_where(
-        boot_id=boot_id, since=since, until=until, label=target_label,
-    )
-
     with read_snapshot(db) as conn:
+        scoped_labels = has_label_boot_id(conn)
+        base_where, base_params = _scoped_where(
+            boot_id=baseline_boot, since=baseline_since, until=baseline_until, label=baseline_label,
+            boot_scoped=scoped_labels,
+        )
+        target_where, target_params = _scoped_where(
+            boot_id=boot_id, since=since, until=until, label=target_label, boot_scoped=scoped_labels,
+        )
         metrics, order_col = _numeric_metrics(conn)
         numeric_names = [name for name, _ in metrics]
         all_cols = {f[1] for f in conn.execute("PRAGMA table_info(samples)").fetchall()}
@@ -506,7 +508,7 @@ def detect_anomalies(
         eval_select = ""
         query_params: list[str | int] = []
         if eval_label is not None:
-            clause, e_params = _label_exists_clause(eval_label)
+            clause, e_params = _label_exists_clause(eval_label, boot_scoped=scoped_labels)
             eval_select = f", ({clause}) AS is_eval_positive"
             query_params.extend(e_params)
         query_params.extend(target_params)
@@ -700,7 +702,7 @@ def detect_anomalies(
             gt_scope = (target_where + " AND ") if target_where else " WHERE "
             gt_query = (
                 "SELECT gt.id FROM labels AS gt WHERE gt.label = ?"
-                f" AND EXISTS (SELECT 1 FROM samples AS s{gt_scope}{label_applies_sql('gt')}"
+                f" AND EXISTS (SELECT 1 FROM samples AS s{gt_scope}{label_applies_sql('gt', boot_scoped=scoped_labels)}"
             )
             gt_params = [eval_label, *target_params]
             gt_rows = conn.execute(gt_query + ")", gt_params).fetchall()
@@ -878,14 +880,15 @@ def tune_threshold(
     validate_time_range(baseline_since, baseline_until)
     validate_time_range(since, until)
 
-    base_where, base_params = _scoped_where(
-        boot_id=baseline_boot, since=baseline_since, until=baseline_until, label=baseline_label,
-    )
-    target_where, target_params = _scoped_where(
-        boot_id=boot_id, since=since, until=until, label=target_label,
-    )
-
     with read_snapshot(db) as conn:
+        scoped_labels = has_label_boot_id(conn)
+        base_where, base_params = _scoped_where(
+            boot_id=baseline_boot, since=baseline_since, until=baseline_until, label=baseline_label,
+            boot_scoped=scoped_labels,
+        )
+        target_where, target_params = _scoped_where(
+            boot_id=boot_id, since=since, until=until, label=target_label, boot_scoped=scoped_labels,
+        )
         metrics, order_col = _numeric_metrics(conn)
         numeric_names = [name for name, _ in metrics]
         all_cols = {f[1] for f in conn.execute("PRAGMA table_info(samples)").fetchall()}
@@ -927,7 +930,7 @@ def tune_threshold(
         projection = ", ".join(f"s.{quote_identifier(fb.column)}" for fb in fitted)
         control_select = f", s.{quote_identifier(control_for)}" if control_for is not None else ""
         group_select = f", s.{quote_identifier(group_by)}" if group_by is not None else ""
-        clause, e_params = ("0", []) if eval_label is None else _label_exists_clause(eval_label)
+        clause, e_params = ("0", []) if eval_label is None else _label_exists_clause(eval_label, boot_scoped=scoped_labels)
         cursor = conn.execute(
             f"SELECT s.boot_id, s.ts, {projection}{control_select}{group_select}, ({clause})"
             f" FROM samples AS s{target_where}"

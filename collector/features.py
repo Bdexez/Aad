@@ -21,7 +21,7 @@ import sys
 from typing import TextIO
 
 from .analysis_core import _is_finite_number
-from .database import read_snapshot, resolve_boot_id, resolve_last_minutes, sample_filter_sql, validate_time_range
+from .database import label_applies_sql, read_snapshot, resolve_boot_id, resolve_last_minutes, sample_filter_sql, validate_time_range
 from .export import _output
 from .storage import column_affinity, quote_identifier
 
@@ -212,7 +212,7 @@ def export_features(
         cursor = conn.execute(
             f"SELECT {key}, {projection}, l.id, l.ts_start, l.ts_end, l.label, l.notes"
             " FROM samples AS s LEFT JOIN labels AS l"
-            " ON l.ts_start <= s.ts AND (l.ts_end IS NULL OR s.ts < l.ts_end)"
+            f" ON {label_applies_sql()}"
             + where + f" ORDER BY s.boot_id, {key}, l.id",
             params,
         )

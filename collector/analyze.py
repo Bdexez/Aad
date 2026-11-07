@@ -33,7 +33,7 @@ from .analysis_core import (
     _spearman_lists,
 )
 from .database import (
-    SnapshotSource, has_event_boot_id, read_snapshot, resolve_boot_id, resolve_last_minutes,
+    SnapshotSource, has_event_boot_id, label_applies_sql, read_snapshot, resolve_boot_id, resolve_last_minutes,
     sample_filter_sql, starts_sample_segment, validate_time_range,
 )
 from .storage import column_affinity, quote_identifier
@@ -166,14 +166,12 @@ def _compute_label_summary(
     for name, windows, open_windows, closed_duration_ms in rows:
         sample_count = conn.execute(
             "SELECT COUNT(*) FROM samples AS s" + sample_and
-            + "EXISTS (SELECT 1 FROM labels AS l WHERE l.label = ?"
-            " AND l.ts_start <= s.ts AND (l.ts_end IS NULL OR s.ts < l.ts_end))",
+            + f"EXISTS (SELECT 1 FROM labels AS l WHERE l.label = ? AND {label_applies_sql()})",
             [*sample_params, name],
         ).fetchone()[0]
         event_count = conn.execute(
             "SELECT COUNT(*) FROM events AS e" + event_where
-            + "EXISTS (SELECT 1 FROM labels AS l WHERE l.label = ?"
-            " AND l.ts_start <= e.ts AND (l.ts_end IS NULL OR e.ts < l.ts_end))",
+            + f"EXISTS (SELECT 1 FROM labels AS l WHERE l.label = ? AND {label_applies_sql(row_alias='e')})",
             [*event_params, name],
         ).fetchone()[0]
         summary.append({
@@ -236,10 +234,7 @@ def compare_labels(
         raise ValueError("les noms de labels à comparer ne peuvent pas être vides")
     validate_time_range(since, until)
     base_where, base_params = sample_filter_sql(boot_id=boot_id, since=since, until=until, alias="s")
-    label_exists = (
-        "EXISTS (SELECT 1 FROM labels AS l WHERE l.label = ?"
-        " AND l.ts_start <= s.ts AND (l.ts_end IS NULL OR s.ts < l.ts_end))"
-    )
+    label_exists = f"EXISTS (SELECT 1 FROM labels AS l WHERE l.label = ? AND {label_applies_sql()})"
     prefix = (base_where + " AND ") if base_where else " WHERE "
     single_where = prefix + label_exists
     overlap_where = prefix + label_exists + " AND " + label_exists
@@ -590,8 +585,7 @@ def audit_labels(
 
         cross_label_overlap_samples = conn.execute(
             "SELECT COUNT(*) FROM samples AS s" + prefix
-            + "(SELECT COUNT(DISTINCT l.label) FROM labels AS l"
-            " WHERE l.ts_start <= s.ts AND (l.ts_end IS NULL OR s.ts < l.ts_end)) > 1",
+            + f"(SELECT COUNT(DISTINCT l.label) FROM labels AS l WHERE {label_applies_sql()}) > 1",
             params,
         ).fetchone()[0]
 

@@ -21,7 +21,7 @@ import sqlite3
 
 from .analysis_core import _MAD_SCALE, _finite_condition, _is_finite_number, _numeric_metrics, _quantile
 from .database import (
-    SnapshotSource, read_snapshot, resolve_boot_id, resolve_last_minutes, sample_filter_sql,
+    SnapshotSource, label_applies_sql, read_snapshot, resolve_boot_id, resolve_last_minutes, sample_filter_sql,
     starts_sample_segment, validate_time_range,
 )
 from .export import _output
@@ -134,8 +134,7 @@ def load_baseline_model(
 
 def _label_exists_clause(label: str) -> tuple[str, list[str]]:
     return (
-        "EXISTS (SELECT 1 FROM labels AS l WHERE l.label = ?"
-        " AND l.ts_start <= s.ts AND (l.ts_end IS NULL OR s.ts < l.ts_end))",
+        f"EXISTS (SELECT 1 FROM labels AS l WHERE l.label = ? AND {label_applies_sql()})",
         [label],
     )
 
@@ -701,8 +700,7 @@ def detect_anomalies(
             gt_scope = (target_where + " AND ") if target_where else " WHERE "
             gt_query = (
                 "SELECT gt.id FROM labels AS gt WHERE gt.label = ?"
-                f" AND EXISTS (SELECT 1 FROM samples AS s{gt_scope}gt.ts_start <= s.ts"
-                " AND (gt.ts_end IS NULL OR s.ts < gt.ts_end)"
+                f" AND EXISTS (SELECT 1 FROM samples AS s{gt_scope}{label_applies_sql('gt')}"
             )
             gt_params = [eval_label, *target_params]
             gt_rows = conn.execute(gt_query + ")", gt_params).fetchall()

@@ -9,7 +9,7 @@ import pathlib
 import sqlite3
 
 from .database import (
-    SnapshotSource, has_event_boot_id, read_snapshot, resolve_boot_id, resolve_last_minutes,
+    SnapshotSource, has_event_boot_id, label_applies_sql, read_snapshot, resolve_boot_id, resolve_last_minutes,
     sample_filter_sql, validate_time_range,
 )
 from .storage import quote_identifier
@@ -59,8 +59,7 @@ def dataset_report(
         metrics = [field for field in fields if field[1] not in ("sample_id", "ts", "boot_id")]
         count, first, last, labelled = conn.execute(
             "SELECT COUNT(*), MIN(s.ts), MAX(s.ts), COALESCE(SUM(EXISTS("
-            " SELECT 1 FROM labels AS l WHERE l.ts_start <= s.ts"
-            " AND (l.ts_end IS NULL OR s.ts < l.ts_end))), 0) FROM samples AS s" + sample_where,
+            f" SELECT 1 FROM labels AS l WHERE {label_applies_sql()})), 0) FROM samples AS s" + sample_where,
             sample_params,
         ).fetchone()
         counts = ()

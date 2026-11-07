@@ -15,7 +15,7 @@ from typing import TextIO
 
 from .analysis_core import _finite_sql, _numeric_metrics
 from .database import (
-    read_snapshot, resolve_boot_id, resolve_last_minutes, sample_filter_sql,
+    label_applies_sql, read_snapshot, resolve_boot_id, resolve_last_minutes, sample_filter_sql,
     validate_epoch_ms, validate_time_range,
 )
 from .storage import quote_identifier
@@ -63,7 +63,7 @@ def _iter_samples(
     cursor = conn.execute(
         f"SELECT {key}, {projection}, l.id, l.ts_start, l.ts_end, l.label, l.notes"
         " FROM samples AS s LEFT JOIN labels AS l"
-        " ON l.ts_start <= s.ts AND (l.ts_end IS NULL OR s.ts < l.ts_end)"
+        f" ON {label_applies_sql()}"
         + where + f" ORDER BY s.ts, {key}, l.id",
         params,
     )

@@ -105,6 +105,14 @@ def sample_filter_sql(
     return where, params
 
 
+def label_applies_sql(label_alias: str = "l", row_alias: str = "s") -> str:
+    """Prédicat commun aux annotations semi-ouvertes appliquées à un horodatage."""
+    start = f"{label_alias}.ts_start"
+    end = f"{label_alias}.ts_end"
+    ts = f"{row_alias}.ts"
+    return f"{start} <= {ts} AND ({end} IS NULL OR {ts} < {end})"
+
+
 def has_event_boot_id(conn: sqlite3.Connection) -> bool:
     return any(row[1] == "boot_id" for row in conn.execute("PRAGMA table_info(events)"))
 

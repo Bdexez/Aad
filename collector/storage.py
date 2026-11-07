@@ -28,7 +28,7 @@ IDENTIFIER_RE = re.compile(r"[a-z_][a-z0-9_]{0,62}")
 COLUMN_TYPES = frozenset({"REAL", "INTEGER", "TEXT"})
 _EVENT_DEDUP_INDEX = "CREATE UNIQUE INDEX IF NOT EXISTS idx_events_dedup ON events(dedup) WHERE dedup IS NOT NULL"
 _EVENT_BOOT_INDEX = "CREATE INDEX IF NOT EXISTS idx_events_boot ON events(boot_id, ts)"
-_EVENT_METADATA_COLUMNS = ("dedup", "boot_id")
+_LABEL_BOOT_INDEX = "CREATE INDEX IF NOT EXISTS idx_labels_boot ON labels(boot_id, ts_start, ts_end)"
 
 
 def check_identifier(name: str) -> str:
@@ -82,29 +82,35 @@ class Storage:
         déduplication des events sans le dire.
         """
         self._migrate_samples()
-        columns = {r[1] for r in self.conn.execute("PRAGMA table_info(events)")}
+        self._migrate_metadata("events", ("dedup", "boot_id"), (_EVENT_DEDUP_INDEX, _EVENT_BOOT_INDEX))
+        self._migrate_metadata("labels", ("boot_id",), (_LABEL_BOOT_INDEX,))
+
+    def _migrate_metadata(self, table: str, names: tuple[str, ...], indexes: tuple[str, ...]) -> None:
+        quoted_table = quote_identifier(table)
+        inspect = f"PRAGMA table_info({quoted_table})"
+        columns = {r[1] for r in self.conn.execute(inspect)}
         if not columns:
             return
-        if all(name in columns for name in _EVENT_METADATA_COLUMNS):
-            self.conn.execute(_EVENT_DEDUP_INDEX)
-            self.conn.execute(_EVENT_BOOT_INDEX)
+        if all(name in columns for name in names):
+            for index in indexes:
+                self.conn.execute(index)
             return
 
         self.conn.execute("BEGIN IMMEDIATE")
         try:
-            columns = {r[1] for r in self.conn.execute("PRAGMA table_info(events)")}
-            added = [name for name in _EVENT_METADATA_COLUMNS if name not in columns]
+            columns = {r[1] for r in self.conn.execute(inspect)}
+            added = [name for name in names if name not in columns]
             for name in added:
-                self.conn.execute(f"ALTER TABLE events ADD COLUMN {name} TEXT")
-            self.conn.execute(_EVENT_DEDUP_INDEX)
-            self.conn.execute(_EVENT_BOOT_INDEX)
+                self.conn.execute(f"ALTER TABLE {quoted_table} ADD COLUMN {quote_identifier(name)} TEXT")
+            for index in indexes:
+                self.conn.execute(index)
             self.conn.execute("COMMIT")
         except BaseException:
             if self.conn.in_transaction:
                 self.conn.execute("ROLLBACK")
             raise
         for name in added:
-            log.info("migration: events.%s ajoutée", name)
+            log.info("migration: %s.%s ajoutée", table, name)
 
     def _migrate_samples(self) -> None:
         """Sépare l'identité d'un sample de l'horloge murale, atomiquement.

@@ -117,6 +117,7 @@ class StorageTest(unittest.TestCase):
             )
             first.execute("ALTER TABLE samples ADD COLUMN temperature REAL")
             first.execute("INSERT INTO samples VALUES (1, 'boot', 42.5)")
+            first.execute("INSERT INTO labels (ts_start, label) VALUES (1, 'normal')")
         first.close()
 
         # Ouverte par la version courante : la colonne manquante est ajoutée
@@ -126,6 +127,7 @@ class StorageTest(unittest.TestCase):
         columns = {r[1] for r in migrated.conn.execute("PRAGMA table_info(events)")}
         self.assertIn("dedup", columns)
         self.assertIn("boot_id", columns)
+        self.assertEqual(migrated.conn.execute("SELECT label, boot_id FROM labels").fetchall(), [("normal", None)])
         self.assertTrue(migrated.add_event(2, "kmsg", "mce", "error", "x", "k"))
         self.assertFalse(migrated.add_event(2, "kmsg", "mce", "error", "x", "k"))
         self.assertEqual(migrated.conn.execute("SELECT COUNT(*) FROM events").fetchone()[0], 2)

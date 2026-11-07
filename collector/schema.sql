@@ -51,7 +51,9 @@ CREATE TABLE IF NOT EXISTS labels (
     ts_start INTEGER NOT NULL,
     ts_end   INTEGER,          -- NULL = expérience en cours
     label    TEXT NOT NULL,    -- 'normal' | 'fan_curve_low' | 'airflow_blocked' | 'oc_unstable' | 'stress_ng' | 'gaming'
-    notes    TEXT
+    notes    TEXT,
+    boot_id  TEXT              -- NULL = annotation valable sur tous les boots de la fenêtre
 );
 CREATE INDEX IF NOT EXISTS idx_labels_ts ON labels(ts_start, ts_end);
 CREATE INDEX IF NOT EXISTS idx_labels_name_window ON labels(label, ts_start, ts_end);
+CREATE INDEX IF NOT EXISTS idx_labels_boot ON labels(boot_id, ts_start, ts_end);

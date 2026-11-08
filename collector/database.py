@@ -130,6 +130,16 @@ def has_label_boot_id(conn: sqlite3.Connection) -> bool:
     return any(row[1] == "boot_id" for row in conn.execute("PRAGMA table_info(labels)"))
 
 
+def label_record(row: tuple, *, include_id: bool = True) -> dict:
+    label_id, start, end, label, notes, boot = row
+    result = {"label": label, "notes": notes, "ts_start": start, "ts_end": end}
+    if include_id:
+        result["id"] = label_id
+    if boot is not None:
+        result["boot_id"] = boot
+    return result
+
+
 def starts_sample_segment(
     previous: tuple[str, int] | None, boot: str, ts: int, max_gap_ms: int | None = None,
 ) -> bool:

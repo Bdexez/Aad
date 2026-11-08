@@ -9,7 +9,7 @@ import pathlib
 import sqlite3
 
 from .database import (
-    SnapshotSource, has_event_boot_id, label_applies_sql, read_snapshot, resolve_boot_id, resolve_last_minutes,
+    SnapshotSource, has_event_boot_id, has_label_boot_id, label_applies_sql, read_snapshot, resolve_boot_id, resolve_last_minutes,
     sample_filter_sql, validate_time_range,
 )
 from .storage import quote_identifier
@@ -33,7 +33,7 @@ def dataset_report(
     physique d'une mesure, et aucune vérité terrain n'est inférée.
     Les bornes temporelles sont inclusives/exclusives, comme pour l'export.
     `boot_id` limite les mesures et les événements de provenance connue.
-    Les annotations et événements historiques restent bornés par le temps.
+    Les annotations globales et événements historiques sont bornés par le temps.
     """
     validate_time_range(since, until)
     time_filters = []
@@ -53,13 +53,15 @@ def dataset_report(
     label_where = (" WHERE (ts_end IS NULL OR ts_start < ts_end) AND "
                    + " AND ".join(label_filters)) if label_filters else ""
     with read_snapshot(db) as conn:
+        scoped_labels = has_label_boot_id(conn)
         fields = conn.execute("PRAGMA table_info(samples)").fetchall()
         if not {"ts", "boot_id"} <= {field[1] for field in fields}:
             raise ValueError("la base ne contient pas de table samples compatible")
         metrics = [field for field in fields if field[1] not in ("sample_id", "ts", "boot_id")]
         count, first, last, labelled = conn.execute(
             "SELECT COUNT(*), MIN(s.ts), MAX(s.ts), COALESCE(SUM(EXISTS("
-            f" SELECT 1 FROM labels AS l WHERE {label_applies_sql()})), 0) FROM samples AS s" + sample_where,
+            f" SELECT 1 FROM labels AS l WHERE {label_applies_sql(boot_scoped=scoped_labels)})), 0)"
+            " FROM samples AS s" + sample_where,
             sample_params,
         ).fetchone()
         counts = ()
@@ -74,9 +76,13 @@ def dataset_report(
             " FROM samples" + sample_where + " GROUP BY boot_id ORDER BY boot_id",
             sample_params,
         ).fetchall()
+        label_params: list[int | str] = list(time_params)
+        if boot_id is not None and scoped_labels:
+            label_where += (" AND " if label_where else " WHERE ") + "(boot_id = ? OR boot_id IS NULL)"
+            label_params.append(boot_id)
         total_labels, open_labels = conn.execute(
             "SELECT COUNT(*), COALESCE(SUM(ts_end IS NULL), 0) FROM labels" + label_where,
-            time_params,
+            label_params,
         ).fetchone()
         event_params: list[int | str] = list(time_params)
         if boot_id is not None and has_event_boot_id(conn):

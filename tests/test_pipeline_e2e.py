@@ -36,6 +36,26 @@ from collector.summary import campaign_summary
 
 
 class EndToEndPipelineTest(unittest.TestCase):
+    def test_scoped_annotation_is_exported_and_counted_only_for_its_boot(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = pathlib.Path(tmp) / "campaign.db"
+            with Storage(db, SCHEMA) as storage:
+                storage.ensure_columns(["temp_c"])
+                storage.insert_samples([
+                    {"ts": 100, "boot_id": "a", "temp_c": 40.0},
+                    {"ts": 100, "boot_id": "b", "temp_c": 50.0},
+                ])
+                storage.conn.execute("INSERT INTO labels (ts_start, label, boot_id) VALUES (100, 'normal', 'a')")
+                for export in (export_jsonl, export_features):
+                    output = io.StringIO()
+                    options = {"fmt": "jsonl"} if export is export_features else {}
+                    export(db, output, **options)
+                    records = {row["boot_id"]: row for row in map(json.loads, output.getvalue().splitlines())}
+                    self.assertEqual(records["a"]["labels"][0]["boot_id"], "a")
+                    self.assertEqual(records["b"]["labels"], [])
+                self.assertEqual(dataset_report(db)["samples"]["labelled"], 1)
+                self.assertEqual(dataset_report(db, boot_id="b")["labels"]["total"], 0)
+
     def test_full_multiboot_campaign_workflow(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)

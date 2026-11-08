@@ -21,7 +21,10 @@ import sys
 from typing import TextIO
 
 from .analysis_core import _is_finite_number
-from .database import label_applies_sql, read_snapshot, resolve_boot_id, resolve_last_minutes, sample_filter_sql, validate_time_range
+from .database import (
+    has_label_boot_id, label_applies_sql, label_record, read_snapshot, resolve_boot_id,
+    resolve_last_minutes, sample_filter_sql, validate_time_range,
+)
 from .export import _output
 from .storage import column_affinity, quote_identifier
 
@@ -209,10 +212,12 @@ def export_features(
             train_end = cutoff(train_ratio)
             val_end = cutoff(train_ratio + val_ratio)
 
+        scoped_labels = has_label_boot_id(conn)
+        label_boot = "l.boot_id" if scoped_labels else "NULL"
         cursor = conn.execute(
-            f"SELECT {key}, {projection}, l.id, l.ts_start, l.ts_end, l.label, l.notes"
+            f"SELECT {key}, {projection}, l.id, l.ts_start, l.ts_end, l.label, l.notes, {label_boot}"
             " FROM samples AS s LEFT JOIN labels AS l"
-            f" ON {label_applies_sql()}"
+            f" ON {label_applies_sql(boot_scoped=scoped_labels)}"
             + where + f" ORDER BY s.boot_id, {key}, l.id",
             params,
         )
@@ -312,12 +317,8 @@ def export_features(
                 previous_pk = row[0]
                 sample_values = row[1:width]
                 sample_labels = []
-            label_id, start, end, label, notes = row[width:]
-            if label_id is not None:
-                sample_labels.append({
-                    "id": label_id, "label": label, "notes": notes,
-                    "ts_start": start, "ts_end": end,
-                })
+            if row[width] is not None:
+                sample_labels.append(label_record(row[width:]))
         if previous_pk is not None:
             emit_sample(sample_values, sample_labels)
             count += 1

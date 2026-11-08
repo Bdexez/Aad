@@ -15,7 +15,7 @@ from typing import TextIO
 
 from .analysis_core import _finite_sql, _numeric_metrics
 from .database import (
-    label_applies_sql, read_snapshot, resolve_boot_id, resolve_last_minutes, sample_filter_sql,
+    has_label_boot_id, label_applies_sql, label_record, read_snapshot, resolve_boot_id, resolve_last_minutes, sample_filter_sql,
     validate_epoch_ms, validate_time_range,
 )
 from .storage import quote_identifier
@@ -60,10 +60,12 @@ def _iter_samples(
     key = f"s.{quote_identifier(primary[0])}"
     projection = ", ".join(f"s.{quote_identifier(field)}" for field in selected)
     where, params = sample_filter_sql(boot_id=boot_id, since=since, until=until, alias="s")
+    scoped_labels = has_label_boot_id(conn)
+    label_boot = "l.boot_id" if scoped_labels else "NULL"
     cursor = conn.execute(
-        f"SELECT {key}, {projection}, l.id, l.ts_start, l.ts_end, l.label, l.notes"
+        f"SELECT {key}, {projection}, l.id, l.ts_start, l.ts_end, l.label, l.notes, {label_boot}"
         " FROM samples AS s LEFT JOIN labels AS l"
-        f" ON {label_applies_sql()}"
+        f" ON {label_applies_sql(boot_scoped=scoped_labels)}"
         + where + f" ORDER BY s.ts, {key}, l.id",
         params,
     )
@@ -80,12 +82,8 @@ def _iter_samples(
                 previous = row[0]
                 values = row[1:width]
                 labels = []
-            label_id, start, end, label, notes = row[width:]
-            if label_id is not None:
-                labels.append({
-                    "id": label_id, "label": label, "notes": notes,
-                    "ts_start": start, "ts_end": end,
-                })
+            if row[width] is not None:
+                labels.append(label_record(row[width:]))
         if previous is not None:
             yield values, labels
 

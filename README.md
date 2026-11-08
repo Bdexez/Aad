@@ -50,6 +50,8 @@ For unattended collection, see the [systemd unit](systemd/aad-collector.service)
 
 `label list --all` includes completed experiments, their boundaries and notes. Empty labels and end times before the start are rejected. Ending several windows validates them together, so an invalid time closes none of them.
 
+Use `aad label start airflow_blocked --latest-boot` or pass `--boot BOOT_ID` to scope an experiment to one boot. Scoped annotations retain their boot ID in exports and merges. Annotations created without a boot ID apply to all boots in their time window.
+
 ## Export a labelled dataset
 
 ```bash

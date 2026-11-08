@@ -140,6 +140,23 @@ class LabelsTest(unittest.TestCase):
         self.assertEqual(self.storage.list_labels(include_closed=True), [])
         self.assertEqual(label_module.human((1 << 63) - 1), f"{(1 << 63) - 1} ms")
 
+    def test_cli_selects_and_round_trips_annotation_boot_scopes(self):
+        self.storage.insert_samples([{"ts": 100, "boot_id": "latest"}])
+        with mock.patch.object(label_module, "now_ms", return_value=100), redirect_stdout(io.StringIO()):
+            label_module.main(["--db", str(self.db), "start", "normal", "--boot", "older"])
+            label_module.main(["--db", str(self.db), "start", "normal", "--latest-boot"])
+        with redirect_stdout(io.StringIO()) as out:
+            label_module.main(["--db", str(self.db), "list", "--json"])
+        self.assertEqual([row["boot_id"] for row in json.loads(out.getvalue())], ["older", "latest"])
+
+        exported = self.db.with_suffix(".json")
+        with redirect_stdout(io.StringIO()):
+            label_module.main(["--db", str(self.db), "export", "--output", str(exported)])
+            copied = self.db.with_name("copied.db")
+            label_module.main(["--db", str(copied), "import", str(exported)])
+        with Storage(copied, SCHEMA) as storage:
+            self.assertEqual([row[-1] for row in storage.list_labels(include_boot=True)], ["older", "latest"])
+
     def test_export_and_idempotent_import_roundtrip(self):
         first = self.storage.start_label(100, "normal", "baseline")
         self.storage.end_label(200, first)

@@ -21,6 +21,7 @@ import json
 import pathlib
 import sqlite3
 
+from .database import label_record, resolve_boot_id
 from .export import _output
 from .main import SCHEMA, now_ms
 from .storage import Storage
@@ -56,6 +57,9 @@ def main(argv: Sequence[str] | None = None) -> None:
     start = sub.add_parser("start", help="ouvrir une fenêtre labellisée")
     start.add_argument("label")
     start.add_argument("-n", "--notes", default="")
+    scope = start.add_mutually_exclusive_group()
+    scope.add_argument("--boot", dest="boot_id", help="appliquer l'annotation à ce boot uniquement")
+    scope.add_argument("--latest-boot", action="store_true", help="appliquer l'annotation au boot le plus récent")
 
     end = sub.add_parser("end", help="fermer une fenêtre (toutes si id omis)")
     end.add_argument("id", nargs="?", type=int)
@@ -89,11 +93,15 @@ def main(argv: Sequence[str] | None = None) -> None:
         if args.command in ("end", "note", "delete") and args.id is not None and args.id <= 0:
             ap.error("l'identifiant du label doit être > 0")
     try:
+        boot = (
+            resolve_boot_id(args.db, boot_id=args.boot_id, latest_boot=args.latest_boot)
+            if args.command == "start" else None
+        )
         with Storage(args.db, args.schema) as storage:
             if args.command == "start":
                 if args.label not in KNOWN_LABELS:
                     print(f"note: '{args.label}' hors liste ({', '.join(KNOWN_LABELS)})")
-                label_id = storage.start_label(now_ms(), args.label, args.notes)
+                label_id = storage.start_label(now_ms(), args.label, args.notes, boot_id=boot)
                 print(f"label {label_id} ouvert: {args.label}")
             elif args.command == "end":
                 closed = storage.end_label(now_ms(), args.id)
@@ -107,11 +115,8 @@ def main(argv: Sequence[str] | None = None) -> None:
                     raise ValueError(f"label #{args.id} introuvable")
                 print(f"label #{args.id} supprimé")
             elif args.command == "export":
-                rows = storage.list_labels(include_closed=True)
-                payload = [
-                    {"ts_start": r[1], "ts_end": r[2], "label": r[3], "notes": r[4]}
-                    for r in rows
-                ]
+                rows = storage.list_labels(include_closed=True, include_boot=True)
+                payload = [label_record(row, include_id=False) for row in rows]
                 with _output(args.output) as stream:
                     stream.write(json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
                     stream.flush()
@@ -122,18 +127,16 @@ def main(argv: Sequence[str] | None = None) -> None:
                 inserted, skipped = storage.import_labels(entries)
                 print(f"{inserted} label(s) importé(s), {skipped} doublon(s) ignoré(s)")
             else:
-                rows = storage.list_labels(include_closed=args.all, label=args.label)
+                rows = storage.list_labels(include_closed=args.all, label=args.label, include_boot=True)
                 if args.json:
-                    payload = [
-                        {"id": r[0], "ts_start": r[1], "ts_end": r[2], "label": r[3], "notes": r[4]}
-                        for r in rows
-                    ]
+                    payload = [label_record(row) for row in rows]
                     print(json.dumps(payload, ensure_ascii=False, indent=2))
                 else:
                     if not rows:
                         print("aucun label" if args.all else "aucun label ouvert")
-                    for row in rows:
-                        print(f"#{row[0]}  {human(row[1])} → {human(row[2])}  {row[3]}  {row[4]}")
+                    for label_id, start_ts, end_ts, label, notes, boot_id in rows:
+                        scope_text = f"  boot={boot_id}" if boot_id is not None else ""
+                        print(f"#{label_id}  {human(start_ts)} → {human(end_ts)}  {label}  {notes}{scope_text}")
     except (ValueError, OSError, sqlite3.Error) as exc:
         ap.error(str(exc))
 

@@ -33,8 +33,8 @@ from .analysis_core import (
     _spearman_lists,
 )
 from .database import (
-    SnapshotSource, has_event_boot_id, label_applies_sql, read_snapshot, resolve_boot_id, resolve_last_minutes,
-    sample_filter_sql, starts_sample_segment, validate_time_range,
+    SnapshotSource, has_event_boot_id, has_label_boot_id, label_applies_sql, label_record, read_snapshot,
+    resolve_boot_id, resolve_last_minutes, sample_filter_sql, starts_sample_segment, validate_time_range,
 )
 from .storage import column_affinity, quote_identifier
 
@@ -148,30 +148,38 @@ def _compute_label_summary(
         if label_filters
         else ""
     )
+    scoped_labels = has_label_boot_id(conn)
+    scoped_events = has_event_boot_id(conn)
+    labels_params: list[int | str] = list(time_params)
+    if boot_id is not None and scoped_labels:
+        label_where += (" AND " if label_where else " WHERE ") + "(boot_id = ? OR boot_id IS NULL)"
+        labels_params.append(boot_id)
     rows = conn.execute(
         "SELECT label, COUNT(*), COALESCE(SUM(ts_end IS NULL), 0),"
         " COALESCE(SUM(CASE WHEN ts_end IS NOT NULL THEN ts_end - ts_start ELSE 0 END), 0)"
         " FROM labels" + label_where + " GROUP BY label ORDER BY label",
-        time_params,
+        labels_params,
     ).fetchall()
 
     sample_and = (sample_where + " AND ") if sample_where else " WHERE "
     event_params: list[int | str] = list(time_params)
-    if boot_id is not None and has_event_boot_id(conn):
+    if boot_id is not None and scoped_events:
         event_filters.append("(e.boot_id = ? OR e.boot_id IS NULL)")
         event_params.append(boot_id)
     event_where = (" WHERE " + " AND ".join(event_filters) + " AND ") if event_filters else " WHERE "
+    sample_match = label_applies_sql(boot_scoped=scoped_labels)
+    event_match = label_applies_sql(row_alias="e", boot_scoped=scoped_labels, row_has_boot=scoped_events)
 
     summary = []
     for name, windows, open_windows, closed_duration_ms in rows:
         sample_count = conn.execute(
             "SELECT COUNT(*) FROM samples AS s" + sample_and
-            + f"EXISTS (SELECT 1 FROM labels AS l WHERE l.label = ? AND {label_applies_sql()})",
+            + f"EXISTS (SELECT 1 FROM labels AS l WHERE l.label = ? AND {sample_match})",
             [*sample_params, name],
         ).fetchone()[0]
         event_count = conn.execute(
             "SELECT COUNT(*) FROM events AS e" + event_where
-            + f"EXISTS (SELECT 1 FROM labels AS l WHERE l.label = ? AND {label_applies_sql(row_alias='e')})",
+            + f"EXISTS (SELECT 1 FROM labels AS l WHERE l.label = ? AND {event_match})",
             [*event_params, name],
         ).fetchone()[0]
         summary.append({
@@ -234,12 +242,13 @@ def compare_labels(
         raise ValueError("les noms de labels à comparer ne peuvent pas être vides")
     validate_time_range(since, until)
     base_where, base_params = sample_filter_sql(boot_id=boot_id, since=since, until=until, alias="s")
-    label_exists = f"EXISTS (SELECT 1 FROM labels AS l WHERE l.label = ? AND {label_applies_sql()})"
     prefix = (base_where + " AND ") if base_where else " WHERE "
-    single_where = prefix + label_exists
-    overlap_where = prefix + label_exists + " AND " + label_exists
 
     with read_snapshot(db) as conn:
+        label_match = label_applies_sql(boot_scoped=has_label_boot_id(conn))
+        label_exists = f"EXISTS (SELECT 1 FROM labels AS l WHERE l.label = ? AND {label_match})"
+        single_where = prefix + label_exists
+        overlap_where = prefix + label_exists + " AND " + label_exists
         metrics, _ = _numeric_metrics(conn)
         baseline_params = [*base_params, baseline_label]
         target_params = [*base_params, target_label]
@@ -507,7 +516,7 @@ def audit_labels(
     where, params = sample_filter_sql(boot_id=boot_id, since=since, until=until, alias="s")
     prefix = (where + " AND ") if where else " WHERE "
     label_filters = []
-    label_params: list[int] = []
+    label_params: list[int | str] = []
     if since is not None:
         # Une fenêtre vide appartient au périmètre si son début y est inclus.
         label_filters.append("(ts_end IS NULL OR ts_end > ? OR (ts_end <= ts_start AND ts_start >= ?))")
@@ -515,17 +524,19 @@ def audit_labels(
     if until is not None:
         label_filters.append("ts_start < ?")
         label_params.append(until)
-    label_where = " WHERE " + " AND ".join(label_filters) if label_filters else ""
     with read_snapshot(db) as conn:
         _numeric_metrics(conn)  # valide la présence de samples
+        scoped_labels = has_label_boot_id(conn)
+        if boot_id is not None and scoped_labels:
+            label_filters.append("(boot_id = ? OR boot_id IS NULL)")
+            label_params.append(boot_id)
+        label_where = " WHERE " + " AND ".join(label_filters) if label_filters else ""
+        label_boot = "boot_id" if scoped_labels else "NULL"
         rows = conn.execute(
-            "SELECT id, ts_start, ts_end, label, notes FROM labels" + label_where + " ORDER BY ts_start, id",
+            f"SELECT id, ts_start, ts_end, label, notes, {label_boot} FROM labels" + label_where + " ORDER BY ts_start, id",
             label_params,
         ).fetchall()
-        windows = [
-            {"id": r[0], "ts_start": r[1], "ts_end": r[2], "label": r[3], "notes": r[4]}
-            for r in rows
-        ]
+        windows = [label_record(row) for row in rows]
         empty_windows = [w for w in windows if w["ts_end"] is not None and w["ts_end"] <= w["ts_start"]]
         open_windows = [w for w in windows if w["ts_end"] is None]
         non_empty = [w for w in windows if w["ts_end"] is None or w["ts_end"] > w["ts_start"]]
@@ -544,6 +555,8 @@ def audit_labels(
                 end = until if end is None else min(end, until)
             matching_boots = []
             for candidate in scope_boots:
+                if w.get("boot_id") not in (None, candidate):
+                    continue
                 window_where, window_params = sample_filter_sql(boot_id=candidate, since=start, until=end)
                 if conn.execute(
                     f"SELECT 1 FROM samples{window_where} LIMIT 1", window_params,
@@ -561,6 +574,8 @@ def audit_labels(
                 if a["ts_end"] is not None and b["ts_start"] >= a["ts_end"]:
                     break  # trié par ts_start : aucun suivant ne peut chevaucher a
                 if b["ts_end"] is not None and a["ts_start"] >= b["ts_end"]:
+                    continue
+                if a.get("boot_id") is not None and b.get("boot_id") not in (None, a["boot_id"]):
                     continue
                 ov_start = max(a["ts_start"], b["ts_start"])
                 if since is not None:
@@ -585,7 +600,7 @@ def audit_labels(
 
         cross_label_overlap_samples = conn.execute(
             "SELECT COUNT(*) FROM samples AS s" + prefix
-            + f"(SELECT COUNT(DISTINCT l.label) FROM labels AS l WHERE {label_applies_sql()}) > 1",
+            + f"(SELECT COUNT(DISTINCT l.label) FROM labels AS l WHERE {label_applies_sql(boot_scoped=scoped_labels)}) > 1",
             params,
         ).fetchone()[0]
 

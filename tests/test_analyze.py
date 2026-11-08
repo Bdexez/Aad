@@ -346,6 +346,23 @@ class AnalyzeDatasetTest(unittest.TestCase):
         self.assertEqual(audit_labels(self.db, until=180)["multi_boot_windows"], [])
         self.assertEqual(audit_labels(self.db, boot_id="a")["multi_boot_windows"], [])
 
+    def test_scoped_labels_keep_merged_boot_experiments_separate(self):
+        self.storage.insert_samples([
+            {"ts": 100, "boot_id": "a", "temp_c": 40.0},
+            {"ts": 100, "boot_id": "b", "temp_c": 65.0},
+        ])
+        for label, boot in [("normal", "a"), ("warm", "b")]:
+            self.storage.conn.execute(
+                "INSERT INTO labels (ts_start, label, boot_id) VALUES (100, ?, ?)", (label, boot),
+            )
+            self.storage.add_event(100, "kmsg", "mce", "warning", boot_id=boot)
+        self.storage.add_event(100, "kmsg", "mce", "warning")
+        analysis = analyze_dataset(self.db)
+        self.assertEqual([(item["samples"], item["events"]) for item in analysis["labels"]], [(1, 1), (1, 1)])
+        self.assertEqual(compare_labels(self.db, "normal", "warm")["overlap_samples"], 0)
+        audit = audit_labels(self.db)
+        self.assertEqual((audit["overlaps"], audit["multi_boot_windows"], audit["cross_label_overlap_samples"]), ([], [], 0))
+
     def test_audit_labels_detects_empty_open_sampleless_and_cross_overlaps(self):
         self.storage.insert_samples([
             {"ts": 100, "boot_id": "a", "temp_c": 40.0},

@@ -56,6 +56,14 @@ def column_affinity(declaration: str | None) -> str:
     return "NUMERIC"
 
 
+def _label_boot_id(value: object) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError("boot_id doit être un identifiant non vide ou None")
+    return value.strip()
+
+
 class Storage:
     def __init__(self, path: str | pathlib.Path, schema: str | pathlib.Path):
         path = pathlib.Path(path)
@@ -278,14 +286,14 @@ class Storage:
 
     # -- labels : l'annotation manuelle des expériences ---------------------
 
-    def start_label(self, ts: int, label: str, notes: str = "") -> int:
+    def start_label(self, ts: int, label: str, notes: str = "", *, boot_id: str | None = None) -> int:
         validate_epoch_ms(ts, "ts_start")
         label = label.strip()
         if not label:
             raise ValueError("le label ne peut pas être vide")
         cur = self.conn.execute(
-            "INSERT INTO labels (ts_start, label, notes) VALUES (?, ?, ?)",
-            (ts, label, notes),
+            "INSERT INTO labels (ts_start, label, notes, boot_id) VALUES (?, ?, ?, ?)",
+            (ts, label, notes, _label_boot_id(boot_id)),
         )
         return int(cur.lastrowid)
 
@@ -317,7 +325,9 @@ class Storage:
                 self.conn.execute("ROLLBACK")
             raise
 
-    def list_labels(self, include_closed: bool = False, *, label: str | None = None) -> list[tuple]:
+    def list_labels(
+        self, include_closed: bool = False, *, label: str | None = None, include_boot: bool = False,
+    ) -> list[tuple]:
         filters: list[str] = []
         params: list[str] = []
         if not include_closed:
@@ -326,8 +336,9 @@ class Storage:
             filters.append("label = ?")
             params.append(label)
         where = " WHERE " + " AND ".join(filters) if filters else ""
+        boot = ", boot_id" if include_boot else ""
         return self.conn.execute(
-            "SELECT id, ts_start, ts_end, label, notes FROM labels" + where
+            f"SELECT id, ts_start, ts_end, label, notes{boot} FROM labels" + where
             + " ORDER BY ts_start, id",
             params,
         ).fetchall()
@@ -357,10 +368,10 @@ class Storage:
     def import_labels(self, entries: list[dict]) -> tuple[int, int]:
         """Importe une liste de fenêtres de labels de façon atomique et idempotente.
 
-        Ignore les doublons exacts sur `(ts_start, ts_end, label)`. Retourne
+        Ignore les doublons exacts sur `(ts_start, ts_end, label, boot_id)`. Retourne
         `(insérés, ignorés)`.
         """
-        validated: list[tuple[int, int | None, str, str]] = []
+        validated: list[tuple[int, int | None, str, str, str | None]] = []
         for idx, item in enumerate(entries):
             if not isinstance(item, dict):
                 raise ValueError(f"entrée #{idx} invalide: objet JSON attendu")
@@ -380,24 +391,25 @@ class Storage:
                 notes = ""
             if not isinstance(notes, str):
                 raise ValueError(f"entrée #{idx}: notes doit être une chaîne")
-            validated.append((ts_start, ts_end, raw_label.strip(), notes))
+            try:
+                boot_id = _label_boot_id(item.get("boot_id"))
+            except ValueError as exc:
+                raise ValueError(f"entrée #{idx}: {exc}") from exc
+            validated.append((ts_start, ts_end, raw_label.strip(), notes, boot_id))
 
         inserted = 0
         skipped = 0
         self.conn.execute("BEGIN IMMEDIATE")
         try:
-            existing = {
-                (r[0], r[1], r[2])
-                for r in self.conn.execute("SELECT ts_start, ts_end, label FROM labels")
-            }
-            for ts_start, ts_end, label, notes in validated:
-                key = (ts_start, ts_end, label)
+            existing = set(self.conn.execute("SELECT ts_start, ts_end, label, boot_id FROM labels"))
+            for ts_start, ts_end, label, notes, boot_id in validated:
+                key = (ts_start, ts_end, label, boot_id)
                 if key in existing:
                     skipped += 1
                     continue
                 self.conn.execute(
-                    "INSERT INTO labels (ts_start, ts_end, label, notes) VALUES (?, ?, ?, ?)",
-                    (ts_start, ts_end, label, notes),
+                    "INSERT INTO labels (ts_start, ts_end, label, notes, boot_id) VALUES (?, ?, ?, ?, ?)",
+                    (ts_start, ts_end, label, notes, boot_id),
                 )
                 existing.add(key)
                 inserted += 1

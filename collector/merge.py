@@ -15,7 +15,7 @@ import pathlib
 import sqlite3
 import stat
 
-from .database import read_snapshot, stage_database
+from .database import has_label_boot_id, read_snapshot, stage_database
 from .main import SCHEMA
 from .storage import COLUMN_TYPES, Storage, column_affinity, quote_identifier
 
@@ -122,12 +122,13 @@ def merge_databases(
                             else:
                                 events_skipped += 1
 
-                # 4. labels (idempotent sur (ts_start, ts_end, label))
+                # 4. labels (idempotent sur (ts_start, ts_end, label, boot_id))
                 if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='labels'").fetchone():
+                    label_boot = "boot_id" if has_label_boot_id(conn) else "NULL"
                     entries = [
-                        {"ts_start": r[0], "ts_end": r[1], "label": r[2], "notes": r[3] or ""}
+                        {"ts_start": r[0], "ts_end": r[1], "label": r[2], "notes": r[3] or "", "boot_id": r[4]}
                         for r in conn.execute(
-                            "SELECT ts_start, ts_end, label, notes FROM labels ORDER BY ts_start, id"
+                            f"SELECT ts_start, ts_end, label, notes, {label_boot} FROM labels ORDER BY ts_start, id"
                         )
                     ]
                     ins, skp = target.import_labels(entries)

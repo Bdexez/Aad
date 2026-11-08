@@ -119,6 +119,18 @@ class MergeDatabasesTest(unittest.TestCase):
             self.assertEqual(conn.execute("SELECT ts_first FROM boots WHERE boot_id='b1'").fetchone()[0], 1000)
         conn.close()
 
+    def test_merge_preserves_distinct_label_scopes_at_the_same_timestamp(self):
+        for path, boot in [(self.db1, "b1"), (self.db2, "b2")]:
+            with Storage(path, SCHEMA) as storage:
+                storage.end_label(2000, storage.start_label(1000, "scoped", boot_id=boot))
+        dest = self.root / "merged.db"
+        result = merge_databases([self.db1, self.db2], dest)
+        self.assertEqual((result["labels_inserted"], result["labels_skipped"]), (3, 1))
+        with sqlite3.connect(dest) as conn:
+            self.assertEqual(conn.execute("SELECT boot_id FROM labels WHERE label='scoped' ORDER BY boot_id").fetchall(),
+                             [("b1",), ("b2",)])
+        conn.close()
+
     def test_cli_json_and_validation(self):
         dest = self.root / "cli_merged.db"
         with redirect_stdout(io.StringIO()) as out:

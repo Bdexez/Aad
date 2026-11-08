@@ -45,7 +45,7 @@ class EndToEndPipelineTest(unittest.TestCase):
                     {"ts": 100, "boot_id": "a", "temp_c": 40.0},
                     {"ts": 100, "boot_id": "b", "temp_c": 50.0},
                 ])
-                storage.conn.execute("INSERT INTO labels (ts_start, label, boot_id) VALUES (100, 'normal', 'a')")
+                storage.start_label(100, "normal", boot_id="a")
                 for export in (export_jsonl, export_features):
                     output = io.StringIO()
                     options = {"fmt": "jsonl"} if export is export_features else {}

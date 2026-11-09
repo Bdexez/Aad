@@ -652,6 +652,7 @@ class BaselineDetectorTest(unittest.TestCase):
             self.db, baseline_label="normal", boot_id="c", direction="low", threshold=4.0, min_samples=3,
         )
         self.assertEqual(len(low_only["episodes"]), 1)
+        self.assertEqual([c["column"] for c in low_only["episodes"][0]["top_contributors"]], ["temp_c"])
 
         labels_json = self.db.with_name("candidates.json")
         detect_anomalies(

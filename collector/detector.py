@@ -313,7 +313,7 @@ def _score_sample(
             top_sensor = fb.column
         sq_sum += magnitude * magnitude
         n_obs += 1
-        if contributions is not None:
+        if contributions is not None and magnitude > 0.0:
             contributions.append((fb.column, magnitude, z, value, expected))
     if not n_obs:
         return None

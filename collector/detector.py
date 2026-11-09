@@ -734,6 +734,7 @@ def detect_anomalies(
                 "ts_start": ep["ts_start"],
                 "ts_end": ep["ts_end"] + 1,
                 "label": clean_name,
+                "boot_id": ep["boot_id"],
                 "notes": (
                     f"peak={ep['peak_score']:.2f}, n={ep['sample_count']}, "
                     + ", ".join(f"{c['column']}(z={c['peak_z']:+.1f})" for c in ep["top_contributors"])

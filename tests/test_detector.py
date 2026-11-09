@@ -661,8 +661,10 @@ class BaselineDetectorTest(unittest.TestCase):
         entries = json.loads(labels_json.read_text(encoding="utf-8"))
         self.assertEqual(len(entries), 1)
         self.assertEqual(entries[0]["label"], "review_me")
+        self.assertEqual(entries[0]["boot_id"], "a")
         inserted, skipped = self.storage.import_labels(entries)
         self.assertEqual((inserted, skipped), (1, 0))
+        self.assertEqual(self.storage.list_labels(include_closed=True, label="review_me", include_boot=True)[0][-1], "a")
         tuned_high = tune_threshold(
             self.db, baseline_label="normal", since=11000, eval_label="airflow_blocked",
             direction="high", thresholds=[2.0, 4.0], min_samples=3,

@@ -1,8 +1,16 @@
 from importlib.util import find_spec
 import math
+import sys
 import unittest
+from unittest.mock import patch
 
 from collector.neural import fit_autoencoder
+
+
+class OptionalDependencyTest(unittest.TestCase):
+    def test_training_explains_how_to_install_numpy_when_missing(self):
+        with patch.dict(sys.modules, {"numpy": None}), self.assertRaisesRegex(ValueError, r"\[ml\]"):
+            fit_autoencoder([[1.0, 2.0], [3.0, 4.0]], hidden_size=1)
 
 
 @unittest.skipUnless(find_spec("numpy"), "extra ml absent")

@@ -15,7 +15,7 @@ def _numpy():
     try:
         import numpy
     except ImportError as exc:
-        raise ValueError("l'autoencodeur nécessite NumPy (pip install 'aad-collector[ml]')") from exc
+        raise ValueError("l'autoencodeur nécessite NumPy (pip install '.[ml]' depuis le dépôt AAD)") from exc
     return numpy
 
 

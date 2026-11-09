@@ -668,3 +668,4 @@ Saying them beats pretending.
 None required: `/proc`, `/sys` and the standard library (`sqlite3` included) are
 enough. `nvidia-ml-py` is optional and only matters on NVIDIA machines — without
 it, `NvmlReader` disables itself cleanly at startup.
+The optional `ml` extra installs NumPy for neural training and scoring.

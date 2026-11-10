@@ -16,7 +16,7 @@ import pathlib
 import sqlite3
 import time
 
-from .database import has_event_boot_id, read_snapshot, validate_epoch_ms
+from .database import has_event_boot_id, has_label_boot_id, read_snapshot, validate_epoch_ms
 
 
 def _expired_boots(conn: sqlite3.Connection, before_ts: int) -> tuple[str, list[int]]:
@@ -109,6 +109,7 @@ def prune_boot(
     *,
     boot_id: str,
     dry_run: bool = True,
+    prune_labels: bool = False,
     vacuum: bool = False,
 ) -> dict:
     """Supprime toutes les mesures et la ligne `boots` d'un `boot_id` précis."""
@@ -123,6 +124,10 @@ def prune_boot(
         with read_snapshot(path) as conn:
             samples_n = conn.execute("SELECT COUNT(*) FROM samples WHERE boot_id = ?", (boot_id,)).fetchone()[0]
             boots_n = conn.execute("SELECT COUNT(*) FROM boots WHERE boot_id = ?", (boot_id,)).fetchone()[0]
+            labels_n = (
+                conn.execute("SELECT COUNT(*) FROM labels WHERE boot_id = ?", (boot_id,)).fetchone()[0]
+                if prune_labels and has_label_boot_id(conn) else 0
+            )
         return {
             "path": str(path),
             "boot_id": boot_id,
@@ -131,7 +136,7 @@ def prune_boot(
             "samples": samples_n,
             "events": 0,
             "boots": boots_n,
-            "labels": 0,
+            "labels": labels_n,
         }
 
     with closing(sqlite3.connect(path, isolation_level=None, timeout=30.0)) as conn:
@@ -139,6 +144,10 @@ def prune_boot(
         try:
             samples_n = conn.execute("DELETE FROM samples WHERE boot_id = ?", (boot_id,)).rowcount
             boots_n = conn.execute("DELETE FROM boots WHERE boot_id = ?", (boot_id,)).rowcount
+            labels_n = (
+                conn.execute("DELETE FROM labels WHERE boot_id = ?", (boot_id,)).rowcount
+                if prune_labels and has_label_boot_id(conn) else 0
+            )
             conn.execute("COMMIT")
         except BaseException:
             if conn.in_transaction:
@@ -154,7 +163,7 @@ def prune_boot(
         "samples": samples_n,
         "events": 0,
         "boots": boots_n,
-        "labels": 0,
+        "labels": labels_n,
     }
 
 
@@ -169,15 +178,13 @@ def main(argv: Sequence[str] | None = None) -> None:
     cutoff.add_argument("--boot", dest="boot_id", help="supprimer toutes les mesures d'un boot_id précis")
     parser.add_argument("--apply", action="store_true", help="appliquer réellement la purge (sinon dry-run)")
     parser.add_argument("--prune-labels", action="store_true",
-                        help="supprimer aussi les labels fermés terminés avant la borne")
+                        help="supprimer aussi les labels terminés avant la borne ou associés au boot sélectionné")
     parser.add_argument("--vacuum", action="store_true", help="compacter la base après purge (avec --apply)")
     parser.add_argument("--json", action="store_true", help="sortie JSON pour les scripts")
     args = parser.parse_args(argv)
 
     if args.vacuum and not args.apply:
         parser.error("--vacuum nécessite --apply")
-    if args.boot_id is not None and args.prune_labels:
-        parser.error("--prune-labels ne s'applique pas à --boot")
 
     try:
         if args.boot_id is not None:
@@ -185,6 +192,7 @@ def main(argv: Sequence[str] | None = None) -> None:
                 args.db,
                 boot_id=args.boot_id,
                 dry_run=not args.apply,
+                prune_labels=args.prune_labels,
                 vacuum=args.vacuum,
             )
         else:

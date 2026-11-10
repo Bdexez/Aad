@@ -87,6 +87,10 @@ def main(argv: Sequence[str] | None = None) -> None:
         args.label = args.label.strip()
         if not args.label:
             ap.error("le label ne peut pas être vide")
+        if args.boot_id is not None:
+            args.boot_id = args.boot_id.strip()
+            if not args.boot_id:
+                ap.error("--boot ne peut pas être vide")
     elif args.command != "import":
         if not pathlib.Path(args.db).is_file():
             ap.error(f"base introuvable: {args.db}")

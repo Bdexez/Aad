@@ -140,6 +140,13 @@ class LabelsTest(unittest.TestCase):
         self.assertEqual(self.storage.list_labels(include_closed=True), [])
         self.assertEqual(label_module.human((1 << 63) - 1), f"{(1 << 63) - 1} ms")
 
+    def test_invalid_boot_scope_does_not_create_a_database(self):
+        missing = self.db.with_name("missing.db")
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as exc:
+            label_module.main(["--db", str(missing), "start", "normal", "--boot", " "])
+        self.assertEqual(exc.exception.code, 2)
+        self.assertFalse(missing.exists())
+
     def test_cli_selects_and_round_trips_annotation_boot_scopes(self):
         self.storage.insert_samples([{"ts": 100, "boot_id": "latest"}])
         with mock.patch.object(label_module, "now_ms", return_value=100), redirect_stdout(io.StringIO()):

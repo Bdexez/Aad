@@ -550,6 +550,13 @@ class BaselineDetectorTest(unittest.TestCase):
                 detect_anomalies(self.db, baseline_label="normal", export_scores=output)
         self.assertFalse(output.exists())
 
+    def test_conflicting_output_paths_are_rejected_before_writing_artifacts(self):
+        self.seed_experiment()
+        path = self.db.with_suffix(".json")
+        with self.assertRaisesRegex(ValueError, "même fichier"):
+            detect_anomalies(self.db, baseline_label="normal", save_model=path, export_labels=path)
+        self.assertFalse(path.exists())
+
     def test_benchmark_configs_ranks_strategies_by_auc_and_f1(self):
         self.seed_experiment()
         bench = benchmark_configs(

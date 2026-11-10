@@ -148,6 +148,20 @@ def _normalize_label(label: str | None, option: str) -> str | None:
     return stripped
 
 
+def _validate_output_paths(*paths: str | pathlib.Path | None) -> None:
+    seen: set[pathlib.Path] = set()
+    for path in paths:
+        if path is None:
+            continue
+        destination = pathlib.Path(path)
+        resolved = destination.resolve()
+        if resolved in seen:
+            raise ValueError(f"plusieurs sorties désignent le même fichier: {destination}")
+        if destination.exists() or destination.is_symlink():
+            raise FileExistsError(f"la destination existe déjà: {destination}")
+        seen.add(resolved)
+
+
 def _scoped_where(
     *,
     boot_id: str | None = None,
@@ -437,6 +451,7 @@ def detect_anomalies(
         raise ValueError("--event-margin-ms doit être >= 0")
     if load_model is not None and save_model is not None:
         raise ValueError("--load-model et --save-model sont mutuellement exclusifs")
+    _validate_output_paths(save_model, export_scores, export_labels)
     validate_time_range(baseline_since, baseline_until)
     validate_time_range(since, until)
     baseline_label = _normalize_label(baseline_label, "--baseline-label")
@@ -1295,6 +1310,8 @@ def main(argv: Sequence[str] | None = None) -> None:
         parser.error("--save-model, --export-scores et --export-labels s'appliquent au mode détection")
 
     try:
+        if args.output != "-":
+            _validate_output_paths(args.output, args.save_model, args.export_scores, args.export_labels, args.export_curve)
         since, until = resolve_last_minutes(args.last_minutes, args.since, args.until)
         boot_id = (
             None

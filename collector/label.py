@@ -16,12 +16,13 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Sequence
+from contextlib import nullcontext
 import datetime as dt
 import json
 import pathlib
 import sqlite3
 
-from .database import label_record, resolve_boot_id
+from .database import label_record, resolve_boot_id, stage_database
 from .export import _output
 from .main import SCHEMA, now_ms
 from .storage import Storage
@@ -97,6 +98,20 @@ def main(argv: Sequence[str] | None = None) -> None:
         if args.command in ("end", "note", "delete") and args.id is not None and args.id <= 0:
             ap.error("l'identifiant du label doit être > 0")
     try:
+        if args.command == "import":
+            entries = json.loads(args.path.read_text(encoding="utf-8"))
+            if not isinstance(entries, list):
+                raise ValueError("le fichier JSON doit contenir un tableau de fenêtres")
+            destination = pathlib.Path(args.db)
+            exists = destination.exists()
+            if not exists:
+                destination.parent.mkdir(parents=True, exist_ok=True)
+            target = nullcontext(destination) if exists else stage_database(destination)
+            with target as path, Storage(path, args.schema) as storage:
+                inserted, skipped = storage.import_labels(entries)
+            print(f"{inserted} label(s) importé(s), {skipped} doublon(s) ignoré(s)")
+            return
+
         boot = (
             resolve_boot_id(args.db, boot_id=args.boot_id, latest_boot=args.latest_boot)
             if args.command == "start" else None
@@ -124,12 +139,6 @@ def main(argv: Sequence[str] | None = None) -> None:
                 with _output(args.output) as stream:
                     stream.write(json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
                     stream.flush()
-            elif args.command == "import":
-                entries = json.loads(args.path.read_text(encoding="utf-8"))
-                if not isinstance(entries, list):
-                    raise ValueError("le fichier JSON doit contenir un tableau de fenêtres")
-                inserted, skipped = storage.import_labels(entries)
-                print(f"{inserted} label(s) importé(s), {skipped} doublon(s) ignoré(s)")
             else:
                 rows = storage.list_labels(include_closed=args.all, label=args.label, include_boot=True)
                 if args.json:

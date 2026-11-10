@@ -147,6 +147,18 @@ class LabelsTest(unittest.TestCase):
         self.assertEqual(exc.exception.code, 2)
         self.assertFalse(missing.exists())
 
+    def test_invalid_import_leaves_a_new_database_unpublished(self):
+        missing = self.db.with_name("missing.db")
+        entries = self.db.with_suffix(".json")
+        entries.write_text(json.dumps([
+            {"ts_start": 100, "label": "normal", "boot_id": "valid"},
+            {"ts_start": 100, "label": "normal", "boot_id": 0},
+        ]))
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as exc:
+            label_module.main(["--db", str(missing), "import", str(entries)])
+        self.assertEqual(exc.exception.code, 2)
+        self.assertFalse(missing.exists())
+
     def test_cli_selects_and_round_trips_annotation_boot_scopes(self):
         self.storage.insert_samples([{"ts": 100, "boot_id": "latest"}])
         with mock.patch.object(label_module, "now_ms", return_value=100), redirect_stdout(io.StringIO()):

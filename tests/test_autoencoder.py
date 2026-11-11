@@ -66,6 +66,12 @@ class NeuralDetectorTest(unittest.TestCase):
         np.testing.assert_array_equal(loaded.network.encoder, model.network.encoder)
 
         data = json.loads(self.model.read_text())
+        self.model.write_text(json.dumps({**data, "calibration_until": 1 << 63}))
+        with self.assertRaisesRegex(ValueError, "calibration_until"):
+            load_model(self.model)
+        self.model.write_text(json.dumps({**data, "training": {"invalid": float("inf")}}))
+        with self.assertRaisesRegex(ValueError, "constante JSON invalide"):
+            load_model(self.model)
         data["parameters"]["scale"][0] = 0
         self.model.write_text(json.dumps(data))
         with self.assertRaisesRegex(ValueError, "paramètres invalides"):

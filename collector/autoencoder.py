@@ -17,8 +17,8 @@ import sys
 from typing import TextIO
 
 from .analysis_core import _is_finite_number, _numeric_metrics
-from .database import has_label_boot_id, read_snapshot, resolve_boot_id, sample_filter_sql, validate_time_range
-from .detector import _f1_metrics, _label_exists_clause, _roc_pr_auc, _scoped_where, _select_columns
+from .database import has_label_boot_id, read_snapshot, resolve_boot_id, sample_filter_sql, validate_epoch_ms, validate_time_range
+from .detector import _f1_metrics, _label_exists_clause, _read_model_json, _roc_pr_auc, _scoped_where, _select_columns
 from .export import _output
 from .neural import Autoencoder, _numpy, fit_autoencoder
 from .storage import quote_identifier
@@ -173,7 +173,7 @@ def load_model(path: str | pathlib.Path) -> NeuralDetector:
 
 
 def _load_model_with_metadata(path: str | pathlib.Path) -> tuple[NeuralDetector, dict]:
-    data = json.loads(pathlib.Path(path).read_text(encoding="utf-8"))
+    data = _read_model_json(path)
     if (
         not isinstance(data, dict) or data.get("kind") != "aad-autoencoder"
         or type(data.get("version")) is not int or data["version"] != 1
@@ -190,6 +190,7 @@ def _load_model_with_metadata(path: str | pathlib.Path) -> tuple[NeuralDetector,
         or type(calibration_until) is not int or not isinstance(params, dict)
     ):
         raise ValueError("métadonnées invalides dans le modèle d'autoencodeur")
+    validate_epoch_ms(calibration_until, "calibration_until")
 
     np = _numpy()
     try:

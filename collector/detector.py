@@ -100,11 +100,18 @@ def save_baseline_model(
     return target
 
 
+def _read_model_json(path: str | pathlib.Path) -> object:
+    def reject_constant(token: str) -> None:
+        raise ValueError(f"constante JSON invalide dans le modèle: {token}")
+
+    return json.loads(pathlib.Path(path).read_text(encoding="utf-8"), parse_constant=reject_constant)
+
+
 def load_baseline_model(
     path: str | pathlib.Path,
 ) -> tuple[dict, list[FeatureBaseline], dict[str, list[FeatureBaseline]]]:
     """Charge et valide un modèle de référence JSON."""
-    raw = json.loads(pathlib.Path(path).read_text(encoding="utf-8"))
+    raw = _read_model_json(path)
     if not isinstance(raw, dict) or type(raw.get("version")) is not int or raw["version"] != 1:
         raise ValueError("modèle de référence invalide ou version non supportée")
     items = raw.get("features")
@@ -154,11 +161,11 @@ def _validate_output_paths(*paths: str | pathlib.Path | None) -> None:
         if path is None:
             continue
         destination = pathlib.Path(path)
+        if destination.exists() or destination.is_symlink():
+            raise FileExistsError(f"la destination existe déjà: {destination}")
         resolved = destination.resolve()
         if resolved in seen:
             raise ValueError(f"plusieurs sorties désignent le même fichier: {destination}")
-        if destination.exists() or destination.is_symlink():
-            raise FileExistsError(f"la destination existe déjà: {destination}")
         seen.add(resolved)
 
 

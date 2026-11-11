@@ -1,4 +1,4 @@
-"""Autoencodeur à goulot tanh pour les mesures numériques d'AAD."""
+"""Reconstruction des mesures AAD avec un goulot tanh ou linéaire."""
 
 from __future__ import annotations
 
@@ -9,6 +9,9 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     import numpy as np
     from numpy.typing import ArrayLike, NDArray
+
+
+ACTIVATIONS = ("tanh", "linear")
 
 
 def _numpy():
@@ -27,6 +30,11 @@ class Autoencoder:
     hidden_bias: NDArray[np.float64]
     decoder: NDArray[np.float64]
     output_bias: NDArray[np.float64]
+    activation: str = "tanh"
+
+    def __post_init__(self) -> None:
+        if self.activation not in ACTIVATIONS:
+            raise ValueError("activation de l'autoencodeur inconnue")
 
     def residuals(self, values: ArrayLike) -> NDArray[np.float64]:
         """Retourne les erreurs de reconstruction en unités standardisées."""
@@ -36,7 +44,9 @@ class Autoencoder:
             raise ValueError("l'autoencodeur attend des mesures complètes et de largeur fixe")
         with np.errstate(over="raise", invalid="raise", divide="raise"):
             scaled = (values - self.center) / self.scale
-            hidden = np.tanh(scaled @ self.encoder + self.hidden_bias)
+            hidden = scaled @ self.encoder + self.hidden_bias
+            if self.activation == "tanh":
+                hidden = np.tanh(hidden)
             return scaled - (hidden @ self.decoder + self.output_bias)
 
 
@@ -47,6 +57,7 @@ def fit_autoencoder(
     epochs: int = 80,
     seed: int = 0,
     learning_rate: float = 0.01,
+    activation: str = "tanh",
 ) -> Autoencoder:
     """Standardise les mesures d'entraînement et minimise leur erreur quadratique."""
     np = _numpy()
@@ -56,6 +67,10 @@ def fit_autoencoder(
     width = values.shape[1]
     if not 1 <= hidden_size < width:
         raise ValueError("--hidden-size doit être compris entre 1 et le nombre de métriques moins 1")
+    if activation not in ACTIVATIONS:
+        raise ValueError("activation de l'autoencodeur inconnue")
+    if activation == "linear" and hidden_size >= len(values):
+        raise ValueError("la dimension du goulot linéaire doit être inférieure au nombre de mesures")
     if epochs < 1 or seed < 0 or learning_rate <= 0 or not math.isfinite(learning_rate):
         raise ValueError("époques, graine ou taux d'apprentissage invalide")
 
@@ -67,13 +82,17 @@ def fit_autoencoder(
         if (scale == 0).any():
             raise ValueError("la dispersion de certaines métriques est trop petite pour être représentée")
         scaled = (values - center) / scale
+        hidden_bias = np.zeros(hidden_size)
+        output_bias = np.zeros(width)
+        if activation == "linear":
+            _, _, axes = np.linalg.svd(scaled, full_matrices=False)
+            decoder = axes[:hidden_size].copy()
+            return Autoencoder(center, scale, decoder.T, hidden_bias, decoder, output_bias, activation)
 
         rng = np.random.default_rng(seed)
         limit = math.sqrt(6 / (width + hidden_size))
         encoder = rng.uniform(-limit, limit, (width, hidden_size))
         decoder = rng.uniform(-limit, limit, (hidden_size, width))
-        hidden_bias = np.zeros(hidden_size)
-        output_bias = np.zeros(width)
         params = (encoder, hidden_bias, decoder, output_bias)
         means = [np.zeros_like(param) for param in params]
         variances = [np.zeros_like(param) for param in params]

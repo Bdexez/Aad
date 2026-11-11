@@ -6,7 +6,7 @@ import argparse
 from collections.abc import Sequence
 from contextlib import nullcontext
 import csv
-from dataclasses import dataclass, fields
+from dataclasses import dataclass
 from hashlib import sha256
 import json
 import math
@@ -20,8 +20,11 @@ from .analysis_core import _is_finite_number, _numeric_metrics
 from .database import has_label_boot_id, read_snapshot, resolve_boot_id, sample_filter_sql, validate_epoch_ms, validate_time_range
 from .detector import _f1_metrics, _label_exists_clause, _read_model_json, _roc_pr_auc, _scoped_where, _select_columns
 from .export import _output
-from .neural import Autoencoder, _numpy, fit_autoencoder
+from .neural import ACTIVATIONS, Autoencoder, _numpy, fit_autoencoder
 from .storage import quote_identifier
+
+
+_MODEL_ARRAY_FIELDS = ("center", "scale", "encoder", "hidden_bias", "decoder", "output_bias")
 
 
 @dataclass(frozen=True)
@@ -155,12 +158,13 @@ def train_detector(
 def save_model(path: str | pathlib.Path, detector: NeuralDetector, training: dict) -> None:
     payload = {
         "kind": "aad-autoencoder",
-        "version": 1,
+        "version": 1 if detector.network.activation == "tanh" else 2,
         "columns": detector.columns,
         "threshold": detector.threshold,
         "calibration_until": detector.calibration_until,
+        "activation": detector.network.activation,
         "training": training,
-        "parameters": {f.name: getattr(detector.network, f.name).tolist() for f in fields(Autoencoder)},
+        "parameters": {name: getattr(detector.network, name).tolist() for name in _MODEL_ARRAY_FIELDS},
     }
     with _output(str(pathlib.Path(path))) as stream:
         json.dump(payload, stream, ensure_ascii=False, allow_nan=False, indent=2)
@@ -176,25 +180,27 @@ def _load_model_with_metadata(path: str | pathlib.Path) -> tuple[NeuralDetector,
     data = _read_model_json(path)
     if (
         not isinstance(data, dict) or data.get("kind") != "aad-autoencoder"
-        or type(data.get("version")) is not int or data["version"] != 1
+        or type(data.get("version")) is not int or data["version"] not in (1, 2)
     ):
         raise ValueError("modèle d'autoencodeur invalide ou version non supportée")
     columns = data.get("columns")
     threshold = data.get("threshold")
     calibration_until = data.get("calibration_until")
+    activation = data.get("activation", "tanh" if data["version"] == 1 else None)
     params = data.get("parameters")
     if (
         not isinstance(columns, list) or len(columns) < 2
         or not all(isinstance(c, str) and c for c in columns) or len(set(columns)) != len(columns)
         or type(threshold) not in (int, float) or not _is_finite_number(threshold) or threshold < 0
-        or type(calibration_until) is not int or not isinstance(params, dict)
+        or type(calibration_until) is not int or activation not in ACTIVATIONS or not isinstance(params, dict)
+        or (data["version"] == 1 and activation != "tanh")
     ):
         raise ValueError("métadonnées invalides dans le modèle d'autoencodeur")
     validate_epoch_ms(calibration_until, "calibration_until")
 
     np = _numpy()
     try:
-        arrays = {f.name: np.asarray(params[f.name], dtype=float) for f in fields(Autoencoder)}
+        arrays = {name: np.asarray(params[name], dtype=float) for name in _MODEL_ARRAY_FIELDS}
     except (KeyError, TypeError, ValueError, OverflowError) as exc:
         raise ValueError("paramètres invalides dans le modèle d'autoencodeur") from exc
     width = len(columns)
@@ -209,7 +215,7 @@ def _load_model_with_metadata(path: str | pathlib.Path) -> tuple[NeuralDetector,
         or (arrays["scale"] <= 0).any()
     ):
         raise ValueError("paramètres invalides dans le modèle d'autoencodeur")
-    detector = NeuralDetector(tuple(columns), Autoencoder(**arrays), float(threshold), calibration_until)
+    detector = NeuralDetector(tuple(columns), Autoencoder(**arrays, activation=activation), float(threshold), calibration_until)
     training = data.get("training")
     return detector, training if isinstance(training, dict) else {}
 

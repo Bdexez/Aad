@@ -66,6 +66,8 @@ class NeuralDetectorTest(unittest.TestCase):
         np.testing.assert_array_equal(loaded.network.encoder, model.network.encoder)
 
         data = json.loads(self.model.read_text())
+        self.model.write_text(json.dumps({name: value for name, value in data.items() if name != "activation"}))
+        self.assertEqual(load_model(self.model).network.activation, "tanh")
         self.model.write_text(json.dumps({**data, "calibration_until": 1 << 63}))
         with self.assertRaisesRegex(ValueError, "calibration_until"):
             load_model(self.model)

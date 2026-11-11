@@ -15,6 +15,17 @@ class OptionalDependencyTest(unittest.TestCase):
 
 @unittest.skipUnless(find_spec("numpy"), "extra ml absent")
 class AutoencoderTest(unittest.TestCase):
+    def test_linear_bottleneck_recovers_a_single_standardized_sensor_direction(self):
+        import numpy as np
+
+        training = [[50 + 10 * x, 1400 + 500 * x, 80 + 20 * x] for x in np.linspace(-1, 1, 100)]
+        model = fit_autoencoder(training, hidden_size=1, activation="linear")
+        expected = [[51, 1450, 82]]
+        inconsistent = [[56, 1450, 82]]
+        self.assertEqual(model.activation, "linear")
+        np.testing.assert_allclose(model.residuals(expected), 0.0, atol=1e-12)
+        self.assertGreater(float(np.abs(model.residuals(inconsistent)).max()), 0.3)
+
     def test_learns_sensor_relationship_and_separates_unseen_anomalies(self):
         import numpy as np
 

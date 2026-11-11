@@ -142,6 +142,7 @@ aad autoencoder train --db data/metrics.db --normal-label normal \
   --train-until 1794300000000 --calibration-until 1794386400000 --output data/autoencoder.json
 aad autoencoder score --db data/metrics.db --model data/autoencoder.json \
   --eval-label airflow_blocked --export-scores data/autoencoder-scores.csv
+aad autoencoder inspect --model data/autoencoder.json
 ```
 
 Training learns sensor relationships from complete, normal-labelled readings before `--train-until`. Calibration sets the threshold at the 99th percentile of the reconstruction errors on subsequent normal-labelled readings. Scoring starts at `--calibration-until` by default. The JSON summary reports scoring coverage, and the CSV lists each score and the sensor with the largest standardized reconstruction error. Incomplete readings have blank scores.

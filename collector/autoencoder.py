@@ -168,6 +168,11 @@ def save_model(path: str | pathlib.Path, detector: NeuralDetector, training: dic
 
 
 def load_model(path: str | pathlib.Path) -> NeuralDetector:
+    detector, _ = _load_model_with_metadata(path)
+    return detector
+
+
+def _load_model_with_metadata(path: str | pathlib.Path) -> tuple[NeuralDetector, dict]:
     data = json.loads(pathlib.Path(path).read_text(encoding="utf-8"))
     if (
         not isinstance(data, dict) or data.get("kind") != "aad-autoencoder"
@@ -203,7 +208,9 @@ def load_model(path: str | pathlib.Path) -> NeuralDetector:
         or (arrays["scale"] <= 0).any()
     ):
         raise ValueError("paramètres invalides dans le modèle d'autoencodeur")
-    return NeuralDetector(tuple(columns), Autoencoder(**arrays), float(threshold), calibration_until)
+    detector = NeuralDetector(tuple(columns), Autoencoder(**arrays), float(threshold), calibration_until)
+    training = data.get("training")
+    return detector, training if isinstance(training, dict) else {}
 
 
 def score_detector(
@@ -304,6 +311,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     commands = parser.add_subparsers(dest="command", required=True)
     train = commands.add_parser("train", help="entraîner et calibrer sur des fenêtres normales distinctes")
     score = commands.add_parser("score", help="établir les scores et évaluer un modèle enregistré")
+    inspect = commands.add_parser("inspect", help="inspecter un modèle et ses métadonnées d'entraînement")
     for sub in (train, score):
         sub.add_argument("--db", default="data/metrics.db", help="base SQLite en lecture seule")
         boot = sub.add_mutually_exclusive_group()
@@ -327,11 +335,20 @@ def main(argv: Sequence[str] | None = None) -> None:
     score.add_argument("--until", type=int, help="fin exclusive en epoch ms")
     score.add_argument("--eval-label", help="label positif pour comparer scores et annotations")
     score.add_argument("--export-scores", help="nouveau fichier CSV, ou - pour stdout")
+    inspect.add_argument("--model", type=pathlib.Path, required=True, help="fichier modèle JSON")
 
     args = parser.parse_args(argv)
     try:
-        boot_id = resolve_boot_id(args.db, boot_id=args.boot_id, latest_boot=args.latest_boot)
-        if args.command == "train":
+        if args.command == "inspect":
+            detector, training = _load_model_with_metadata(args.model)
+            result = {
+                "model": str(args.model), "columns": list(detector.columns),
+                "hidden_size": int(detector.network.hidden_bias.size), "threshold": detector.threshold,
+                "calibration_until": detector.calibration_until, "training": training,
+            }
+            stream = sys.stdout
+        elif args.command == "train":
+            boot_id = resolve_boot_id(args.db, boot_id=args.boot_id, latest_boot=args.latest_boot)
             detector, training = train_detector(
                 args.db, columns=args.columns, normal_label=args.normal_label, boot_id=boot_id,
                 train_since=args.train_since, train_until=args.train_until, calibration_until=args.calibration_until,
@@ -342,6 +359,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             result = {"model": args.output, "threshold": detector.threshold, **training}
             stream = sys.stderr if args.output == "-" else sys.stdout
         else:
+            boot_id = resolve_boot_id(args.db, boot_id=args.boot_id, latest_boot=args.latest_boot)
             detector = load_model(args.model)
             with _output(args.export_scores) if args.export_scores is not None else nullcontext() as target:
                 result = score_detector(

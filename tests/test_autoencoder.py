@@ -85,6 +85,16 @@ class NeuralDetectorTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "calibration complètes"):
             self.train(train_until=800)
 
+    def test_round_trips_the_nonlinear_decoder_weights(self):
+        import numpy as np
+
+        model, training = self.train(decoder_width=5)
+        save_model(self.model, model, training)
+        self.assertEqual(json.loads(self.model.read_text())["version"], 3)
+        loaded = load_model(self.model)
+        values = [[50, 800, 80], [52, 980, 84]]
+        np.testing.assert_array_equal(model.network.residuals(values), loaded.network.residuals(values))
+
     def test_cli_trains_and_persists_the_linear_reference(self):
         with Storage(self.db, SCHEMA) as storage:
             storage.insert_samples([self.sample(900, 0.125, temp_shift=15)])

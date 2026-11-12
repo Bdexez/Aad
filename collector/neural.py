@@ -32,10 +32,16 @@ class Autoencoder:
     decoder: NDArray[np.float64]
     output_bias: NDArray[np.float64]
     activation: str = "tanh"
+    decoder_bias: NDArray[np.float64] | None = None
+    output_weights: NDArray[np.float64] | None = None
 
     def __post_init__(self) -> None:
         if self.activation not in ACTIVATIONS:
             raise ValueError("activation de l'autoencodeur inconnue")
+        if (self.decoder_bias is None) != (self.output_weights is None):
+            raise ValueError("paramètres incomplets pour le décodeur non linéaire")
+        if self.output_weights is not None and self.activation != "tanh":
+            raise ValueError("le décodeur non linéaire nécessite l'activation tanh")
 
     def residuals(self, values: ArrayLike) -> NDArray[np.float64]:
         """Retourne les erreurs de reconstruction en unités standardisées."""
@@ -48,7 +54,10 @@ class Autoencoder:
             hidden = scaled @ self.encoder + self.hidden_bias
             if self.activation == "tanh":
                 hidden = np.tanh(hidden)
-            return scaled - (hidden @ self.decoder + self.output_bias)
+            decoded = hidden @ self.decoder
+            if self.output_weights is not None:
+                decoded = np.tanh(decoded + self.decoder_bias) @ self.output_weights
+            return scaled - (decoded + self.output_bias)
 
 
 def fit_autoencoder(
@@ -59,6 +68,7 @@ def fit_autoencoder(
     seed: int = 0,
     learning_rate: float = 0.01,
     activation: str = "tanh",
+    decoder_width: int | None = None,
 ) -> Autoencoder:
     """Standardise les mesures d'entraînement et minimise leur erreur quadratique."""
     np = _numpy()
@@ -70,6 +80,8 @@ def fit_autoencoder(
         raise ValueError("--hidden-size doit être compris entre 1 et le nombre de métriques moins 1")
     if activation not in ACTIVATIONS:
         raise ValueError("activation de l'autoencodeur inconnue")
+    if decoder_width is not None and (activation != "tanh" or decoder_width < 1):
+        raise ValueError("--decoder-width nécessite une largeur positive et l'activation tanh")
     if activation == "linear" and hidden_size >= len(values):
         raise ValueError("la dimension du goulot linéaire doit être inférieure au nombre de mesures")
     if epochs < 1 or seed < 0 or learning_rate <= 0 or not math.isfinite(learning_rate):
@@ -83,20 +95,22 @@ def fit_autoencoder(
         if (scale == 0).any():
             raise ValueError("la dispersion de certaines métriques est trop petite pour être représentée")
         scaled = (values - center) / scale
-        hidden_bias = np.zeros(hidden_size)
-        output_bias = np.zeros(width)
         if activation == "linear":
             _, _, axes = np.linalg.svd(scaled, full_matrices=False)
             decoder = axes[:hidden_size].copy()
-            return Autoencoder(center, scale, decoder.T, hidden_bias, decoder, output_bias, activation)
+            return Autoencoder(center, scale, decoder.T, np.zeros(hidden_size), decoder, np.zeros(width), activation)
 
         rng = np.random.default_rng(seed)
-        limit = math.sqrt(6 / (width + hidden_size))
-        encoder = rng.uniform(-limit, limit, (width, hidden_size))
-        decoder = rng.uniform(-limit, limit, (hidden_size, width))
-        params = (encoder, hidden_bias, decoder, output_bias)
-        means = [np.zeros_like(param) for param in params]
-        variances = [np.zeros_like(param) for param in params]
+        sizes = [width, hidden_size]
+        if decoder_width is not None:
+            sizes.append(decoder_width)
+        sizes.append(width)
+        layers = []
+        for fan_in, fan_out in zip(sizes, sizes[1:]):
+            limit = math.sqrt(6 / (fan_in + fan_out))
+            layers.append((rng.uniform(-limit, limit, (fan_in, fan_out)), np.zeros(fan_out)))
+        means = [tuple(np.zeros_like(param) for param in layer) for layer in layers]
+        variances = [tuple(np.zeros_like(param) for param in layer) for layer in layers]
         beta1, beta2 = 0.9, 0.999
         step = 0
         batch_size = 128
@@ -104,22 +118,33 @@ def fit_autoencoder(
             indices = rng.permutation(len(scaled))
             for start in range(0, len(indices), batch_size):
                 batch = scaled[indices[start:start + batch_size]]
-                hidden = np.tanh(batch @ encoder + hidden_bias)
-                output_gradient = (2 / batch.size) * (hidden @ decoder + output_bias - batch)
-                hidden_gradient = (output_gradient @ decoder.T) * (1 - hidden * hidden)
-                gradients = (
-                    batch.T @ hidden_gradient, hidden_gradient.sum(axis=0),
-                    hidden.T @ output_gradient, output_gradient.sum(axis=0),
-                )
+                activations = [batch]
+                for weights, biases in layers[:-1]:
+                    activations.append(np.tanh(activations[-1] @ weights + biases))
+                weights, biases = layers[-1]
+                gradient = (2 / batch.size) * (activations[-1] @ weights + biases - batch)
+
                 # Adam avec correction du biais des moments aux premiers pas.
                 step += 1
-                for param, mean, variance, grad in zip(params, means, variances, gradients):
-                    mean *= beta1
-                    mean += (1 - beta1) * grad
-                    variance *= beta2
-                    variance += (1 - beta2) * grad * grad
-                    param -= learning_rate * (mean / (1 - beta1 ** step)) / (
-                        np.sqrt(variance / (1 - beta2 ** step)) + 1e-8
-                    )
+                first_correction = 1 - beta1 ** step
+                second_correction = 1 - beta2 ** step
+                for index in range(len(layers) - 1, -1, -1):
+                    inputs = activations[index]
+                    grads = (inputs.T @ gradient, gradient.sum(axis=0))
+                    if index:
+                        gradient = (gradient @ layers[index][0].T) * (1 - inputs * inputs)
+                    for param, mean, variance, grad in zip(layers[index], means[index], variances[index], grads):
+                        mean *= beta1
+                        mean += (1 - beta1) * grad
+                        variance *= beta2
+                        variance += (1 - beta2) * grad * grad
+                        param -= learning_rate * (mean / first_correction) / (np.sqrt(variance / second_correction) + 1e-8)
 
-    return Autoencoder(center, scale, encoder, hidden_bias, decoder, output_bias)
+    encoder, hidden_bias = layers[0]
+    decoder, second_bias = layers[1]
+    final_weights, output_bias = layers[-1]
+    return Autoencoder(
+        center, scale, encoder, hidden_bias, decoder, output_bias,
+        decoder_bias=second_bias if decoder_width is not None else None,
+        output_weights=final_weights if decoder_width is not None else None,
+    )

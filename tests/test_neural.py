@@ -15,6 +15,25 @@ class OptionalDependencyTest(unittest.TestCase):
 
 @unittest.skipUnless(find_spec("numpy"), "extra ml absent")
 class AutoencoderTest(unittest.TestCase):
+    def test_nonlinear_decoder_reconstructs_a_curved_normal_relationship(self):
+        import numpy as np
+
+        def sensors(load):
+            return np.column_stack((52 + 12 * load, 120 + 40 * load**2, 1300 + 500 * load + 90 * load**3))
+
+        train = sensors(np.linspace(-1, 1, 768))
+        clean = sensors(np.linspace(-0.88, 0.88, 111))
+        faulty = clean.copy()
+        faulty[:, 1] += 10
+        linear = fit_autoencoder(train, hidden_size=1, activation="linear")
+        model = fit_autoencoder(train, hidden_size=1, decoder_width=8, seed=3)
+
+        def score(fitted, rows):
+            return np.sqrt((fitted.residuals(rows) ** 2).mean(axis=1))
+
+        self.assertLess(float(np.median(score(model, clean))), float(np.median(score(linear, clean))) * 0.25)
+        self.assertGreater(float(score(model, faulty).min()), float(score(model, clean).max()))
+
     def test_linear_bottleneck_recovers_a_single_standardized_sensor_direction(self):
         import numpy as np
 

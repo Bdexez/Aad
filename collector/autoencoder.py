@@ -25,6 +25,7 @@ from .storage import quote_identifier
 
 
 _MODEL_ARRAY_FIELDS = ("center", "scale", "encoder", "hidden_bias", "decoder", "output_bias")
+_DECODER_ARRAY_FIELDS = ("decoder_bias", "output_weights")
 
 
 @dataclass(frozen=True)
@@ -96,6 +97,7 @@ def train_detector(
     sample_limit: int = 10_000,
     seed: int = 0,
     activation: str = "tanh",
+    decoder_width: int | None = None,
 ) -> tuple[NeuralDetector, dict]:
     """Apprend sur des mesures normales et calibre le seuil sur une fenêtre ultérieure."""
     validate_time_range(train_since, train_until)
@@ -131,7 +133,10 @@ def train_detector(
 
     train_values = np.asarray(training, dtype=float)
     calibration_values = np.asarray(calibration, dtype=float)
-    network = fit_autoencoder(train_values, hidden_size=hidden_size, epochs=epochs, seed=seed, activation=activation)
+    network = fit_autoencoder(
+        train_values, hidden_size=hidden_size, epochs=epochs, seed=seed, activation=activation,
+        decoder_width=decoder_width,
+    )
     training_scores = _root_mean_square(network.residuals(train_values))
     calibration_scores = np.sort(_root_mean_square(network.residuals(calibration_values)))
     threshold = float(calibration_scores[math.ceil(quantile * len(calibration_scores)) - 1])
@@ -153,6 +158,7 @@ def train_detector(
         },
         "hidden_size": hidden_size,
         "activation": activation,
+        "decoder_width": decoder_width,
         "quantile": quantile,
         "epochs": epochs if activation == "tanh" else None,
         "seed": seed,
@@ -160,15 +166,20 @@ def train_detector(
 
 
 def save_model(path: str | pathlib.Path, detector: NeuralDetector, training: dict) -> None:
+    fields = _MODEL_ARRAY_FIELDS
+    version = 1 if detector.network.activation == "tanh" else 2
+    if detector.network.output_weights is not None:
+        fields += _DECODER_ARRAY_FIELDS
+        version = 3
     payload = {
         "kind": "aad-autoencoder",
-        "version": 1 if detector.network.activation == "tanh" else 2,
+        "version": version,
         "columns": detector.columns,
         "threshold": detector.threshold,
         "calibration_until": detector.calibration_until,
         "activation": detector.network.activation,
         "training": training,
-        "parameters": {name: getattr(detector.network, name).tolist() for name in _MODEL_ARRAY_FIELDS},
+        "parameters": {name: getattr(detector.network, name).tolist() for name in fields},
     }
     with _output(str(pathlib.Path(path))) as stream:
         json.dump(payload, stream, ensure_ascii=False, allow_nan=False, indent=2)
@@ -184,37 +195,42 @@ def _load_model_with_metadata(path: str | pathlib.Path) -> tuple[NeuralDetector,
     data = _read_model_json(path)
     if (
         not isinstance(data, dict) or data.get("kind") != "aad-autoencoder"
-        or type(data.get("version")) is not int or data["version"] not in (1, 2)
+        or type(data.get("version")) is not int or data["version"] not in (1, 2, 3)
     ):
         raise ValueError("modèle d'autoencodeur invalide ou version non supportée")
     columns = data.get("columns")
     threshold = data.get("threshold")
     calibration_until = data.get("calibration_until")
-    activation = data.get("activation", "tanh" if data["version"] == 1 else None)
+    version = data["version"]
+    activation = data.get("activation", "tanh" if version == 1 else None)
+    expected_activation = "linear" if version == 2 else "tanh"
     params = data.get("parameters")
     if (
         not isinstance(columns, list) or len(columns) < 2
         or not all(isinstance(c, str) and c for c in columns) or len(set(columns)) != len(columns)
         or type(threshold) not in (int, float) or not _is_finite_number(threshold) or threshold < 0
-        or type(calibration_until) is not int or activation not in ACTIVATIONS or not isinstance(params, dict)
-        or (data["version"] == 1 and activation != "tanh")
+        or type(calibration_until) is not int or activation != expected_activation or not isinstance(params, dict)
     ):
         raise ValueError("métadonnées invalides dans le modèle d'autoencodeur")
     validate_epoch_ms(calibration_until, "calibration_until")
 
     np = _numpy()
+    fields = _MODEL_ARRAY_FIELDS + _DECODER_ARRAY_FIELDS if version == 3 else _MODEL_ARRAY_FIELDS
     try:
-        arrays = {name: np.asarray(params[name], dtype=float) for name in _MODEL_ARRAY_FIELDS}
+        arrays = {name: np.asarray(params[name], dtype=float) for name in fields}
     except (KeyError, TypeError, ValueError, OverflowError) as exc:
         raise ValueError("paramètres invalides dans le modèle d'autoencodeur") from exc
     width = len(columns)
     hidden = arrays["hidden_bias"].size
+    decoder_width = arrays["decoder_bias"].size if version == 3 else width
     shapes = {
-        "center": (width,), "scale": (width,), "encoder": (width, hidden),
-        "hidden_bias": (hidden,), "decoder": (hidden, width), "output_bias": (width,),
+        "center": (width,), "scale": (width,), "encoder": (width, hidden), "hidden_bias": (hidden,),
+        "decoder": (hidden, decoder_width), "output_bias": (width,),
+        "decoder_bias": (decoder_width,), "output_weights": (decoder_width, width),
     }
     if (
         not 1 <= hidden < width
+        or decoder_width < 1
         or any(array.shape != shapes[name] or not np.isfinite(array).all() for name, array in arrays.items())
         or (arrays["scale"] <= 0).any()
     ):

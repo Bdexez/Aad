@@ -43,6 +43,10 @@ class Autoencoder:
         if self.output_weights is not None and self.activation != "tanh":
             raise ValueError("le décodeur non linéaire nécessite l'activation tanh")
 
+    @property
+    def decoder_width(self) -> int | None:
+        return None if self.decoder_bias is None else len(self.decoder_bias)
+
     def residuals(self, values: ArrayLike) -> NDArray[np.float64]:
         """Retourne les erreurs de reconstruction en unités standardisées."""
         np = _numpy()

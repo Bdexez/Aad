@@ -92,8 +92,21 @@ class NeuralDetectorTest(unittest.TestCase):
         save_model(self.model, model, training)
         self.assertEqual(json.loads(self.model.read_text())["version"], 3)
         loaded = load_model(self.model)
+        self.assertEqual(loaded.network.decoder_width, 5)
         values = [[50, 800, 80], [52, 980, 84]]
         np.testing.assert_array_equal(model.network.residuals(values), loaded.network.residuals(values))
+
+    def test_cli_inspects_the_nonlinear_decoder_width(self):
+        with redirect_stdout(io.StringIO()) as out:
+            main([
+                "autoencoder", "train", "--db", str(self.db), "--columns", *self.columns,
+                "--train-until", "600", "--calibration-until", "900", "--output", str(self.model),
+                "--decoder-width", "5",
+            ])
+        self.assertEqual(json.loads(out.getvalue())["decoder_width"], 5)
+        with redirect_stdout(io.StringIO()) as out:
+            main(["autoencoder", "inspect", "--model", str(self.model)])
+        self.assertEqual(json.loads(out.getvalue())["decoder_width"], 5)
 
     def test_cli_trains_and_persists_the_linear_reference(self):
         with Storage(self.db, SCHEMA) as storage:

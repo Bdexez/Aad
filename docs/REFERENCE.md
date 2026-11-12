@@ -369,6 +369,9 @@ The score is the root mean square reconstruction error. A score strictly
 above the calibration threshold is marked anomalous.
 `--activation linear` fits a principal-component projection with the same
 bottleneck width, normalization, calibration and scoring protocol.
+With `--activation tanh`, `--decoder-width N` adds a hidden `tanh` layer of
+width N to the decoder. This lets the reconstructed sensor vectors follow
+curved relationships in the standardized feature space.
 
 `train` uses complete rows carrying `--normal-label` in two disjoint windows.
 The training window ends at `--train-until`. The calibration window starts

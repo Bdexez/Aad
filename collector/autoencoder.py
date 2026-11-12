@@ -314,6 +314,7 @@ def score_detector(
     result = {
         "columns": list(detector.columns),
         "activation": detector.network.activation,
+        "decoder_width": detector.network.decoder_width,
         "threshold": detector.threshold,
         "target": {"boot_id": boot_id, "since": since, "until": until},
         "samples": total,
@@ -354,6 +355,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     train.add_argument("--hidden-size", type=int, help="largeur du goulot (défaut : moitié du nombre de métriques)")
     train.add_argument("--activation", choices=ACTIVATIONS, default="tanh",
                        help="goulot neuronal tanh ou référence linéaire par ACP (défaut : tanh)")
+    train.add_argument("--decoder-width", type=int, help="ajouter une couche tanh de cette largeur au décodeur")
     train.add_argument("--epochs", type=int, help=f"nombre d'époques tanh (défaut : {DEFAULT_EPOCHS})")
     train.add_argument("--quantile", type=float, default=0.99, help="quantile de calibration (défaut : 0.99)")
     train.add_argument("--sample-limit", type=int, default=10_000, help="mesures conservées par fenêtre (défaut : 10000)")
@@ -375,12 +377,15 @@ def main(argv: Sequence[str] | None = None) -> None:
                 "model": str(args.model), "columns": list(detector.columns),
                 "hidden_size": int(detector.network.hidden_bias.size), "threshold": detector.threshold,
                 "activation": detector.network.activation,
+                "decoder_width": detector.network.decoder_width,
                 "calibration_until": detector.calibration_until, "training": training,
             }
             stream = sys.stdout
         elif args.command == "train":
             if args.epochs is not None and args.activation == "linear":
                 train.error("--epochs s'applique à --activation tanh")
+            if args.decoder_width is not None and (args.activation != "tanh" or args.decoder_width < 1):
+                train.error("--decoder-width nécessite une largeur positive et l'activation tanh")
             boot_id = resolve_boot_id(args.db, boot_id=args.boot_id, latest_boot=args.latest_boot)
             detector, training = train_detector(
                 args.db, columns=args.columns, normal_label=args.normal_label, boot_id=boot_id,
@@ -388,6 +393,7 @@ def main(argv: Sequence[str] | None = None) -> None:
                 hidden_size=args.hidden_size, epochs=DEFAULT_EPOCHS if args.epochs is None else args.epochs,
                 quantile=args.quantile,
                 sample_limit=args.sample_limit, seed=args.seed, activation=args.activation,
+                decoder_width=args.decoder_width,
             )
             save_model(args.output, detector, training)
             result = {"model": args.output, "threshold": detector.threshold, **training}

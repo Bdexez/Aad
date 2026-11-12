@@ -17,7 +17,10 @@ import sys
 from typing import TextIO
 
 from .analysis_core import _is_finite_number, _numeric_metrics
-from .database import has_label_boot_id, read_snapshot, resolve_boot_id, sample_filter_sql, validate_epoch_ms, validate_time_range
+from .database import (
+    SnapshotSource, has_label_boot_id, read_snapshot, resolve_boot_id, sample_filter_sql,
+    validate_epoch_ms, validate_time_range,
+)
 from .detector import _f1_metrics, _label_exists_clause, _read_model_json, _roc_pr_auc, _scoped_where, _select_columns
 from .export import _output
 from .neural import ACTIVATIONS, DEFAULT_EPOCHS, Autoencoder, _numpy, fit_autoencoder
@@ -241,7 +244,7 @@ def _load_model_with_metadata(path: str | pathlib.Path) -> tuple[NeuralDetector,
 
 
 def score_detector(
-    db: str | pathlib.Path,
+    db: SnapshotSource,
     detector: NeuralDetector,
     *,
     boot_id: str | None = None,
@@ -335,13 +338,46 @@ def score_detector(
     return result
 
 
+def compare_models(
+    db: SnapshotSource,
+    models: Sequence[str | pathlib.Path],
+    *,
+    eval_label: str,
+    boot_id: str | None = None,
+    since: int | None = None,
+    until: int | None = None,
+) -> dict:
+    """Évalue plusieurs modèles sur la même fenêtre et le même snapshot."""
+    if len(models) < 2:
+        raise ValueError("fournissez au moins deux modèles à comparer")
+    eval_label = eval_label.strip()
+    if not eval_label:
+        raise ValueError("--eval-label ne peut pas être vide")
+    loaded = [(str(path), load_model(path)) for path in models]
+    if since is None:
+        since = max(detector.calibration_until for _, detector in loaded)
+    validate_time_range(since, until)
+
+    runs = []
+    with read_snapshot(db) as conn:
+        for path, detector in loaded:
+            run = score_detector(conn, detector, boot_id=boot_id, since=since, until=until, eval_label=eval_label)
+            runs.append({"model": path, **run})
+    return {
+        "target": {"boot_id": boot_id, "since": since, "until": until},
+        "eval_label": eval_label,
+        "runs": runs,
+    }
+
+
 def main(argv: Sequence[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description="Modèle neuronal de reconstruction des mesures AAD")
     commands = parser.add_subparsers(dest="command", required=True)
     train = commands.add_parser("train", help="entraîner et calibrer sur des fenêtres normales distinctes")
     score = commands.add_parser("score", help="établir les scores et évaluer un modèle enregistré")
     inspect = commands.add_parser("inspect", help="inspecter un modèle et ses métadonnées d'entraînement")
-    for sub in (train, score):
+    compare = commands.add_parser("compare", help="évaluer plusieurs modèles sur le même snapshot")
+    for sub in (train, score, compare):
         sub.add_argument("--db", default="data/metrics.db", help="base SQLite en lecture seule")
         boot = sub.add_mutually_exclusive_group()
         boot.add_argument("--boot", dest="boot_id", help="limiter à un boot_id")
@@ -363,14 +399,20 @@ def main(argv: Sequence[str] | None = None) -> None:
     train.add_argument("--output", required=True, help="nouveau fichier modèle JSON, ou - pour stdout")
 
     score.add_argument("--model", type=pathlib.Path, required=True, help="fichier modèle JSON")
-    score.add_argument("--since", type=int, help="début inclusif en epoch ms (défaut : fin de calibration)")
-    score.add_argument("--until", type=int, help="fin exclusive en epoch ms")
-    score.add_argument("--eval-label", help="label positif pour comparer scores et annotations")
+    for sub in (score, compare):
+        sub.add_argument("--since", type=int, help="début inclusif en epoch ms (défaut : dernière fin de calibration)")
+        sub.add_argument("--until", type=int, help="fin exclusive en epoch ms")
+        sub.add_argument("--eval-label", required=sub is compare, help="label positif comparé aux scores")
     score.add_argument("--export-scores", help="nouveau fichier CSV, ou - pour stdout")
     inspect.add_argument("--model", type=pathlib.Path, required=True, help="fichier modèle JSON")
+    compare.add_argument("--models", nargs="+", type=pathlib.Path, required=True, help="fichiers modèles JSON à comparer")
 
     args = parser.parse_args(argv)
     try:
+        boot_id = (
+            None if args.command == "inspect"
+            else resolve_boot_id(args.db, boot_id=args.boot_id, latest_boot=args.latest_boot)
+        )
         if args.command == "inspect":
             detector, training = _load_model_with_metadata(args.model)
             result = {
@@ -386,7 +428,6 @@ def main(argv: Sequence[str] | None = None) -> None:
                 train.error("--epochs s'applique à --activation tanh")
             if args.decoder_width is not None and (args.activation != "tanh" or args.decoder_width < 1):
                 train.error("--decoder-width nécessite une largeur positive et l'activation tanh")
-            boot_id = resolve_boot_id(args.db, boot_id=args.boot_id, latest_boot=args.latest_boot)
             detector, training = train_detector(
                 args.db, columns=args.columns, normal_label=args.normal_label, boot_id=boot_id,
                 train_since=args.train_since, train_until=args.train_until, calibration_until=args.calibration_until,
@@ -398,8 +439,12 @@ def main(argv: Sequence[str] | None = None) -> None:
             save_model(args.output, detector, training)
             result = {"model": args.output, "threshold": detector.threshold, **training}
             stream = sys.stderr if args.output == "-" else sys.stdout
+        elif args.command == "compare":
+            result = compare_models(
+                args.db, args.models, eval_label=args.eval_label, boot_id=boot_id, since=args.since, until=args.until,
+            )
+            stream = sys.stdout
         else:
-            boot_id = resolve_boot_id(args.db, boot_id=args.boot_id, latest_boot=args.latest_boot)
             detector = load_model(args.model)
             with _output(args.export_scores) if args.export_scores is not None else nullcontext() as target:
                 result = score_detector(

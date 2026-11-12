@@ -6,7 +6,9 @@ import json
 import pathlib
 import tempfile
 import unittest
+from unittest.mock import patch
 
+from collector import autoencoder as autoencoder_module
 from collector.__main__ import main
 from collector.autoencoder import load_model, save_model, score_detector, train_detector
 from collector.main import SCHEMA
@@ -104,6 +106,37 @@ class NeuralDetectorTest(unittest.TestCase):
                 "--decoder-width", "5",
             ])
         self.assertEqual(json.loads(out.getvalue())["decoder_width"], 5)
+
+    def test_compare_uses_one_snapshot_and_starts_after_both_calibrations(self):
+        linear, linear_metadata = self.train(activation="linear")
+        neural, neural_metadata = self.train(calibration_until=910, decoder_width=5)
+        pca_path = self.model.with_name("pca.json")
+        save_model(pca_path, linear, linear_metadata)
+        save_model(self.model, neural, neural_metadata)
+        with Storage(self.db, SCHEMA) as active:
+            active.insert_samples([
+                self.sample(900, 0.125, temp_shift=15), self.sample(915, 0.125, temp_shift=15), self.sample(920, 0.0),
+            ])
+            active.end_label(916, active.start_label(915, "cooling_failure"))
+            mutated = False
+
+            def write_after_scoring(db, detector, **options):
+                nonlocal mutated
+                result = score_detector(db, detector, **options)
+                if not mutated:
+                    active.insert_samples([self.sample(925, 0.0)])
+                    mutated = True
+                return result
+
+            with patch.object(autoencoder_module, "score_detector", write_after_scoring), redirect_stdout(io.StringIO()) as out:
+                main([
+                    "autoencoder", "compare", "--db", str(self.db), "--models", str(pca_path), str(self.model),
+                    "--eval-label", "cooling_failure",
+                ])
+        self.assertTrue(mutated)
+        result = json.loads(out.getvalue())
+        self.assertEqual(result["target"]["since"], 910)
+        self.assertEqual([run["samples"] for run in result["runs"]], [2, 2])
         with redirect_stdout(io.StringIO()) as out:
             main(["autoencoder", "inspect", "--model", str(self.model)])
         self.assertEqual(json.loads(out.getvalue())["decoder_width"], 5)

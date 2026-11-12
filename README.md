@@ -151,6 +151,12 @@ For a comparison with the statistical detector, use the same test window, sensor
 
 Train with `--activation linear` for a PCA reconstruction reference. Use `--decoder-width 8` to add a nonlinear reconstruction layer to the `tanh` model. Compare them on the same sensors, normal windows and calibration quantile.
 
+```bash
+aad autoencoder compare --db data/metrics.db --models data/pca.json data/autoencoder.json --eval-label airflow_blocked
+```
+
+The comparison uses a single SQLite snapshot and starts at the latest calibration cutoff by default.
+
 ## Feature engineering export
 
 Export ML-ready CSV/JSONL with per-boot streaming deltas, rates per second (`dX/dt`), rolling mean/std and decoded NVML throttle flags:

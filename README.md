@@ -149,6 +149,8 @@ Training learns sensor relationships from complete, normal-labelled readings bef
 
 For a comparison with the statistical detector, use the same test window, sensors and annotation. Check scoring coverage alongside F1 and precision-recall AUC. The autoencoder currently has synthetic validation, so detection quality on real campaigns remains to be measured.
 
+Train with `--activation linear` for a PCA reconstruction reference. Use the same sensors, normal windows and calibration quantile to compare it with the `tanh` model.
+
 ## Feature engineering export
 
 Export ML-ready CSV/JSONL with per-boot streaming deltas, rates per second (`dX/dt`), rolling mean/std and decoded NVML throttle flags:

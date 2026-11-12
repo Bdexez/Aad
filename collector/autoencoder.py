@@ -20,7 +20,7 @@ from .analysis_core import _is_finite_number, _numeric_metrics
 from .database import has_label_boot_id, read_snapshot, resolve_boot_id, sample_filter_sql, validate_epoch_ms, validate_time_range
 from .detector import _f1_metrics, _label_exists_clause, _read_model_json, _roc_pr_auc, _scoped_where, _select_columns
 from .export import _output
-from .neural import ACTIVATIONS, Autoencoder, _numpy, fit_autoencoder
+from .neural import ACTIVATIONS, DEFAULT_EPOCHS, Autoencoder, _numpy, fit_autoencoder
 from .storage import quote_identifier
 
 
@@ -91,10 +91,11 @@ def train_detector(
     train_since: int | None = None,
     boot_id: str | None = None,
     hidden_size: int | None = None,
-    epochs: int = 80,
+    epochs: int = DEFAULT_EPOCHS,
     quantile: float = 0.99,
     sample_limit: int = 10_000,
     seed: int = 0,
+    activation: str = "tanh",
 ) -> tuple[NeuralDetector, dict]:
     """Apprend sur des mesures normales et calibre le seuil sur une fenêtre ultérieure."""
     validate_time_range(train_since, train_until)
@@ -102,6 +103,8 @@ def train_detector(
     normal_label = normal_label.strip()
     if not normal_label or not 0 < quantile < 1 or sample_limit < 2 or epochs < 1 or seed < 0:
         raise ValueError("label, quantile, limite de mesures, nombre d'époques ou graine invalide")
+    if activation not in ACTIVATIONS:
+        raise ValueError("activation de l'autoencodeur inconnue")
     if len(columns) < 2:
         raise ValueError("choisissez au moins deux métriques numériques pour l'autoencodeur")
     if hidden_size is None:
@@ -128,7 +131,7 @@ def train_detector(
 
     train_values = np.asarray(training, dtype=float)
     calibration_values = np.asarray(calibration, dtype=float)
-    network = fit_autoencoder(train_values, hidden_size=hidden_size, epochs=epochs, seed=seed)
+    network = fit_autoencoder(train_values, hidden_size=hidden_size, epochs=epochs, seed=seed, activation=activation)
     training_scores = _root_mean_square(network.residuals(train_values))
     calibration_scores = np.sort(_root_mean_square(network.residuals(calibration_values)))
     threshold = float(calibration_scores[math.ceil(quantile * len(calibration_scores)) - 1])
@@ -149,8 +152,9 @@ def train_detector(
             "calibration": sha256(calibration_values.astype("<f8", copy=False).tobytes()).hexdigest(),
         },
         "hidden_size": hidden_size,
+        "activation": activation,
         "quantile": quantile,
-        "epochs": epochs,
+        "epochs": epochs if activation == "tanh" else None,
         "seed": seed,
     }
 
@@ -293,6 +297,7 @@ def score_detector(
     unscored = total - complete
     result = {
         "columns": list(detector.columns),
+        "activation": detector.network.activation,
         "threshold": detector.threshold,
         "target": {"boot_id": boot_id, "since": since, "until": until},
         "samples": total,
@@ -331,7 +336,9 @@ def main(argv: Sequence[str] | None = None) -> None:
     train.add_argument("--train-until", type=int, required=True, help="début inclusif de la calibration en epoch ms")
     train.add_argument("--calibration-until", type=int, required=True, help="fin exclusive de la calibration en epoch ms")
     train.add_argument("--hidden-size", type=int, help="largeur du goulot (défaut : moitié du nombre de métriques)")
-    train.add_argument("--epochs", type=int, default=80, help="nombre d'époques (défaut : 80)")
+    train.add_argument("--activation", choices=ACTIVATIONS, default="tanh",
+                       help="goulot neuronal tanh ou référence linéaire par ACP (défaut : tanh)")
+    train.add_argument("--epochs", type=int, help=f"nombre d'époques tanh (défaut : {DEFAULT_EPOCHS})")
     train.add_argument("--quantile", type=float, default=0.99, help="quantile de calibration (défaut : 0.99)")
     train.add_argument("--sample-limit", type=int, default=10_000, help="mesures conservées par fenêtre (défaut : 10000)")
     train.add_argument("--seed", type=int, default=0, help="graine pour l'échantillonnage et l'entraînement")
@@ -351,16 +358,20 @@ def main(argv: Sequence[str] | None = None) -> None:
             result = {
                 "model": str(args.model), "columns": list(detector.columns),
                 "hidden_size": int(detector.network.hidden_bias.size), "threshold": detector.threshold,
+                "activation": detector.network.activation,
                 "calibration_until": detector.calibration_until, "training": training,
             }
             stream = sys.stdout
         elif args.command == "train":
+            if args.epochs is not None and args.activation == "linear":
+                train.error("--epochs s'applique à --activation tanh")
             boot_id = resolve_boot_id(args.db, boot_id=args.boot_id, latest_boot=args.latest_boot)
             detector, training = train_detector(
                 args.db, columns=args.columns, normal_label=args.normal_label, boot_id=boot_id,
                 train_since=args.train_since, train_until=args.train_until, calibration_until=args.calibration_until,
-                hidden_size=args.hidden_size, epochs=args.epochs, quantile=args.quantile,
-                sample_limit=args.sample_limit, seed=args.seed,
+                hidden_size=args.hidden_size, epochs=DEFAULT_EPOCHS if args.epochs is None else args.epochs,
+                quantile=args.quantile,
+                sample_limit=args.sample_limit, seed=args.seed, activation=args.activation,
             )
             save_model(args.output, detector, training)
             result = {"model": args.output, "threshold": detector.threshold, **training}

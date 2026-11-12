@@ -8,7 +8,7 @@ import tempfile
 import unittest
 
 from collector.__main__ import main
-from collector.autoencoder import load_model, save_model, train_detector
+from collector.autoencoder import load_model, save_model, score_detector, train_detector
 from collector.main import SCHEMA
 from collector.storage import Storage
 
@@ -84,6 +84,24 @@ class NeuralDetectorTest(unittest.TestCase):
             self.train(calibration_until=600)
         with self.assertRaisesRegex(ValueError, "calibration complètes"):
             self.train(train_until=800)
+
+    def test_cli_trains_and_persists_the_linear_reference(self):
+        with Storage(self.db, SCHEMA) as storage:
+            storage.insert_samples([self.sample(900, 0.125, temp_shift=15)])
+            storage.end_label(901, storage.start_label(900, "cooling_failure"))
+        with redirect_stdout(io.StringIO()) as out:
+            main([
+                "autoencoder", "train", "--db", str(self.db), "--columns", *self.columns,
+                "--train-until", "600", "--calibration-until", "900", "--output", str(self.model),
+                "--activation", "linear",
+            ])
+        trained = json.loads(out.getvalue())
+        self.assertEqual(trained["activation"], "linear")
+        self.assertIsNone(trained["epochs"])
+        self.assertEqual(json.loads(self.model.read_text())["version"], 2)
+        saved = load_model(self.model)
+        scored = score_detector(self.db, saved, eval_label="cooling_failure")
+        self.assertEqual((scored["activation"], scored["evaluation"]["tp"]), ("linear", 1))
 
     def test_cli_scores_held_out_data_and_reports_incomplete_positive_samples(self):
         with Storage(self.db, SCHEMA) as storage:

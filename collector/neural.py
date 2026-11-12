@@ -12,6 +12,7 @@ if TYPE_CHECKING:
 
 
 ACTIVATIONS = ("tanh", "linear")
+DEFAULT_EPOCHS = 80
 
 
 def _numpy():
@@ -54,7 +55,7 @@ def fit_autoencoder(
     values: ArrayLike,
     *,
     hidden_size: int,
-    epochs: int = 80,
+    epochs: int = DEFAULT_EPOCHS,
     seed: int = 0,
     learning_rate: float = 0.01,
     activation: str = "tanh",

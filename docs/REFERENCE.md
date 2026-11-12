@@ -367,6 +367,8 @@ standardizes each selected metric using training data and reconstructs the
 standardized vector through a dense `tanh` bottleneck and linear output.
 The score is the root mean square reconstruction error. A score strictly
 above the calibration threshold is marked anomalous.
+`--activation linear` fits a principal-component projection with the same
+bottleneck width, normalization, calibration and scoring protocol.
 
 `train` uses complete rows carrying `--normal-label` in two disjoint windows.
 The training window ends at `--train-until`. The calibration window starts

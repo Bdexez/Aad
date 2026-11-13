@@ -135,6 +135,24 @@ class BaselineDetectorTest(unittest.TestCase):
         )["evaluation"]
         self.assertEqual((metrics["tp"], metrics["fp"], metrics["gt_windows"]), (0, 1, 0))
 
+    def test_explicit_negative_label_excludes_unknown_and_conflicting_episodes(self):
+        self.seed_experiment()
+        self.storage.insert_samples([
+            {"ts": 20000 + i * 1000, "boot_id": "a", "temp_c": value}
+            for i, value in enumerate([85.0, 50.0, 85.0, 50.0, 85.0])
+        ])
+        for start, label in [(20000, "fault"), (21000, "confirmed_normal"),
+                             (24000, "fault"), (24000, "confirmed_normal")]:
+            self.storage.end_label(start + 1000, self.storage.start_label(start, label))
+        evaluation = detect_anomalies(
+            self.db, baseline_label="normal", since=20000, columns=["temp_c"], min_samples=1,
+            eval_label="fault", negative_label="confirmed_normal",
+        )["evaluation"]
+        self.assertEqual((evaluation["tp"], evaluation["fp"], evaluation["fn"], evaluation["tn"]), (1, 0, 0, 1))
+        self.assertEqual((evaluation["unlabelled_samples"], evaluation["conflicting_samples"]), (2, 1))
+        self.assertEqual((evaluation["detected_episodes"], evaluation["evaluated_episodes"], evaluation["gt_windows"]), (3, 1, 1))
+        self.assertEqual(evaluation["episode_f1"], 1.0)
+
     def test_f1_is_zero_for_missed_anomalies_and_undefined_without_positives(self):
         self.seed_experiment()
         result = detect_anomalies(

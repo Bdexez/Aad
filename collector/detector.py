@@ -427,6 +427,7 @@ def detect_anomalies(
     until: int | None = None,
     target_label: str | None = None,
     eval_label: str | None = None,
+    negative_label: str | None = None,
     columns: Sequence[str] | None = None,
     exclude_columns: Sequence[str] | None = None,
     control_for: str | None = None,
@@ -471,7 +472,7 @@ def detect_anomalies(
     validate_time_range(since, until)
     baseline_label = _normalize_label(baseline_label, "--baseline-label")
     target_label = _normalize_label(target_label, "--target-label")
-    eval_label = _normalize_label(eval_label, "--eval-label")
+    eval_label, negative_label = _evaluation_labels(eval_label, negative_label)
 
     with read_snapshot(db) as conn:
         scoped_labels = has_label_boot_id(conn)
@@ -541,6 +542,10 @@ def detect_anomalies(
             clause, e_params = _label_exists_clause(eval_label, boot_scoped=scoped_labels)
             eval_select = f", ({clause}) AS is_eval_positive"
             query_params.extend(e_params)
+        if negative_label is not None:
+            clause, e_params = _label_exists_clause(negative_label, boot_scoped=scoped_labels)
+            eval_select += f", ({clause}) AS is_eval_negative"
+            query_params.extend(e_params)
         query_params.extend(target_params)
         sample_select = ""
         if export_scores is not None or eval_label is not None:
@@ -554,7 +559,8 @@ def detect_anomalies(
         )
 
         episodes: list[dict] = []
-        total_samples = scored_samples = unscored_positives = 0
+        total_samples = scored_samples = unscored_positives = unscored_negatives = 0
+        unlabelled = conflicting = evaluated_episodes = 0
         anomalous_samples = 0
         # Pour l'évaluation : on attend la fin de chaque run pour savoir s'il atteint min_samples.
         tp = fp = fn = tn = 0
@@ -568,19 +574,21 @@ def detect_anomalies(
         run_peak = 0.0
         run_rms_sum = 0.0
         run_eval_pos = 0
+        run_eval_neg = 0
         # column -> (peak_abs_z, signed_peak_z, observed_at_peak, baseline_center)
         run_contrib: dict[str, tuple[float, float, float, float]] = {}
 
         def flush_run() -> None:
             nonlocal run_len, run_peak, run_rms_sum
-            nonlocal run_eval_pos, run_contrib, anomalous_samples, tp, fp, fn, tn
+            nonlocal run_eval_pos, run_eval_neg, run_contrib, anomalous_samples, evaluated_episodes, tp, fp, fn, tn
             if run_len == 0:
                 return
             if run_len >= min_samples:
                 anomalous_samples += run_len
                 if eval_label is not None:
                     tp += run_eval_pos
-                    fp += run_len - run_eval_pos
+                    fp += run_eval_neg
+                    evaluated_episodes += int(bool(run_eval_pos or run_eval_neg))
                     if run_eval_pos:
                         positive_runs.append((run_boot, run_key_start, run_key_end))
                 ranked = sorted(
@@ -607,11 +615,12 @@ def detect_anomalies(
             elif eval_label is not None:
                 # Run trop court -> prédit négatif.
                 fn += run_eval_pos
-                tn += run_len - run_eval_pos
+                tn += run_eval_neg
             run_len = 0
             run_peak = 0.0
             run_rms_sum = 0.0
             run_eval_pos = 0
+            run_eval_neg = 0
             run_contrib = {}
 
         n_feat = len(fitted)
@@ -637,7 +646,11 @@ def detect_anomalies(
                 grp_val = row[idx] if has_group else None
                 if has_group:
                     idx += 1
-                is_pos = bool(row[idx]) if eval_label is not None else False
+                truth = bool(row[idx]) if eval_label is not None else None
+                if negative_label is not None and truth == bool(row[idx + 1]):
+                    conflicting += int(truth is True)
+                    unlabelled += int(truth is False)
+                    truth = None
                 sample_key = row[-1] if sample_select else ts
                 total_samples += 1
 
@@ -658,11 +671,12 @@ def detect_anomalies(
                     raw_score = rms_z if score_mode == "rms" else max_abs
                     smooth_window.append(raw_score)
                     sample_score = sum(smooth_window) / len(smooth_window)
-                    if eval_label is not None:
-                        eval_scores.append((sample_score, is_pos))
+                    if truth is not None:
+                        eval_scores.append((sample_score, truth))
                 else:
                     smooth_window.clear()
-                    unscored_positives += int(is_pos)
+                    unscored_positives += int(truth is True)
+                    unscored_negatives += int(truth is False)
                     max_abs = rms_z = sample_score = 0.0
                     top_sensor = ""
 
@@ -690,19 +704,20 @@ def detect_anomalies(
                     if sample_score > run_peak:
                         run_peak = sample_score
                     run_rms_sum += rms_z
-                    if is_pos:
+                    if truth is True:
                         run_eval_pos += 1
+                    elif truth is False:
+                        run_eval_neg += 1
                     for column, magnitude, z, val, expected in z_obs:
                         prev = run_contrib.get(column)
                         if prev is None or magnitude > prev[0]:
                             run_contrib[column] = (magnitude, z, val, expected)
                 else:
                     flush_run()
-                    if eval_label is not None:
-                        if is_pos:
-                            fn += 1
-                        else:
-                            tn += 1
+                    if truth is True:
+                        fn += 1
+                    elif truth is False:
+                        tn += 1
         flush_run()
 
         event_cols = {row[1] for row in conn.execute("PRAGMA table_info(events)")}
@@ -735,20 +750,25 @@ def detect_anomalies(
                 f" AND EXISTS (SELECT 1 FROM samples AS s{gt_scope}{label_applies_sql('gt', boot_scoped=scoped_labels)}"
             )
             gt_params = [eval_label, *target_params]
+            if negative_label is not None:
+                clause, params = _label_exists_clause(negative_label, boot_scoped=scoped_labels)
+                gt_query += " AND NOT " + clause
+                gt_params.extend(params)
             gt_rows = conn.execute(gt_query + ")", gt_params).fetchall()
             matched_gt: set[int] = set()
             run_scope = f" AND s.boot_id = ? AND s.{quote_identifier(order_col)} BETWEEN ? AND ?)"
             for run in positive_runs:
                 matched_gt.update(row[0] for row in conn.execute(gt_query + run_scope, [*gt_params, *run]))
             matched_ep = len(positive_runs)
-            ep_prec = matched_ep / len(episodes) if episodes else None
+            ep_prec = matched_ep / evaluated_episodes if evaluated_episodes else None
             ep_rec = len(matched_gt) / len(gt_rows) if gt_rows else None
-            ep_f1 = 0.0 if episodes or gt_rows else None
+            ep_f1 = 0.0 if evaluated_episodes or gt_rows else None
             if matched_ep:
                 ep_f1 = 2 * ep_prec * ep_rec / (ep_prec + ep_rec)
             episode_eval = {
                 "gt_windows": len(gt_rows),
                 "detected_episodes": len(episodes),
+                "evaluated_episodes": evaluated_episodes,
                 "matched_gt_windows": len(matched_gt),
                 "matched_episodes": matched_ep,
                 "episode_precision": ep_prec,
@@ -798,9 +818,11 @@ def detect_anomalies(
     }
     if eval_label is not None:
         roc_auc, pr_auc = _roc_pr_auc(eval_scores)
-        unscored_negatives = total_samples - scored_samples - unscored_positives
         result["evaluation"] = {
             "label": eval_label,
+            "negative_label": negative_label,
+            "unlabelled_samples": unlabelled,
+            "conflicting_samples": conflicting,
             "unscored_positives": unscored_positives,
             **_f1_metrics(tp, fp, fn, tn),
             "scored_only": _f1_metrics(tp, fp, fn - unscored_positives, tn - unscored_negatives),

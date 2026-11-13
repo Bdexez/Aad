@@ -837,50 +837,58 @@ _DEFAULT_TUNE_THRESHOLDS = (2.0, 2.5, 3.0, 3.5, 4.0, 4.5, 5.0, 6.0, 7.0, 8.0)
 
 
 def _evaluate_scores_at_threshold(
-    scored: Sequence[tuple[bool, float | None, bool]],
+    scored: Sequence[tuple[bool, float | None, bool | None]],
     threshold: float,
     min_samples: int,
 ) -> dict:
     tp = fp = fn = tn = 0
-    episodes = 0
+    episodes = evaluated_episodes = 0
     run_len = 0
-    run_pos = 0
+    run_pos = run_neg = 0
 
     def flush() -> None:
-        nonlocal tp, fp, fn, tn, episodes, run_len, run_pos
+        nonlocal tp, fp, fn, tn, episodes, evaluated_episodes, run_len, run_pos, run_neg
         if run_len == 0:
             return
         if run_len >= min_samples:
             episodes += 1
+            evaluated_episodes += int(bool(run_pos or run_neg))
             tp += run_pos
-            fp += run_len - run_pos
+            fp += run_neg
         else:
             fn += run_pos
-            tn += run_len - run_pos
+            tn += run_neg
         run_len = 0
         run_pos = 0
+        run_neg = 0
 
     for starts_segment, score, is_pos in scored:
         if starts_segment:
             flush()
         if score is not None and score >= threshold:
             run_len += 1
-            if is_pos:
+            if is_pos is True:
                 run_pos += 1
+            elif is_pos is False:
+                run_neg += 1
         else:
             flush()
-            if is_pos:
+            if is_pos is True:
                 fn += 1
-            else:
+            elif is_pos is False:
                 tn += 1
     flush()
-    return {"threshold": threshold, "episodes": episodes, **_f1_metrics(tp, fp, fn, tn)}
+    return {
+        "threshold": threshold, "episodes": episodes, "evaluated_episodes": evaluated_episodes,
+        **_f1_metrics(tp, fp, fn, tn),
+    }
 
 
 def tune_threshold(
     db: SnapshotSource,
     *,
     eval_label: str | None = None,
+    negative_label: str | None = None,
     calibration_quantile: float | None = None,
     baseline_label: str | None = None,
     baseline_boot: str | None = None,
@@ -914,7 +922,7 @@ def tune_threshold(
         raise ValueError("--max-gap-ms doit être >= 1")
     baseline_label = _normalize_label(baseline_label, "--baseline-label")
     target_label = _normalize_label(target_label, "--target-label")
-    eval_label = _normalize_label(eval_label, "--eval-label")
+    eval_label, negative_label = _evaluation_labels(eval_label, negative_label)
     if calibration_quantile is None:
         if eval_label is None:
             raise ValueError("renseignez --eval-label pour calibrer par F1")
@@ -983,17 +991,21 @@ def tune_threshold(
         projection = ", ".join(f"s.{quote_identifier(fb.column)}" for fb in fitted)
         control_select = f", s.{quote_identifier(control_for)}" if control_for is not None else ""
         group_select = f", s.{quote_identifier(group_by)}" if group_by is not None else ""
-        clause, e_params = ("0", []) if eval_label is None else _label_exists_clause(eval_label, boot_scoped=scoped_labels)
+        eval_sql, e_params = ("0", []) if eval_label is None else _label_exists_clause(eval_label, boot_scoped=scoped_labels)
+        negative_sql, negative_params = ("0", [])
+        if negative_label is not None:
+            negative_sql, negative_params = _label_exists_clause(negative_label, boot_scoped=scoped_labels)
         cursor = conn.execute(
-            f"SELECT s.boot_id, s.ts, {projection}{control_select}{group_select}, ({clause})"
+            f"SELECT s.boot_id, s.ts, {projection}{control_select}{group_select}, ({eval_sql}), ({negative_sql})"
             f" FROM samples AS s{target_where}"
             f" ORDER BY s.boot_id, s.{quote_identifier(order_col)}",
-            [*e_params, *target_params],
+            [*e_params, *negative_params, *target_params],
         )
         n_feat = len(fitted)
         has_control = control_for is not None
         has_group = group_by is not None
-        scored: list[tuple[bool, float | None, bool]] = []
+        scored: list[tuple[bool, float | None, bool | None]] = []
+        unlabelled = conflicting = 0
         smooth_window: deque[float] = deque(maxlen=smooth)
         previous: tuple[str, int] | None = None
         for row in cursor:
@@ -1010,7 +1022,11 @@ def tune_threshold(
             grp_val = row[idx] if has_group else None
             if has_group:
                 idx += 1
-            is_pos = bool(row[idx])
+            truth = bool(row[idx]) if eval_label is not None else None
+            if negative_label is not None and truth == bool(row[idx + 1]):
+                conflicting += int(truth is True)
+                unlabelled += int(truth is False)
+                truth = None
             active_group = grouped_fitted.get(str(grp_val)) if (has_group and grp_val is not None) else None
             sample = _score_sample(fitted, values, active_group=active_group, control_value=ctrl_val, direction=direction)
             if sample is not None:
@@ -1021,7 +1037,7 @@ def tune_threshold(
             else:
                 smooth_window.clear()
                 sample_score = None
-            scored.append((starts_segment, sample_score, is_pos))
+            scored.append((starts_segment, sample_score, truth))
 
     if calibration_quantile is not None:
         ordered_scores = sorted(score for _, score, _ in scored if score is not None)
@@ -1055,7 +1071,8 @@ def tune_threshold(
             r["threshold"],
         ),
     )
-    eval_scores = [(score, pos) for _, score, pos in scored if score is not None]
+    scored_samples = sum(score is not None for _, score, _ in scored)
+    eval_scores = [(score, pos) for _, score, pos in scored if score is not None and pos is not None]
     roc_auc, pr_auc = _roc_pr_auc(eval_scores)
     if export_curve is not None:
         curve_path = pathlib.Path(export_curve)
@@ -1072,10 +1089,13 @@ def tune_threshold(
                 ])
     return {
         "eval_label": eval_label,
+        "negative_label": negative_label,
         "samples": len(scored),
-        "scored_samples": len(eval_scores),
-        "unscored_samples": len(scored) - len(eval_scores),
-        "unscored_positives": sum(score is None and positive for _, score, positive in scored),
+        "scored_samples": scored_samples,
+        "unscored_samples": len(scored) - scored_samples,
+        "unscored_positives": sum(score is None and positive is True for _, score, positive in scored),
+        "unlabelled_samples": unlabelled,
+        "conflicting_samples": conflicting,
         "min_samples": min_samples,
         "max_gap_ms": max_gap_ms,
         "roc_auc": roc_auc,
@@ -1089,6 +1109,7 @@ def benchmark_configs(
     db: str | pathlib.Path,
     *,
     eval_label: str,
+    negative_label: str | None = None,
     baseline_label: str | None = None,
     baseline_boot: str | None = None,
     baseline_since: int | None = None,
@@ -1108,6 +1129,9 @@ def benchmark_configs(
     min_samples: int = 3,
 ) -> dict:
     """Compare plusieurs stratégies de détection sur un même dataset labellisé."""
+    eval_label, negative_label = _evaluation_labels(eval_label, negative_label)
+    if eval_label is None:
+        raise ValueError("renseignez --eval-label pour comparer les configurations")
     variants: list[tuple[str, str | None, str | None]] = [("raw", None, None)]
     if control_for is not None:
         variants.append((f"control({control_for})", control_for, None))
@@ -1123,6 +1147,7 @@ def benchmark_configs(
                 tuned = tune_threshold(
                     conn,
                     eval_label=eval_label,
+                    negative_label=negative_label,
                     baseline_label=baseline_label,
                     baseline_boot=baseline_boot,
                     baseline_since=baseline_since,
@@ -1149,6 +1174,8 @@ def benchmark_configs(
                     "score_mode": mode,
                     "scored_samples": tuned["scored_samples"],
                     "unscored_samples": tuned["unscored_samples"],
+                    "unlabelled_samples": tuned["unlabelled_samples"],
+                    "conflicting_samples": tuned["conflicting_samples"],
                     "roc_auc": tuned["roc_auc"],
                     "pr_auc": tuned["pr_auc"],
                     "best_threshold": tuned["best"]["threshold"],
@@ -1167,6 +1194,7 @@ def benchmark_configs(
     )
     return {
         "eval_label": eval_label,
+        "negative_label": negative_label,
         "min_samples": min_samples,
         "max_gap_ms": max_gap_ms,
         "best": runs[0] if runs else None,
@@ -1275,6 +1303,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser.add_argument("--last-minutes", type=float, help="limiter la cible aux N dernières minutes")
     parser.add_argument("--target-label", help="limiter la cible à un label")
     parser.add_argument("--eval-label", help="évaluer précision/rappel/F1 face à un label terrain")
+    parser.add_argument("--negative-label", help="limiter l'évaluation aux mesures portant un des deux labels")
     parser.add_argument("--columns", nargs="+", help="sous-ensemble de métriques numériques")
     parser.add_argument("--exclude-columns", nargs="+", help="métriques numériques à exclure du scoring")
     parser.add_argument("--control-for", help="métrique de charge/contexte utilisée pour le scoring par résidus")
@@ -1332,6 +1361,8 @@ def main(argv: Sequence[str] | None = None) -> None:
         parser.error("--check-model et --inspect-model nécessitent --load-model")
     if (args.tune_threshold or args.benchmark) and not args.eval_label:
         parser.error("--tune-threshold et --benchmark nécessitent --eval-label")
+    if args.negative_label is not None and not args.eval_label:
+        parser.error("--negative-label nécessite --eval-label")
     if args.benchmark and args.load_model is not None:
         parser.error("--benchmark nécessite une référence --baseline-* (pas --load-model)")
     if args.export_curve is not None and not args.tune_threshold:
@@ -1365,6 +1396,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             result = benchmark_configs(
                 args.db,
                 eval_label=args.eval_label,
+                negative_label=args.negative_label,
                 baseline_label=args.baseline_label,
                 baseline_boot=args.baseline_boot,
                 baseline_since=args.baseline_since,
@@ -1387,6 +1419,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             result = tune_threshold(
                 args.db,
                 eval_label=args.eval_label,
+                negative_label=args.negative_label,
                 calibration_quantile=args.calibrate_quantile,
                 baseline_label=args.baseline_label,
                 baseline_boot=args.baseline_boot,
@@ -1421,6 +1454,7 @@ def main(argv: Sequence[str] | None = None) -> None:
                 until=until,
                 target_label=args.target_label,
                 eval_label=args.eval_label,
+                negative_label=args.negative_label,
                 columns=args.columns,
                 exclude_columns=args.exclude_columns,
                 control_for=args.control_for,

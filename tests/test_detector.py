@@ -152,6 +152,19 @@ class BaselineDetectorTest(unittest.TestCase):
         self.assertEqual((evaluation["unlabelled_samples"], evaluation["conflicting_samples"]), (2, 1))
         self.assertEqual((evaluation["detected_episodes"], evaluation["evaluated_episodes"], evaluation["gt_windows"]), (3, 1, 1))
         self.assertEqual(evaluation["episode_f1"], 1.0)
+        args = [
+            "--db", str(self.db), "--baseline-label", "normal", "--since", "20000",
+            "--columns", "temp_c", "--min-samples", "1", "--eval-label", "fault",
+            "--negative-label", "confirmed_normal", "--thresholds", "4", "--json",
+        ]
+        with redirect_stdout(io.StringIO()) as out:
+            detector_module.main([*args, "--tune-threshold"])
+        tuning = json.loads(out.getvalue())
+        self.assertEqual((tuning["best"]["tp"], tuning["best"]["fp"], tuning["best"]["evaluated_episodes"]), (1, 0, 1))
+        self.assertEqual((tuning["unlabelled_samples"], tuning["conflicting_samples"]), (2, 1))
+        with redirect_stdout(io.StringIO()) as out:
+            detector_module.main([*args, "--benchmark"])
+        self.assertTrue(all(run["best_f1"] == 1.0 for run in json.loads(out.getvalue())["runs"]))
 
     def test_f1_is_zero_for_missed_anomalies_and_undefined_without_positives(self):
         self.seed_experiment()

@@ -137,6 +137,9 @@ class NeuralDetectorTest(unittest.TestCase):
         result = json.loads(out.getvalue())
         self.assertEqual(result["target"]["since"], 910)
         self.assertEqual([run["samples"] for run in result["runs"]], [2, 2])
+        self.assertTrue(result["same_columns"])
+        self.assertEqual(result["matching_samples"], {"training": True, "calibration": True})
+        self.assertEqual([run["calibration_until"] for run in result["runs"]], [900, 910])
         with redirect_stdout(io.StringIO()) as out:
             main(["autoencoder", "inspect", "--model", str(self.model)])
         self.assertEqual(json.loads(out.getvalue())["decoder_width"], 5)

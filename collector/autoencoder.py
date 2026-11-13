@@ -353,19 +353,35 @@ def compare_models(
     eval_label = eval_label.strip()
     if not eval_label:
         raise ValueError("--eval-label ne peut pas être vide")
-    loaded = [(str(path), load_model(path)) for path in models]
+    loaded = [(str(path), *_load_model_with_metadata(path)) for path in models]
     if since is None:
-        since = max(detector.calibration_until for _, detector in loaded)
+        since = max(detector.calibration_until for _, detector, _ in loaded)
     validate_time_range(since, until)
 
     runs = []
     with read_snapshot(db) as conn:
-        for path, detector in loaded:
+        for path, detector, training in loaded:
+            digests = training.get("sample_sha256")
+            digests = digests if isinstance(digests, dict) else {}
+            sample_sha256 = {}
+            for split in ("training", "calibration"):
+                digest = digests.get(split)
+                sample_sha256[split] = digest if isinstance(digest, str) else None
             run = score_detector(conn, detector, boot_id=boot_id, since=since, until=until, eval_label=eval_label)
-            runs.append({"model": path, **run})
+            runs.append({
+                "model": path, "calibration_until": detector.calibration_until,
+                "sample_sha256": sample_sha256,
+                **run,
+            })
+    sample_matches = {}
+    for split in ("training", "calibration"):
+        fingerprints = {run["sample_sha256"][split] for run in runs}
+        sample_matches[split] = None if None in fingerprints else len(fingerprints) == 1
     return {
         "target": {"boot_id": boot_id, "since": since, "until": until},
         "eval_label": eval_label,
+        "same_columns": all(run["columns"] == runs[0]["columns"] for run in runs),
+        "matching_samples": sample_matches,
         "runs": runs,
     }
 

@@ -155,7 +155,7 @@ Train with `--activation linear` for a PCA reconstruction reference. Use `--deco
 aad autoencoder compare --db data/metrics.db --models data/pca.json data/autoencoder.json --eval-label airflow_blocked
 ```
 
-The comparison uses a single SQLite snapshot and starts at the latest calibration cutoff by default.
+The comparison uses a single SQLite snapshot and starts at the latest calibration cutoff by default. It reports whether the sensor lists and sampled training and calibration inputs match.
 
 ## Feature engineering export
 

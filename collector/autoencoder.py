@@ -21,7 +21,9 @@ from .database import (
     SnapshotSource, has_label_boot_id, read_snapshot, resolve_boot_id, sample_filter_sql,
     validate_epoch_ms, validate_time_range,
 )
-from .detector import _f1_metrics, _label_exists_clause, _read_model_json, _roc_pr_auc, _scoped_where, _select_columns
+from .detector import (
+    _evaluation_labels, _f1_metrics, _label_exists_clause, _read_model_json, _roc_pr_auc, _scoped_where, _select_columns,
+)
 from .export import _output
 from .neural import ACTIVATIONS, DEFAULT_EPOCHS, Autoencoder, _numpy, fit_autoencoder
 from .storage import quote_identifier
@@ -251,46 +253,54 @@ def score_detector(
     since: int | None = None,
     until: int | None = None,
     eval_label: str | None = None,
+    negative_label: str | None = None,
     csv_target: TextIO | None = None,
 ) -> dict:
     """Score les mesures complètes et compte séparément celles qui sont incomplètes."""
     if since is None:
         since = detector.calibration_until
     validate_time_range(since, until)
-    if eval_label is not None:
-        eval_label = eval_label.strip()
-        if not eval_label:
-            raise ValueError("--eval-label ne peut pas être vide")
+    eval_label, negative_label = _evaluation_labels(eval_label, negative_label)
     where, params = sample_filter_sql(boot_id=boot_id, since=since, until=until, alias="s")
 
     writer = csv.writer(csv_target, lineterminator="\n") if csv_target is not None else None
     if writer is not None:
         writer.writerow(["ts", "boot_id", "sample_id", "reconstruction_rmse", "top_sensor", "anomalous", "eval_positive"])
 
-    total = complete = anomalous = unscored_positives = 0
+    total = complete = anomalous = unscored_positives = unscored_negatives = 0
+    unlabelled = conflicting = 0
     tp = fp = fn = tn = 0
     eval_scores: list[tuple[float, bool]] = []
     with read_snapshot(db) as conn:
         eval_sql, eval_params = ("0", [])
+        negative_sql, negative_params = ("0", [])
         if eval_label is not None:
-            eval_sql, eval_params = _label_exists_clause(eval_label, boot_scoped=has_label_boot_id(conn))
+            scoped = has_label_boot_id(conn)
+            eval_sql, eval_params = _label_exists_clause(eval_label, boot_scoped=scoped)
+            if negative_label is not None:
+                negative_sql, negative_params = _label_exists_clause(negative_label, boot_scoped=scoped)
         metrics, order_column = _numeric_metrics(conn)
         _select_columns([name for name, _ in metrics], detector.columns, None)
         projection = ", ".join(f"s.{quote_identifier(column)}" for column in detector.columns)
         sample_id_sql = "s.sample_id" if order_column == "sample_id" else "NULL"
         cursor = conn.execute(
-            f"SELECT s.ts, s.boot_id, {sample_id_sql} AS score_sample_id, ({eval_sql}), {projection}"
+            f"SELECT s.ts, s.boot_id, {sample_id_sql} AS score_sample_id, ({eval_sql}), ({negative_sql}), {projection}"
             f" FROM samples AS s{where} ORDER BY s.ts, score_sample_id",
-            [*eval_params, *params],
+            [*eval_params, *negative_params, *params],
         )
         while rows := cursor.fetchmany(512):
-            complete_rows = [_is_complete(row[4:]) for row in rows]
-            values = [row[4:] for row, valid in zip(rows, complete_rows) if valid]
+            complete_rows = [_is_complete(row[5:]) for row in rows]
+            values = [row[5:] for row, valid in zip(rows, complete_rows) if valid]
             if values:
                 residuals = abs(detector.network.residuals(values))
                 scores = iter(zip(_root_mean_square(residuals), residuals.argmax(axis=1)))
             for row, valid in zip(rows, complete_rows):
-                ts, boot, sample_id, positive = row[:4]
+                ts, boot, sample_id, positive, negative = row[:5]
+                classification = positive if eval_label is not None else None
+                if negative_label is not None and positive == negative:
+                    classification = None
+                    conflicting += positive
+                    unlabelled += 1 - positive
                 total += 1
                 score = sensor = prediction = None
                 if valid:
@@ -300,18 +310,19 @@ def score_detector(
                     prediction = int(score > detector.threshold)
                     complete += 1
                     anomalous += prediction
-                    if eval_label is not None:
-                        eval_scores.append((score, bool(positive)))
-                        if positive:
+                    if classification is not None:
+                        eval_scores.append((score, bool(classification)))
+                        if classification:
                             tp += prediction
                             fn += 1 - prediction
                         else:
                             fp += prediction
                             tn += 1 - prediction
-                else:
-                    unscored_positives += positive
+                elif classification is not None:
+                    unscored_positives += classification
+                    unscored_negatives += 1 - classification
                 if writer is not None:
-                    writer.writerow([ts, boot, sample_id, score, sensor, prediction, positive if eval_label else None])
+                    writer.writerow([ts, boot, sample_id, score, sensor, prediction, classification])
 
     unscored = total - complete
     result = {
@@ -329,8 +340,11 @@ def score_detector(
         roc_auc, pr_auc = _roc_pr_auc(eval_scores)
         result["evaluation"] = {
             "label": eval_label,
+            "negative_label": negative_label,
             "unscored_positives": unscored_positives,
-            **_f1_metrics(tp, fp, fn + unscored_positives, tn + unscored - unscored_positives),
+            "unlabelled_samples": unlabelled,
+            "conflicting_samples": conflicting,
+            **_f1_metrics(tp, fp, fn + unscored_positives, tn + unscored_negatives),
             "scored_only": _f1_metrics(tp, fp, fn, tn),
             "roc_auc": roc_auc,
             "pr_auc": pr_auc,
@@ -343,6 +357,7 @@ def compare_models(
     models: Sequence[str | pathlib.Path],
     *,
     eval_label: str,
+    negative_label: str | None = None,
     boot_id: str | None = None,
     since: int | None = None,
     until: int | None = None,
@@ -350,9 +365,9 @@ def compare_models(
     """Évalue plusieurs modèles sur la même fenêtre et le même snapshot."""
     if len(models) < 2:
         raise ValueError("fournissez au moins deux modèles à comparer")
-    eval_label = eval_label.strip()
-    if not eval_label:
-        raise ValueError("--eval-label ne peut pas être vide")
+    eval_label, negative_label = _evaluation_labels(eval_label, negative_label)
+    if eval_label is None:
+        raise ValueError("renseignez --eval-label pour comparer les modèles")
     loaded = [(str(path), *_load_model_with_metadata(path)) for path in models]
     if since is None:
         since = max(detector.calibration_until for _, detector, _ in loaded)
@@ -367,7 +382,10 @@ def compare_models(
             for split in ("training", "calibration"):
                 digest = digests.get(split)
                 sample_sha256[split] = digest if isinstance(digest, str) else None
-            run = score_detector(conn, detector, boot_id=boot_id, since=since, until=until, eval_label=eval_label)
+            run = score_detector(
+                conn, detector, boot_id=boot_id, since=since, until=until,
+                eval_label=eval_label, negative_label=negative_label,
+            )
             runs.append({
                 "model": path, "calibration_until": detector.calibration_until,
                 "sample_sha256": sample_sha256,
@@ -380,6 +398,7 @@ def compare_models(
     return {
         "target": {"boot_id": boot_id, "since": since, "until": until},
         "eval_label": eval_label,
+        "negative_label": negative_label,
         "same_columns": all(run["columns"] == runs[0]["columns"] for run in runs),
         "matching_samples": sample_matches,
         "runs": runs,
@@ -419,6 +438,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         sub.add_argument("--since", type=int, help="début inclusif en epoch ms (défaut : dernière fin de calibration)")
         sub.add_argument("--until", type=int, help="fin exclusive en epoch ms")
         sub.add_argument("--eval-label", required=sub is compare, help="label positif comparé aux scores")
+        sub.add_argument("--negative-label", help="limiter l'évaluation aux mesures portant un des deux labels")
     score.add_argument("--export-scores", help="nouveau fichier CSV, ou - pour stdout")
     inspect.add_argument("--model", type=pathlib.Path, required=True, help="fichier modèle JSON")
     compare.add_argument("--models", nargs="+", type=pathlib.Path, required=True, help="fichiers modèles JSON à comparer")
@@ -458,6 +478,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         elif args.command == "compare":
             result = compare_models(
                 args.db, args.models, eval_label=args.eval_label, boot_id=boot_id, since=args.since, until=args.until,
+                negative_label=args.negative_label,
             )
             stream = sys.stdout
         else:
@@ -465,7 +486,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             with _output(args.export_scores) if args.export_scores is not None else nullcontext() as target:
                 result = score_detector(
                     args.db, detector, boot_id=boot_id, since=args.since, until=args.until,
-                    eval_label=args.eval_label, csv_target=target,
+                    eval_label=args.eval_label, negative_label=args.negative_label, csv_target=target,
                 )
             stream = sys.stderr if args.export_scores == "-" else sys.stdout
     except (ValueError, OSError, sqlite3.Error, ArithmeticError) as exc:

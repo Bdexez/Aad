@@ -162,6 +162,24 @@ class NeuralDetectorTest(unittest.TestCase):
         scored = score_detector(self.db, saved, eval_label="cooling_failure")
         self.assertEqual((scored["activation"], scored["evaluation"]["tp"]), ("linear", 1))
 
+    def test_evaluation_can_restrict_negatives_to_confirmed_normal_observations(self):
+        with Storage(self.db, SCHEMA) as storage:
+            storage.insert_samples([
+                self.sample(900, 0.125, temp_shift=15), self.sample(901, 0.125),
+                self.sample(902, 0.125, temp_shift=15), self.sample(903, 0.125, temp_shift=15),
+                {"ts": 904, "boot_id": "boot", "temp_c": 50},
+            ])
+            for start, end, label in [(900, 901, "fault"), (903, 904, "fault"),
+                                      (901, 902, "confirmed_normal"), (903, 905, "confirmed_normal")]:
+                storage.end_label(end, storage.start_label(start, label))
+        model, _ = self.train(activation="linear")
+        result = score_detector(self.db, model, eval_label="fault", negative_label="confirmed_normal")
+        self.assertEqual(result["anomalous_samples"], 3)
+        evaluation = result["evaluation"]
+        self.assertEqual((evaluation["tp"], evaluation["fp"], evaluation["fn"], evaluation["tn"]), (1, 0, 0, 2))
+        self.assertEqual((evaluation["unlabelled_samples"], evaluation["conflicting_samples"]), (1, 1))
+        self.assertEqual(evaluation["scored_only"]["tn"], 1)
+
     def test_cli_scores_held_out_data_and_reports_incomplete_positive_samples(self):
         with Storage(self.db, SCHEMA) as storage:
             storage.insert_samples([

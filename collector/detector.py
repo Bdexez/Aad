@@ -155,6 +155,14 @@ def _normalize_label(label: str | None, option: str) -> str | None:
     return stripped
 
 
+def _evaluation_labels(positive: str | None, negative: str | None) -> tuple[str | None, str | None]:
+    positive = _normalize_label(positive, "--eval-label")
+    negative = _normalize_label(negative, "--negative-label")
+    if negative is not None and (positive is None or positive == negative):
+        raise ValueError("--negative-label nécessite un --eval-label différent")
+    return positive, negative
+
+
 def _validate_output_paths(*paths: str | pathlib.Path | None) -> None:
     seen: set[pathlib.Path] = set()
     for path in paths:

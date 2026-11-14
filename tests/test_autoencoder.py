@@ -87,6 +87,14 @@ class NeuralDetectorTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "calibration complètes"):
             self.train(train_until=800)
 
+    def test_excludes_fault_annotations_from_both_normal_windows(self):
+        with Storage(self.db, SCHEMA) as storage:
+            for ts, boot in [(100, "boot"), (101, "other"), (600, "boot")]:
+                storage.end_label(ts + 1, storage.start_label(ts, "fault", boot_id=boot))
+        _, metadata = self.train(activation="linear", exclude_labels=[" fault ", "fault"])
+        self.assertEqual(metadata["excluded_labels"], ["fault"])
+        self.assertEqual((metadata["training"]["used"], metadata["calibration"]["used"]), (511, 63))
+
     def test_round_trips_the_nonlinear_decoder_weights(self):
         import numpy as np
 

@@ -377,6 +377,8 @@ width N to the decoder. This lets the reconstructed sensor vectors follow
 curved relationships in the standardized feature space.
 
 `train` uses complete rows carrying `--normal-label` in two disjoint windows.
+Each `--exclude-label` removes matching rows from both windows. This supports
+overlapping annotations that mark exceptions inside a normal window.
 The training window ends at `--train-until`. The calibration window starts
 there and ends at `--calibration-until`. `--quantile` selects the empirical
 threshold from the calibration scores using the nearest rank, with `0.99` by

@@ -18,11 +18,12 @@ from typing import TextIO
 
 from .analysis_core import _is_finite_number, _numeric_metrics
 from .database import (
-    SnapshotSource, has_label_boot_id, read_snapshot, resolve_boot_id, sample_filter_sql,
+    SnapshotSource, has_label_boot_id, label_applies_sql, read_snapshot, resolve_boot_id, sample_filter_sql,
     validate_epoch_ms, validate_time_range,
 )
 from .detector import (
-    _evaluation_labels, _f1_metrics, _label_exists_clause, _read_model_json, _roc_pr_auc, _scoped_where, _select_columns,
+    _evaluation_labels, _f1_metrics, _label_exists_clause, _read_model_json,
+    _roc_pr_auc, _scoped_where, _select_columns,
 )
 from .export import _output
 from .neural import ACTIVATIONS, DEFAULT_EPOCHS, Autoencoder, _numpy, fit_autoencoder
@@ -51,15 +52,22 @@ def _normal_sample(
     order_column: str,
     *,
     label: str,
+    excluded_labels: Sequence[str],
     boot_id: str | None,
     since: int | None,
     until: int,
     limit: int,
     rng: random.Random,
 ) -> tuple[list[tuple], dict[str, int]]:
+    scoped_labels = has_label_boot_id(conn)
     where, params = _scoped_where(
-        boot_id=boot_id, since=since, until=until, label=label, boot_scoped=has_label_boot_id(conn),
+        boot_id=boot_id, since=since, until=until, label=label, boot_scoped=scoped_labels,
     )
+    if excluded_labels:
+        placeholders = ", ".join("?" for _ in excluded_labels)
+        match = label_applies_sql(boot_scoped=scoped_labels)
+        where += f" AND NOT EXISTS (SELECT 1 FROM labels AS l WHERE l.label IN ({placeholders}) AND {match})"
+        params.extend(excluded_labels)
     cursor = conn.execute(
         f"SELECT {projection} FROM samples AS s{where} ORDER BY s.ts, s.{quote_identifier(order_column)}",
         params,
@@ -92,6 +100,7 @@ def train_detector(
     *,
     columns: Sequence[str],
     normal_label: str,
+    exclude_labels: Sequence[str] = (),
     train_until: int,
     calibration_until: int,
     train_since: int | None = None,
@@ -108,6 +117,11 @@ def train_detector(
     validate_time_range(train_since, train_until)
     validate_time_range(train_until, calibration_until)
     normal_label = normal_label.strip()
+    excluded_labels = tuple(dict.fromkeys(label.strip() for label in exclude_labels))
+    if "" in excluded_labels:
+        raise ValueError("--exclude-label ne peut pas être vide")
+    if normal_label in excluded_labels:
+        raise ValueError("le label normal ne peut pas faire partie de --exclude-label")
     if not normal_label or not 0 < quantile < 1 or sample_limit < 2 or epochs < 1 or seed < 0:
         raise ValueError("label, quantile, limite de mesures, nombre d'époques ou graine invalide")
     if activation not in ACTIVATIONS:
@@ -126,11 +140,11 @@ def train_detector(
         selected = _select_columns([name for name, _ in metrics], columns, None)
         projection = ", ".join(f"s.{quote_identifier(column)}" for column in selected)
         training, training_stats = _normal_sample(
-            conn, projection, order_column, label=normal_label, boot_id=boot_id,
+            conn, projection, order_column, label=normal_label, excluded_labels=excluded_labels, boot_id=boot_id,
             since=train_since, until=train_until, limit=sample_limit, rng=rng,
         )
         calibration, calibration_stats = _normal_sample(
-            conn, projection, order_column, label=normal_label, boot_id=boot_id,
+            conn, projection, order_column, label=normal_label, excluded_labels=excluded_labels, boot_id=boot_id,
             since=train_until, until=calibration_until, limit=sample_limit, rng=rng,
         )
     if len(training) < 2 or not calibration:
@@ -147,6 +161,7 @@ def train_detector(
     threshold = float(calibration_scores[math.ceil(quantile * len(calibration_scores)) - 1])
     return NeuralDetector(tuple(selected), network, threshold, calibration_until), {
         "label": normal_label,
+        "excluded_labels": list(excluded_labels),
         "boot_id": boot_id,
         "train_since": train_since,
         "train_until": train_until,
@@ -420,6 +435,8 @@ def main(argv: Sequence[str] | None = None) -> None:
 
     train.add_argument("--columns", nargs="+", required=True, help="métriques numériques à apprendre")
     train.add_argument("--normal-label", default="normal", help="label des mesures normales (défaut : normal)")
+    train.add_argument("--exclude-label", action="append", default=[],
+                       help="retirer un label de l'entraînement et de la calibration, option répétable")
     train.add_argument("--train-since", type=int, help="début inclusif de l'entraînement en epoch ms")
     train.add_argument("--train-until", type=int, required=True, help="début inclusif de la calibration en epoch ms")
     train.add_argument("--calibration-until", type=int, required=True, help="fin exclusive de la calibration en epoch ms")
@@ -465,7 +482,8 @@ def main(argv: Sequence[str] | None = None) -> None:
             if args.decoder_width is not None and (args.activation != "tanh" or args.decoder_width < 1):
                 train.error("--decoder-width nécessite une largeur positive et l'activation tanh")
             detector, training = train_detector(
-                args.db, columns=args.columns, normal_label=args.normal_label, boot_id=boot_id,
+                args.db, columns=args.columns, normal_label=args.normal_label, exclude_labels=args.exclude_label,
+                boot_id=boot_id,
                 train_since=args.train_since, train_until=args.train_until, calibration_until=args.calibration_until,
                 hidden_size=args.hidden_size, epochs=DEFAULT_EPOCHS if args.epochs is None else args.epochs,
                 quantile=args.quantile,

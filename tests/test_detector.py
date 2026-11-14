@@ -122,6 +122,7 @@ class BaselineDetectorTest(unittest.TestCase):
         )
         metrics = result["evaluation"]
         self.assertEqual((metrics["tp"], metrics["fp"], metrics["fn"]), (0, 2, 1))
+        self.assertEqual(metrics["false_positive_rate"], 1.0)
         self.assertEqual((metrics["detected_episodes"], metrics["gt_windows"]), (1, 1))
         self.assertEqual((metrics["matched_episodes"], metrics["matched_gt_windows"]), (0, 0))
         self.assertEqual(metrics["episode_f1"], 0.0)

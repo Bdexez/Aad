@@ -391,9 +391,11 @@ def _f1_metrics(tp: int, fp: int, fn: int, tn: int) -> dict:
     recall = tp / (tp + fn) if (tp + fn) else None
     f1_denominator = 2 * tp + fp + fn
     f1 = 2 * tp / f1_denominator if f1_denominator else None
+    false_positive_rate = fp / (fp + tn) if (fp + tn) else None
     return {
         "tp": tp, "fp": fp, "fn": fn, "tn": tn,
         "precision": precision, "recall": recall, "f1": f1,
+        "false_positive_rate": false_positive_rate,
     }
 
 
@@ -1109,12 +1111,11 @@ def tune_threshold(
             writer = csv.writer(stream, lineterminator="\n")
             writer.writerow(["threshold", "episodes", "tp", "fp", "fn", "tn", "tpr", "fpr", "precision", "recall", "f1"])
             for r in results:
-                tpr = r["tp"] / (r["tp"] + r["fn"]) if (r["tp"] + r["fn"]) else None
-                fpr = r["fp"] / (r["fp"] + r["tn"]) if (r["fp"] + r["tn"]) else None
                 fmt_opt = lambda v: "" if v is None else f"{v:.6f}"
                 writer.writerow([
                     r["threshold"], r["episodes"], r["tp"], r["fp"], r["fn"], r["tn"],
-                    fmt_opt(tpr), fmt_opt(fpr), fmt_opt(r["precision"]), fmt_opt(r["recall"]), fmt_opt(r["f1"]),
+                    fmt_opt(r["recall"]), fmt_opt(r["false_positive_rate"]), fmt_opt(r["precision"]),
+                    fmt_opt(r["recall"]), fmt_opt(r["f1"]),
                 ])
     return {
         "eval_label": eval_label,
@@ -1215,6 +1216,7 @@ def benchmark_configs(
                     "best_f1": tuned["best"]["f1"],
                     "best_precision": tuned["best"]["precision"],
                     "best_recall": tuned["best"]["recall"],
+                    "best_false_positive_rate": tuned["best"]["false_positive_rate"],
                 })
 
     runs.sort(

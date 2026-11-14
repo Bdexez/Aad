@@ -187,6 +187,7 @@ class NeuralDetectorTest(unittest.TestCase):
         evaluation = result["evaluation"]
         self.assertEqual((evaluation["tp"], evaluation["fp"], evaluation["fn"], evaluation["tn"]), (1, 0, 0, 2))
         self.assertEqual((evaluation["unlabelled_samples"], evaluation["conflicting_samples"]), (1, 1))
+        self.assertEqual(evaluation["false_positive_rate"], 0.0)
         self.assertEqual(evaluation["scored_only"]["tn"], 1)
 
     def test_cli_scores_held_out_data_and_reports_incomplete_positive_samples(self):

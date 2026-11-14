@@ -46,6 +46,12 @@ def _is_complete(values: Sequence[object]) -> bool:
     return all(_is_finite_number(value) for value in values)
 
 
+def _count_missing(values: Sequence[object], counts: list[int]) -> None:
+    for index, value in enumerate(values):
+        if not _is_finite_number(value):
+            counts[index] += 1
+
+
 def _normal_sample(
     conn: sqlite3.Connection,
     projection: str,
@@ -58,7 +64,7 @@ def _normal_sample(
     until: int,
     limit: int,
     rng: random.Random,
-) -> tuple[list[tuple], dict[str, int]]:
+) -> tuple[list[tuple], dict[str, int], list[int]]:
     scoped_labels = has_label_boot_id(conn)
     where, params = _scoped_where(
         boot_id=boot_id, since=since, until=until, label=label, boot_scoped=scoped_labels,
@@ -70,9 +76,11 @@ def _normal_sample(
     )
     selected: list[tuple] = []
     complete = incomplete = 0
+    missing = [0] * len(cursor.description)
     for row in cursor:
         if not _is_complete(row):
             incomplete += 1
+            _count_missing(row, missing)
             continue
         complete += 1
         if len(selected) < limit:
@@ -82,7 +90,7 @@ def _normal_sample(
             position = rng.randrange(complete)
             if position < limit:
                 selected[position] = row
-    return selected, {"complete": complete, "incomplete": incomplete, "used": len(selected)}
+    return selected, {"complete": complete, "incomplete": incomplete, "used": len(selected)}, missing
 
 
 def _root_mean_square(residuals):
@@ -133,16 +141,19 @@ def train_detector(
         metrics, order_column = _numeric_metrics(conn)
         selected = _select_columns([name for name, _ in metrics], columns, None)
         projection = ", ".join(f"s.{quote_identifier(column)}" for column in selected)
-        training, training_stats = _normal_sample(
+        training, training_stats, training_missing = _normal_sample(
             conn, projection, order_column, label=normal_label, excluded_labels=excluded_labels, boot_id=boot_id,
             since=train_since, until=train_until, limit=sample_limit, rng=rng,
         )
-        calibration, calibration_stats = _normal_sample(
+        calibration, calibration_stats, calibration_missing = _normal_sample(
             conn, projection, order_column, label=normal_label, excluded_labels=excluded_labels, boot_id=boot_id,
             since=train_until, until=calibration_until, limit=sample_limit, rng=rng,
         )
     if len(training) < 2 or not calibration:
-        raise ValueError("au moins deux mesures d'entraînement et une mesure de calibration complètes sont requises")
+        raise ValueError(
+            "au moins deux mesures d'entraînement et une mesure de calibration complètes sont requises "
+            f"({training_stats['complete']} à l'entraînement, {calibration_stats['complete']} à la calibration)"
+        )
 
     train_values = np.asarray(training, dtype=float)
     calibration_values = np.asarray(calibration, dtype=float)
@@ -162,6 +173,10 @@ def train_detector(
         "calibration_until": calibration_until,
         "training": training_stats,
         "calibration": calibration_stats,
+        "missing_by_metric": {
+            "training": dict(zip(selected, training_missing)),
+            "calibration": dict(zip(selected, calibration_missing)),
+        },
         "median_rmse": {
             "training": float(np.median(training_scores)),
             "calibration": float(np.median(calibration_scores)),
@@ -278,6 +293,7 @@ def score_detector(
 
     total = complete = anomalous = unscored_positives = unscored_negatives = 0
     unlabelled = conflicting = 0
+    missing = [0] * len(detector.columns)
     tp = fp = fn = tn = 0
     eval_scores: list[tuple[float, bool]] = []
     with read_snapshot(db) as conn:
@@ -327,9 +343,11 @@ def score_detector(
                         else:
                             fp += prediction
                             tn += 1 - prediction
-                elif classification is not None:
-                    unscored_positives += classification
-                    unscored_negatives += 1 - classification
+                else:
+                    _count_missing(row[5:], missing)
+                    if classification is not None:
+                        unscored_positives += classification
+                        unscored_negatives += 1 - classification
                 if writer is not None:
                     writer.writerow([ts, boot, sample_id, score, sensor, prediction, classification])
 
@@ -343,6 +361,7 @@ def score_detector(
         "samples": total,
         "scored_samples": complete,
         "unscored_samples": unscored,
+        "missing_by_metric": dict(zip(detector.columns, missing)),
         "anomalous_samples": anomalous,
     }
     if eval_label is not None:

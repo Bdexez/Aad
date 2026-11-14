@@ -18,11 +18,11 @@ from typing import TextIO
 
 from .analysis_core import _is_finite_number, _numeric_metrics
 from .database import (
-    SnapshotSource, has_label_boot_id, label_applies_sql, read_snapshot, resolve_boot_id, sample_filter_sql,
+    SnapshotSource, has_label_boot_id, read_snapshot, resolve_boot_id, sample_filter_sql,
     validate_epoch_ms, validate_time_range,
 )
 from .detector import (
-    _evaluation_labels, _f1_metrics, _label_exists_clause, _read_model_json,
+    _evaluation_labels, _excluded_labels, _f1_metrics, _label_exists_clause, _read_model_json,
     _roc_pr_auc, _scoped_where, _select_columns,
 )
 from .export import _output
@@ -62,12 +62,8 @@ def _normal_sample(
     scoped_labels = has_label_boot_id(conn)
     where, params = _scoped_where(
         boot_id=boot_id, since=since, until=until, label=label, boot_scoped=scoped_labels,
+        exclude_labels=excluded_labels,
     )
-    if excluded_labels:
-        placeholders = ", ".join("?" for _ in excluded_labels)
-        match = label_applies_sql(boot_scoped=scoped_labels)
-        where += f" AND NOT EXISTS (SELECT 1 FROM labels AS l WHERE l.label IN ({placeholders}) AND {match})"
-        params.extend(excluded_labels)
     cursor = conn.execute(
         f"SELECT {projection} FROM samples AS s{where} ORDER BY s.ts, s.{quote_identifier(order_column)}",
         params,
@@ -117,9 +113,7 @@ def train_detector(
     validate_time_range(train_since, train_until)
     validate_time_range(train_until, calibration_until)
     normal_label = normal_label.strip()
-    excluded_labels = tuple(dict.fromkeys(label.strip() for label in exclude_labels))
-    if "" in excluded_labels:
-        raise ValueError("--exclude-label ne peut pas être vide")
+    excluded_labels = _excluded_labels(exclude_labels)
     if normal_label in excluded_labels:
         raise ValueError("le label normal ne peut pas faire partie de --exclude-label")
     if not normal_label or not 0 < quantile < 1 or sample_limit < 2 or epochs < 1 or seed < 0:

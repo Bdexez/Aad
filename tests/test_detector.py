@@ -447,6 +447,17 @@ class BaselineDetectorTest(unittest.TestCase):
         )
         self.assertEqual(result["target"]["anomalous_samples"], 1)
 
+        for start in (1000, 23000):
+            self.storage.end_label(start + 1000, self.storage.start_label(start, "maintenance"))
+        excluded = tune_threshold(
+            self.db, **common, baseline_until=11000, calibration_quantile=0.75, exclude_labels=["maintenance"],
+        )
+        self.assertEqual(excluded["samples"], 3)
+        result = detect_anomalies(
+            self.db, **common, baseline_until=11000, exclude_labels=["maintenance"],
+        )
+        self.assertEqual((result["baseline"]["samples"], result["target"]["samples"]), (9, 4))
+
     def test_group_by_fits_separate_regime_baselines_and_persists_in_model(self):
         self.storage.ensure_columns(["is_gaming"])
         # Référence : repos (is_gaming=0) ≈ 45°C ± 1, jeu (is_gaming=1) ≈ 75°C ± 1

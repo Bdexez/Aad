@@ -163,6 +163,13 @@ def _evaluation_labels(positive: str | None, negative: str | None) -> tuple[str 
     return positive, negative
 
 
+def _excluded_labels(labels: Sequence[str]) -> tuple[str, ...]:
+    normalized = tuple(dict.fromkeys(label.strip() for label in labels))
+    if "" in normalized:
+        raise ValueError("--exclude-label ne peut pas être vide")
+    return normalized
+
+
 def _validate_output_paths(*paths: str | pathlib.Path | None) -> None:
     seen: set[pathlib.Path] = set()
     for path in paths:
@@ -184,12 +191,19 @@ def _scoped_where(
     until: int | None = None,
     label: str | None = None,
     boot_scoped: bool = False,
+    exclude_labels: Sequence[str] = (),
 ) -> tuple[str, list[str | int]]:
     where, params = sample_filter_sql(boot_id=boot_id, since=since, until=until, alias="s")
     if label is not None:
         clause, l_params = _label_exists_clause(label, boot_scoped=boot_scoped)
         where = (where + " AND " + clause) if where else (" WHERE " + clause)
         params.extend(l_params)
+    if exclude_labels:
+        placeholders = ", ".join("?" for _ in exclude_labels)
+        match = label_applies_sql(boot_scoped=boot_scoped)
+        clause = f"NOT EXISTS (SELECT 1 FROM labels AS l WHERE l.label IN ({placeholders}) AND {match})"
+        where += (" AND " if where else " WHERE ") + clause
+        params.extend(exclude_labels)
     return where, params
 
 
@@ -422,6 +436,7 @@ def detect_anomalies(
     baseline_boot: str | None = None,
     baseline_since: int | None = None,
     baseline_until: int | None = None,
+    exclude_labels: Sequence[str] = (),
     boot_id: str | None = None,
     since: int | None = None,
     until: int | None = None,
@@ -473,12 +488,17 @@ def detect_anomalies(
     baseline_label = _normalize_label(baseline_label, "--baseline-label")
     target_label = _normalize_label(target_label, "--target-label")
     eval_label, negative_label = _evaluation_labels(eval_label, negative_label)
+    exclude_labels = _excluded_labels(exclude_labels)
+    if baseline_label in exclude_labels:
+        raise ValueError("le label de référence ne peut pas faire partie de --exclude-label")
+    if load_model is not None and exclude_labels:
+        raise ValueError("--exclude-label s'applique à l'ajustement d'une nouvelle référence")
 
     with read_snapshot(db) as conn:
         scoped_labels = has_label_boot_id(conn)
         base_where, base_params = _scoped_where(
             boot_id=baseline_boot, since=baseline_since, until=baseline_until, label=baseline_label,
-            boot_scoped=scoped_labels,
+            boot_scoped=scoped_labels, exclude_labels=exclude_labels,
         )
         target_where, target_params = _scoped_where(
             boot_id=boot_id, since=since, until=until, label=target_label, boot_scoped=scoped_labels,
@@ -521,6 +541,7 @@ def detect_anomalies(
             grouped_fitted = {key: {fb.column: fb for fb in columns} for key, columns in grouped_lists.items()}
             baseline_meta = {
                 "label": baseline_label,
+                "excluded_labels": list(exclude_labels),
                 "boot_id": baseline_boot,
                 "window": {"since": baseline_since, "until": baseline_until},
                 "control_for": control_for,
@@ -894,6 +915,7 @@ def tune_threshold(
     baseline_boot: str | None = None,
     baseline_since: int | None = None,
     baseline_until: int | None = None,
+    exclude_labels: Sequence[str] = (),
     boot_id: str | None = None,
     since: int | None = None,
     until: int | None = None,
@@ -923,9 +945,14 @@ def tune_threshold(
     baseline_label = _normalize_label(baseline_label, "--baseline-label")
     target_label = _normalize_label(target_label, "--target-label")
     eval_label, negative_label = _evaluation_labels(eval_label, negative_label)
+    exclude_labels = _excluded_labels(exclude_labels)
+    if baseline_label in exclude_labels or (calibration_quantile is not None and target_label in exclude_labels):
+        raise ValueError("un label sélectionné pour la référence ou la calibration figure aussi dans --exclude-label")
     if calibration_quantile is None:
         if eval_label is None:
             raise ValueError("renseignez --eval-label pour calibrer par F1")
+        if load_model is not None and exclude_labels:
+            raise ValueError("--exclude-label nécessite une nouvelle référence ou une calibration par quantile")
     else:
         if not 0 < calibration_quantile < 1:
             raise ValueError("--calibrate-quantile doit être compris strictement entre 0 et 1")
@@ -945,10 +972,11 @@ def tune_threshold(
         scoped_labels = has_label_boot_id(conn)
         base_where, base_params = _scoped_where(
             boot_id=baseline_boot, since=baseline_since, until=baseline_until, label=baseline_label,
-            boot_scoped=scoped_labels,
+            boot_scoped=scoped_labels, exclude_labels=exclude_labels,
         )
         target_where, target_params = _scoped_where(
             boot_id=boot_id, since=since, until=until, label=target_label, boot_scoped=scoped_labels,
+            exclude_labels=exclude_labels if calibration_quantile is not None else (),
         )
         metrics, order_col = _numeric_metrics(conn)
         numeric_names = [name for name, _ in metrics]
@@ -1051,6 +1079,7 @@ def tune_threshold(
         return {
             "target": {"label": target_label, "boot_id": boot_id, "since": since, "until": until},
             "quantile": calibration_quantile,
+            "excluded_labels": list(exclude_labels),
             "quantile_score": calibration_score,
             "threshold": threshold,
             "samples": len(scored),
@@ -1090,6 +1119,7 @@ def tune_threshold(
     return {
         "eval_label": eval_label,
         "negative_label": negative_label,
+        "excluded_labels": list(exclude_labels),
         "samples": len(scored),
         "scored_samples": scored_samples,
         "unscored_samples": len(scored) - scored_samples,
@@ -1114,6 +1144,7 @@ def benchmark_configs(
     baseline_boot: str | None = None,
     baseline_since: int | None = None,
     baseline_until: int | None = None,
+    exclude_labels: Sequence[str] = (),
     boot_id: str | None = None,
     since: int | None = None,
     until: int | None = None,
@@ -1132,6 +1163,7 @@ def benchmark_configs(
     eval_label, negative_label = _evaluation_labels(eval_label, negative_label)
     if eval_label is None:
         raise ValueError("renseignez --eval-label pour comparer les configurations")
+    exclude_labels = _excluded_labels(exclude_labels)
     variants: list[tuple[str, str | None, str | None]] = [("raw", None, None)]
     if control_for is not None:
         variants.append((f"control({control_for})", control_for, None))
@@ -1152,6 +1184,7 @@ def benchmark_configs(
                     baseline_boot=baseline_boot,
                     baseline_since=baseline_since,
                     baseline_until=baseline_until,
+                    exclude_labels=exclude_labels,
                     boot_id=boot_id,
                     since=since,
                     until=until,
@@ -1195,6 +1228,7 @@ def benchmark_configs(
     return {
         "eval_label": eval_label,
         "negative_label": negative_label,
+        "excluded_labels": list(exclude_labels),
         "min_samples": min_samples,
         "max_gap_ms": max_gap_ms,
         "best": runs[0] if runs else None,
@@ -1296,6 +1330,8 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser.add_argument("--baseline-boot", help="boot_id de référence")
     parser.add_argument("--baseline-since", type=int, help="début référence (epoch ms inclusif)")
     parser.add_argument("--baseline-until", type=int, help="fin référence (epoch ms exclusif)")
+    parser.add_argument("--exclude-label", action="append", default=[],
+                        help="retirer un label de la référence et de la calibration normale, option répétable")
     parser.add_argument("--boot", dest="boot_id", help="limiter la cible à un boot_id")
     parser.add_argument("--latest-boot", action="store_true", help="limiter la cible au boot le plus récent")
     parser.add_argument("--since", type=int, help="début cible (epoch ms inclusif)")
@@ -1401,6 +1437,7 @@ def main(argv: Sequence[str] | None = None) -> None:
                 baseline_boot=args.baseline_boot,
                 baseline_since=args.baseline_since,
                 baseline_until=args.baseline_until,
+                exclude_labels=args.exclude_label,
                 boot_id=boot_id,
                 since=since,
                 until=until,
@@ -1425,6 +1462,7 @@ def main(argv: Sequence[str] | None = None) -> None:
                 baseline_boot=args.baseline_boot,
                 baseline_since=args.baseline_since,
                 baseline_until=args.baseline_until,
+                exclude_labels=args.exclude_label,
                 boot_id=boot_id,
                 since=since,
                 until=until,
@@ -1449,6 +1487,7 @@ def main(argv: Sequence[str] | None = None) -> None:
                 baseline_boot=args.baseline_boot,
                 baseline_since=args.baseline_since,
                 baseline_until=args.baseline_until,
+                exclude_labels=args.exclude_label,
                 boot_id=boot_id,
                 since=since,
                 until=until,

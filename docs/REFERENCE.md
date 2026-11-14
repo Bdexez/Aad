@@ -357,6 +357,8 @@ metrics for rows with scores. ROC-AUC and average precision use scored rows.
 With `--negative-label`, detection, threshold tuning and benchmarks evaluate
 rows carrying exactly one of the positive and negative labels. The reports
 count unlabelled and conflicting rows separately.
+`--exclude-label` removes matching rows from a newly fitted reference and from
+normal quantile calibration. Standard detection still scores the full target.
 An episode matches a ground-truth window when a sample in that episode carries
 the evaluation label for that window.
 Candidate annotations written by `--export-labels` retain the detected episode's boot.

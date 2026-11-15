@@ -334,11 +334,12 @@ def _score_sample(
     control_value: float | None,
     direction: str,
     contributions: list[tuple[str, float, float, float, float]] | None = None,
+    signed_residuals: list[float | None] | None = None,
 ) -> tuple[float, float, str] | None:
     max_abs = sq_sum = 0.0
     top_sensor = ""
     n_obs = 0
-    for base_fb, value in zip(fitted, values):
+    for index, (base_fb, value) in enumerate(zip(fitted, values)):
         if not _is_finite_number(value):
             continue
         fb = active_group.get(base_fb.column, base_fb) if active_group is not None else base_fb
@@ -350,6 +351,8 @@ def _score_sample(
         z = (value - expected) / fb.scale
         if not math.isfinite(z):
             continue
+        if signed_residuals is not None:
+            signed_residuals[index] = z
         magnitude = _directional_mag(z, direction)
         if magnitude > max_abs:
             max_abs = magnitude
@@ -460,6 +463,7 @@ def detect_anomalies(
     load_model: str | pathlib.Path | None = None,
     save_model: str | pathlib.Path | None = None,
     export_scores: str | pathlib.Path | None = None,
+    include_residuals: bool = False,
     export_labels: str | pathlib.Path | None = None,
     label_name: str = "candidate_anomaly",
 ) -> dict:
@@ -474,6 +478,8 @@ def detect_anomalies(
         raise ValueError("--max-gap-ms doit être >= 1")
     if export_labels is not None and not label_name.strip():
         raise ValueError("--label-name ne peut pas être vide")
+    if include_residuals and export_scores is None:
+        raise ValueError("--include-residuals nécessite --export-scores")
     if not math.isfinite(threshold) or threshold <= 0:
         raise ValueError("--threshold doit être un nombre fini > 0")
     if min_samples < 1:
@@ -654,9 +660,12 @@ def detect_anomalies(
         with _output(scores_path) if scores_path is not None else nullcontext() as scores_stream:
             scores_writer = csv.writer(scores_stream, lineterminator="\n") if scores_stream is not None else None
             if scores_writer is not None:
-                scores_writer.writerow([
+                header = [
                     "ts", "boot_id", "score", "max_abs_z", "rms_z", "top_sensor", "exceeds_threshold", "sample_id",
-                ])
+                ]
+                if include_residuals:
+                    header.extend(f"residual_{feature.column}" for feature in fitted)
+                scores_writer.writerow(header)
             smooth_window: deque[float] = deque(maxlen=smooth)
             previous: tuple[str, int] | None = None
             for row in cursor:
@@ -684,9 +693,10 @@ def detect_anomalies(
 
                 active_group = grouped_fitted.get(str(grp_val)) if (has_group and grp_val is not None) else None
                 z_obs: list[tuple[str, float, float, float, float]] = []
+                signed_residuals: list[float | None] | None = [None] * n_feat if include_residuals else None
                 sample = _score_sample(
                     fitted, values, active_group=active_group, control_value=ctrl_val,
-                    direction=direction, contributions=z_obs,
+                    direction=direction, contributions=z_obs, signed_residuals=signed_residuals,
                 )
                 if sample is not None:
                     scored_samples += 1
@@ -705,7 +715,7 @@ def detect_anomalies(
 
                 exceeds = sample is not None and sample_score >= threshold
                 if scores_writer is not None:
-                    scores_writer.writerow([
+                    record = [
                         ts,
                         boot,
                         f"{sample_score:.6f}" if sample is not None else "",
@@ -714,7 +724,10 @@ def detect_anomalies(
                         top_sensor,
                         int(exceeds),
                         sample_key if order_col == "sample_id" else None,
-                    ])
+                    ]
+                    if signed_residuals is not None:
+                        record.extend(signed_residuals)
+                    scores_writer.writerow(record)
 
                 if exceeds:
                     if run_len == 0:
@@ -1383,6 +1396,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser.add_argument("--load-model", type=pathlib.Path, help="charger un modèle JSON existant")
     parser.add_argument("--export-scores", type=pathlib.Path,
                         help="exporter les scores d'anomalie par échantillon en CSV")
+    parser.add_argument("--include-residuals", action="store_true", help="ajouter les z-scores signés par capteur au CSV")
     parser.add_argument("--export-curve", type=pathlib.Path,
                         help="exporter la courbe ROC/PR par seuil en CSV (avec --tune-threshold)")
     parser.add_argument("--export-labels", type=pathlib.Path,
@@ -1425,6 +1439,8 @@ def main(argv: Sequence[str] | None = None) -> None:
         parser.error("--benchmark nécessite une référence --baseline-* (pas --load-model)")
     if args.export_curve is not None and not args.tune_threshold:
         parser.error("--export-curve nécessite --tune-threshold")
+    if args.include_residuals and args.export_scores is None:
+        parser.error("--include-residuals nécessite --export-scores")
     if args.thresholds is not None and not (args.tune_threshold or args.benchmark):
         parser.error("--thresholds nécessite --tune-threshold ou --benchmark")
     if args.max_fpr is not None and not (args.tune_threshold or args.benchmark):
@@ -1534,6 +1550,7 @@ def main(argv: Sequence[str] | None = None) -> None:
                 load_model=args.load_model,
                 save_model=args.save_model,
                 export_scores=args.export_scores,
+                include_residuals=args.include_residuals,
                 export_labels=args.export_labels,
                 label_name=args.label_name,
             )

@@ -367,6 +367,8 @@ An episode matches a ground-truth window when a sample in that episode carries
 the evaluation label for that window.
 Candidate annotations written by `--export-labels` retain the detected episode's boot.
 `--export-scores` includes `sample_id` for joining scores to the original measurements.
+`--include-residuals` adds signed per-sensor z-scores to that CSV, including
+measurements whose direction contributes zero to the aggregate score.
 `--check-model` reports schema compatibility and finite observation counts in the target window.
 
 ### Neural autoencoder

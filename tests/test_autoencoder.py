@@ -212,7 +212,7 @@ class NeuralDetectorTest(unittest.TestCase):
         with redirect_stdout(io.StringIO()) as out:
             main([
                 "autoencoder", "score", "--db", str(self.db), "--model", str(self.model),
-                "--eval-label", "cooling_failure", "--export-scores", str(scores),
+                "--eval-label", "cooling_failure", "--export-scores", str(scores), "--include-residuals",
             ])
         summary = json.loads(out.getvalue())
         self.assertEqual(summary["target"]["since"], 900)
@@ -226,4 +226,8 @@ class NeuralDetectorTest(unittest.TestCase):
             records = list(csv.DictReader(stream))
         self.assertEqual([r["ts"] for r in records], ["900", "901", "902"])
         self.assertEqual(records[1]["top_sensor"], "temp_c")
+        residuals = [float(records[1][f"residual_{column}"]) for column in self.columns]
+        self.assertGreater(residuals[0], 0)
+        self.assertAlmostEqual(float(records[1]["reconstruction_rmse"]), (sum(r * r for r in residuals) / 3) ** 0.5)
         self.assertEqual(records[2]["reconstruction_rmse"], "")
+        self.assertEqual(records[2]["residual_temp_c"], "")

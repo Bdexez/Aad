@@ -400,6 +400,8 @@ little-endian float64, so repeated runs can verify their inputs.
 `--eval-label` reports precision, recall and F1 both across the full target
 and under `scored_only`. ROC-AUC and average precision use scored rows.
 The summary counts incomplete inputs, including how many carry the evaluation label.
+`--include-residuals` adds one column per sensor to `--export-scores`. These
+columns contain the standardized reading minus its reconstruction.
 Use `--negative-label normal` with `--eval-label` to evaluate confirmed
 negatives. The report counts rows carrying neither label or both labels
 outside the confusion metrics.

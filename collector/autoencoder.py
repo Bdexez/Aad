@@ -279,17 +279,23 @@ def score_detector(
     eval_label: str | None = None,
     negative_label: str | None = None,
     csv_target: TextIO | None = None,
+    include_residuals: bool = False,
 ) -> dict:
     """Score les mesures complètes et compte séparément celles qui sont incomplètes."""
     if since is None:
         since = detector.calibration_until
     validate_time_range(since, until)
     eval_label, negative_label = _evaluation_labels(eval_label, negative_label)
+    if include_residuals and csv_target is None:
+        raise ValueError("--include-residuals nécessite --export-scores")
     where, params = sample_filter_sql(boot_id=boot_id, since=since, until=until, alias="s")
 
     writer = csv.writer(csv_target, lineterminator="\n") if csv_target is not None else None
     if writer is not None:
-        writer.writerow(["ts", "boot_id", "sample_id", "reconstruction_rmse", "top_sensor", "anomalous", "eval_positive"])
+        header = ["ts", "boot_id", "sample_id", "reconstruction_rmse", "top_sensor", "anomalous", "eval_positive"]
+        if include_residuals:
+            header.extend(f"residual_{column}" for column in detector.columns)
+        writer.writerow(header)
 
     total = complete = anomalous = unscored_positives = unscored_negatives = 0
     unlabelled = conflicting = 0
@@ -317,8 +323,8 @@ def score_detector(
             complete_rows = [_is_complete(row[5:]) for row in rows]
             values = [row[5:] for row, valid in zip(rows, complete_rows) if valid]
             if values:
-                residuals = abs(detector.network.residuals(values))
-                scores = iter(zip(_root_mean_square(residuals), residuals.argmax(axis=1)))
+                residuals = detector.network.residuals(values)
+                scores = iter(zip(_root_mean_square(residuals), abs(residuals).argmax(axis=1), residuals))
             for row, valid in zip(rows, complete_rows):
                 ts, boot, sample_id, positive, negative = row[:5]
                 classification = positive if eval_label is not None else None
@@ -328,8 +334,9 @@ def score_detector(
                     unlabelled += 1 - positive
                 total += 1
                 score = sensor = prediction = None
+                sensor_residuals = None
                 if valid:
-                    raw_score, sensor_index = next(scores)
+                    raw_score, sensor_index, sensor_residuals = next(scores)
                     score = float(raw_score)
                     sensor = detector.columns[sensor_index]
                     prediction = int(score > detector.threshold)
@@ -349,7 +356,13 @@ def score_detector(
                         unscored_positives += classification
                         unscored_negatives += 1 - classification
                 if writer is not None:
-                    writer.writerow([ts, boot, sample_id, score, sensor, prediction, classification])
+                    record = [ts, boot, sample_id, score, sensor, prediction, classification]
+                    if include_residuals:
+                        if sensor_residuals is None:
+                            record.extend([None] * len(detector.columns))
+                        else:
+                            record.extend(float(value) for value in sensor_residuals)
+                    writer.writerow(record)
 
     unscored = total - complete
     result = {
@@ -470,6 +483,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         sub.add_argument("--eval-label", required=sub is compare, help="label positif comparé aux scores")
         sub.add_argument("--negative-label", help="limiter l'évaluation aux mesures portant un des deux labels")
     score.add_argument("--export-scores", help="nouveau fichier CSV, ou - pour stdout")
+    score.add_argument("--include-residuals", action="store_true", help="ajouter les erreurs signées par capteur au CSV")
     inspect.add_argument("--model", type=pathlib.Path, required=True, help="fichier modèle JSON")
     compare.add_argument("--models", nargs="+", type=pathlib.Path, required=True, help="fichiers modèles JSON à comparer")
 
@@ -518,6 +532,7 @@ def main(argv: Sequence[str] | None = None) -> None:
                 result = score_detector(
                     args.db, detector, boot_id=boot_id, since=args.since, until=args.until,
                     eval_label=args.eval_label, negative_label=args.negative_label, csv_target=target,
+                    include_residuals=args.include_residuals,
                 )
             stream = sys.stderr if args.export_scores == "-" else sys.stdout
     except (ValueError, OSError, sqlite3.Error, ArithmeticError) as exc:

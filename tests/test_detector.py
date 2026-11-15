@@ -383,6 +383,23 @@ class BaselineDetectorTest(unittest.TestCase):
         )
         self.assertAlmostEqual(reloaded["evaluation"]["f1"], 1.0)
 
+    def test_calibration_respects_an_explicit_false_positive_ceiling(self):
+        self.seed_experiment()
+        options = dict(baseline_label="normal", since=11000, eval_label="airflow_blocked", min_samples=1)
+        result = tune_threshold(self.db, **options, thresholds=[4, 50], max_false_positive_rate=0.0)
+        self.assertAlmostEqual(result["grid"][0]["false_positive_rate"], 1 / 3)
+        self.assertEqual((result["feasible_thresholds"], result["best"]["threshold"]), (1, 50))
+        self.assertIsNone(tune_threshold(self.db, **options, thresholds=[4], max_false_positive_rate=0.0)["best"])
+
+        with redirect_stdout(io.StringIO()) as out:
+            detector_module.main([
+                "--db", str(self.db), "--baseline-label", "normal", "--since", "11000",
+                "--eval-label", "airflow_blocked", "--min-samples", "1", "--tune-threshold",
+                "--thresholds", "4", "--max-fpr", "0",
+            ])
+        self.assertIn("aucun seuil admissible", out.getvalue())
+        self.assertIsNone(benchmark_configs(self.db, **options, thresholds=[4], max_false_positive_rate=0)["best"])
+
     def test_tune_threshold_selects_optimal_f1_threshold(self):
         self.seed_experiment()
         tuned = tune_threshold(

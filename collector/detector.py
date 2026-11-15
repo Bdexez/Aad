@@ -913,6 +913,7 @@ def tune_threshold(
     eval_label: str | None = None,
     negative_label: str | None = None,
     calibration_quantile: float | None = None,
+    max_false_positive_rate: float | None = None,
     baseline_label: str | None = None,
     baseline_boot: str | None = None,
     baseline_since: int | None = None,
@@ -964,6 +965,11 @@ def tune_threshold(
             raise ValueError("spécifiez --target-label ou une fenêtre --since/--until normale pour la calibration")
     if min_samples < 1:
         raise ValueError("--min-samples doit être >= 1")
+    if max_false_positive_rate is not None:
+        if not 0 <= max_false_positive_rate <= 1:
+            raise ValueError("--max-fpr doit être compris entre 0 et 1")
+        if calibration_quantile is not None:
+            raise ValueError("--max-fpr s'applique à la calibration par F1")
     grid = list(_DEFAULT_TUNE_THRESHOLDS if thresholds is None else thresholds)
     if not grid or any(not math.isfinite(t) or t <= 0 for t in grid):
         raise ValueError("--thresholds doit contenir des nombres finis > 0")
@@ -1094,13 +1100,19 @@ def tune_threshold(
         }
 
     results = [_evaluate_scores_at_threshold(scored, t, min_samples) for t in sorted(set(grid))]
+    feasible = [
+        row for row in results
+        if max_false_positive_rate is None
+        or (row["false_positive_rate"] is not None and row["false_positive_rate"] <= max_false_positive_rate)
+    ]
     best = max(
-        results,
+        feasible,
         key=lambda r: (
             r["f1"] if r["f1"] is not None else -1.0,
             r["precision"] if r["precision"] is not None else -1.0,
             r["threshold"],
         ),
+        default=None,
     )
     scored_samples = sum(score is not None for _, score, _ in scored)
     eval_scores = [(score, pos) for _, score, pos in scored if score is not None and pos is not None]
@@ -1120,6 +1132,8 @@ def tune_threshold(
     return {
         "eval_label": eval_label,
         "negative_label": negative_label,
+        "max_false_positive_rate": max_false_positive_rate,
+        "feasible_thresholds": len(feasible),
         "excluded_labels": list(exclude_labels),
         "samples": len(scored),
         "scored_samples": scored_samples,
@@ -1141,6 +1155,7 @@ def benchmark_configs(
     *,
     eval_label: str,
     negative_label: str | None = None,
+    max_false_positive_rate: float | None = None,
     baseline_label: str | None = None,
     baseline_boot: str | None = None,
     baseline_since: int | None = None,
@@ -1181,6 +1196,7 @@ def benchmark_configs(
                     conn,
                     eval_label=eval_label,
                     negative_label=negative_label,
+                    max_false_positive_rate=max_false_positive_rate,
                     baseline_label=baseline_label,
                     baseline_boot=baseline_boot,
                     baseline_since=baseline_since,
@@ -1201,6 +1217,7 @@ def benchmark_configs(
                     thresholds=thresholds,
                     min_samples=min_samples,
                 )
+                best = tuned["best"] or {}
                 runs.append({
                     "name": f"{name}/{mode}",
                     "control_for": ctrl,
@@ -1212,15 +1229,16 @@ def benchmark_configs(
                     "conflicting_samples": tuned["conflicting_samples"],
                     "roc_auc": tuned["roc_auc"],
                     "pr_auc": tuned["pr_auc"],
-                    "best_threshold": tuned["best"]["threshold"],
-                    "best_f1": tuned["best"]["f1"],
-                    "best_precision": tuned["best"]["precision"],
-                    "best_recall": tuned["best"]["recall"],
-                    "best_false_positive_rate": tuned["best"]["false_positive_rate"],
+                    "best_threshold": best.get("threshold"),
+                    "best_f1": best.get("f1"),
+                    "best_precision": best.get("precision"),
+                    "best_recall": best.get("recall"),
+                    "best_false_positive_rate": best.get("false_positive_rate"),
                 })
 
     runs.sort(
         key=lambda r: (
+            r["best_threshold"] is None,
             -(r["pr_auc"] if r["pr_auc"] is not None else -1.0),
             -(r["roc_auc"] if r["roc_auc"] is not None else -1.0),
             -(r["best_f1"] if r["best_f1"] is not None else -1.0),
@@ -1230,10 +1248,11 @@ def benchmark_configs(
     return {
         "eval_label": eval_label,
         "negative_label": negative_label,
+        "max_false_positive_rate": max_false_positive_rate,
         "excluded_labels": list(exclude_labels),
         "min_samples": min_samples,
         "max_gap_ms": max_gap_ms,
-        "best": runs[0] if runs else None,
+        "best": runs[0] if runs and runs[0]["best_threshold"] is not None else None,
         "runs": runs,
     }
 
@@ -1383,6 +1402,7 @@ def main(argv: Sequence[str] | None = None) -> None:
                         help="afficher les paramètres appris de --load-model sans ouvrir de base")
     parser.add_argument("--thresholds", nargs="+", type=float,
                         help="grille de seuils personnalisée pour --tune-threshold")
+    parser.add_argument("--max-fpr", type=float, help="plafond du taux de faux positifs lors de la calibration par F1")
     parser.add_argument("--output", default="-",
                         help="nouveau fichier de sortie, ou - pour stdout (défaut)")
     parser.add_argument("--json", action="store_true", help="sortie JSON pour les scripts")
@@ -1407,6 +1427,8 @@ def main(argv: Sequence[str] | None = None) -> None:
         parser.error("--export-curve nécessite --tune-threshold")
     if args.thresholds is not None and not (args.tune_threshold or args.benchmark):
         parser.error("--thresholds nécessite --tune-threshold ou --benchmark")
+    if args.max_fpr is not None and not (args.tune_threshold or args.benchmark):
+        parser.error("--max-fpr nécessite --tune-threshold ou --benchmark")
     score_only_options = args.save_model, args.export_scores, args.export_labels
     alternate_mode = any((
         args.tune_threshold, args.benchmark, args.calibrate_quantile is not None,
@@ -1435,6 +1457,7 @@ def main(argv: Sequence[str] | None = None) -> None:
                 args.db,
                 eval_label=args.eval_label,
                 negative_label=args.negative_label,
+                max_false_positive_rate=args.max_fpr,
                 baseline_label=args.baseline_label,
                 baseline_boot=args.baseline_boot,
                 baseline_since=args.baseline_since,
@@ -1460,6 +1483,7 @@ def main(argv: Sequence[str] | None = None) -> None:
                 eval_label=args.eval_label,
                 negative_label=args.negative_label,
                 calibration_quantile=args.calibrate_quantile,
+                max_false_positive_rate=args.max_fpr,
                 baseline_label=args.baseline_label,
                 baseline_boot=args.baseline_boot,
                 baseline_since=args.baseline_since,
@@ -1555,9 +1579,11 @@ def main(argv: Sequence[str] | None = None) -> None:
             fmt = lambda v: "n/a" if v is None else f"{v:.3f}"
             print(f"Benchmark ({result['eval_label']}, {len(result['runs'])} configurations) :", file=stream)
             for row in result["runs"]:
+                cutoff = row["best_threshold"]
+                threshold_text = f"z>={cutoff}" if cutoff is not None else "aucun seuil admissible"
                 print(
                     f"  {row['name']:34} pr_auc={fmt(row['pr_auc'])} roc_auc={fmt(row['roc_auc'])} "
-                    f"best_f1={fmt(row['best_f1'])} (z>={row['best_threshold']})",
+                    f"best_f1={fmt(row['best_f1'])} ({threshold_text})",
                     file=stream,
                 )
             return
@@ -1573,12 +1599,15 @@ def main(argv: Sequence[str] | None = None) -> None:
         if args.tune_threshold:
             fmt = lambda v: "n/a" if v is None else f"{v:.3f}"
             best = result["best"]
-            print(
-                f"Calibration ({result['eval_label']}, {result['samples']} mesures) — "
-                f"meilleur seuil : z >= {best['threshold']} (f1={fmt(best['f1'])}, "
-                f"precision={fmt(best['precision'])}, recall={fmt(best['recall'])})",
-                file=stream,
-            )
+            headline = f"Calibration ({result['eval_label']}, {result['samples']} mesures)"
+            if best is None:
+                print(f"{headline} — aucun seuil admissible au plafond de faux positifs", file=stream)
+            else:
+                print(
+                    f"{headline} — meilleur seuil : z >= {best['threshold']} (f1={fmt(best['f1'])}, "
+                    f"precision={fmt(best['precision'])}, recall={fmt(best['recall'])})",
+                    file=stream,
+                )
             for row in result["grid"]:
                 print(
                     f"  z >= {row['threshold']:4.1f} : episodes={row['episodes']}, "

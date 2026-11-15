@@ -355,6 +355,9 @@ and reports unscored positives. Top-level F1 uses the full target, treating
 unscored rows as negative predictions. `scored_only` reports the confusion
 metrics for rows with scores. ROC-AUC and average precision use scored rows.
 `false_positive_rate` is the fraction of evaluated negatives that raised an alert.
+`--max-fpr 0.01` limits F1-based threshold selection and benchmarking to
+thresholds with at most 1% false positives. The full grid remains available
+when every tested threshold exceeds the limit or the target has no evaluated negatives.
 With `--negative-label`, detection, threshold tuning and benchmarks evaluate
 rows carrying exactly one of the positive and negative labels. The reports
 count unlabelled and conflicting rows separately.

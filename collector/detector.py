@@ -336,7 +336,7 @@ def _score_sample(
     contributions: list[tuple[str, float, float, float, float]] | None = None,
     signed_residuals: list[float | None] | None = None,
 ) -> tuple[float, float, str] | None:
-    max_abs = sq_sum = 0.0
+    max_abs = scaled_squares = 0.0
     top_sensor = ""
     n_obs = 0
     for index, (base_fb, value) in enumerate(zip(fitted, values)):
@@ -355,15 +355,28 @@ def _score_sample(
             signed_residuals[index] = z
         magnitude = _directional_mag(z, direction)
         if magnitude > max_abs:
+            # Accumule les carrés à l'échelle du plus grand z pour éviter le débordement.
+            ratio = max_abs / magnitude
+            scaled_squares = 1.0 + scaled_squares * ratio * ratio
             max_abs = magnitude
             top_sensor = fb.column
-        sq_sum += magnitude * magnitude
+        elif max_abs:
+            ratio = magnitude / max_abs
+            scaled_squares += ratio * ratio
         n_obs += 1
         if contributions is not None and magnitude > 0.0:
             contributions.append((fb.column, magnitude, z, value, expected))
     if not n_obs:
         return None
-    return max_abs, math.sqrt(sq_sum / n_obs), top_sensor
+    return max_abs, max_abs * math.sqrt(min(1.0, scaled_squares / n_obs)), top_sensor
+
+
+def _mean_score(scores: deque[float]) -> float:
+    total = sum(scores)
+    if math.isfinite(total):
+        return total / len(scores)
+    peak = max(scores)
+    return peak * min(1.0, sum(score / peak for score in scores) / len(scores))
 
 
 def _select_columns(
@@ -601,14 +614,14 @@ def detect_anomalies(
         run_key_start = run_key_end = 0
         run_len = 0
         run_peak = 0.0
-        run_rms_sum = 0.0
+        run_rms_mean = 0.0
         run_eval_pos = 0
         run_eval_neg = 0
         # column -> (peak_abs_z, signed_peak_z, observed_at_peak, baseline_center)
         run_contrib: dict[str, tuple[float, float, float, float]] = {}
 
         def flush_run() -> None:
-            nonlocal run_len, run_peak, run_rms_sum
+            nonlocal run_len, run_peak, run_rms_mean
             nonlocal run_eval_pos, run_eval_neg, run_contrib, anomalous_samples, evaluated_episodes, tp, fp, fn, tn
             if run_len == 0:
                 return
@@ -630,7 +643,7 @@ def detect_anomalies(
                     "ts_end": run_ts_end,
                     "sample_count": run_len,
                     "peak_score": run_peak,
-                    "mean_rms_z": run_rms_sum / run_len,
+                    "mean_rms_z": run_rms_mean,
                     "top_contributors": [
                         {
                             "column": col,
@@ -647,7 +660,7 @@ def detect_anomalies(
                 tn += run_eval_neg
             run_len = 0
             run_peak = 0.0
-            run_rms_sum = 0.0
+            run_rms_mean = 0.0
             run_eval_pos = 0
             run_eval_neg = 0
             run_contrib = {}
@@ -703,7 +716,7 @@ def detect_anomalies(
                     max_abs, rms_z, top_sensor = sample
                     raw_score = rms_z if score_mode == "rms" else max_abs
                     smooth_window.append(raw_score)
-                    sample_score = sum(smooth_window) / len(smooth_window)
+                    sample_score = _mean_score(smooth_window)
                     if truth is not None:
                         eval_scores.append((sample_score, truth))
                 else:
@@ -739,7 +752,7 @@ def detect_anomalies(
                     run_len += 1
                     if sample_score > run_peak:
                         run_peak = sample_score
-                    run_rms_sum += rms_z
+                    run_rms_mean += (rms_z - run_rms_mean) / run_len
                     if truth is True:
                         run_eval_pos += 1
                     elif truth is False:
@@ -1082,7 +1095,7 @@ def tune_threshold(
                 max_abs, rms_z, _ = sample
                 raw_score = rms_z if score_mode == "rms" else max_abs
                 smooth_window.append(raw_score)
-                sample_score: float | None = sum(smooth_window) / len(smooth_window)
+                sample_score: float | None = _mean_score(smooth_window)
             else:
                 smooth_window.clear()
                 sample_score = None

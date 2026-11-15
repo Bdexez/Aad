@@ -182,6 +182,20 @@ class BaselineDetectorTest(unittest.TestCase):
         self.assertIsNone(result["f1"])
         self.assertIsNone(result["episode_f1"])
 
+    def test_rms_and_smoothing_stay_finite_for_large_numeric_readings(self):
+        self.seed_experiment()
+        self.storage.insert_samples([
+            {"ts": 20000 + i * 1000, "boot_id": "a", "temp_c": 1e308} for i in range(4)
+        ])
+        result = detect_anomalies(
+            self.db, baseline_label="normal", since=20000, columns=["temp_c"], score_mode="rms", smooth=4,
+        )
+        episode = result["episodes"][0]
+        self.assertEqual(episode["sample_count"], 4)
+        self.assertTrue(math.isfinite(episode["peak_score"]))
+        self.assertTrue(math.isfinite(episode["mean_rms_z"]))
+        self.assertGreater(episode["peak_score"], 1e307)
+
     def test_detector_ignores_invalid_numeric_values_in_reference_and_target(self):
         self.seed_experiment()
         self.storage.insert_samples([

@@ -47,13 +47,14 @@ class Autoencoder:
     def decoder_width(self) -> int | None:
         return None if self.decoder_bias is None else len(self.decoder_bias)
 
-    def residuals(self, values: ArrayLike) -> NDArray[np.float64]:
+    def residuals(self, values: ArrayLike, *, strict: bool = True) -> NDArray[np.float64]:
         """Retourne les erreurs de reconstruction en unités standardisées."""
         np = _numpy()
         values = np.asarray(values, dtype=float)
         if values.ndim != 2 or values.shape[1] != len(self.center) or not np.isfinite(values).all():
             raise ValueError("l'autoencodeur attend des mesures complètes et de largeur fixe")
-        with np.errstate(over="raise", invalid="raise", divide="raise"):
+        behavior = "raise" if strict else "ignore"
+        with np.errstate(over=behavior, invalid=behavior, divide=behavior):
             scaled = (values - self.center) / self.scale
             hidden = scaled @ self.encoder + self.hidden_bias
             if self.activation == "tanh":

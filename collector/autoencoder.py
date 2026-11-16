@@ -302,9 +302,11 @@ def score_detector(
 
     total = complete = anomalous = unscored_positives = unscored_negatives = 0
     unlabelled = conflicting = 0
+    numerical_errors = 0
     missing = [0] * len(detector.columns)
     tp = fp = fn = tn = 0
     eval_scores: list[tuple[float, bool]] = []
+    np = _numpy()
     with read_snapshot(db) as conn:
         eval_sql, eval_params = ("0", [])
         negative_sql, negative_params = ("0", [])
@@ -325,8 +327,13 @@ def score_detector(
         while rows := cursor.fetchmany(512):
             complete_rows = [_is_complete(row[5:]) for row in rows]
             values = [row[5:] for row, valid in zip(rows, complete_rows) if valid]
+            usable = iter(())
+            scores = iter(())
             if values:
-                residuals = detector.network.residuals(values)
+                residuals = detector.network.residuals(values, strict=False)
+                finite = np.isfinite(residuals).all(axis=1)
+                usable = iter(finite)
+                residuals = residuals[finite]
                 scores = iter(zip(_root_mean_square(residuals), abs(residuals).argmax(axis=1), residuals))
             for row, valid in zip(rows, complete_rows):
                 ts, boot, sample_id, positive, negative = row[:5]
@@ -338,7 +345,7 @@ def score_detector(
                 total += 1
                 score = sensor = prediction = None
                 sensor_residuals = None
-                if valid:
+                if valid and next(usable):
                     raw_score, sensor_index, sensor_residuals = next(scores)
                     score = float(raw_score)
                     sensor = detector.columns[sensor_index]
@@ -354,7 +361,10 @@ def score_detector(
                             fp += prediction
                             tn += 1 - prediction
                 else:
-                    _count_missing(row[5:], missing)
+                    if valid:
+                        numerical_errors += 1
+                    else:
+                        _count_missing(row[5:], missing)
                     if classification is not None:
                         unscored_positives += classification
                         unscored_negatives += 1 - classification
@@ -377,6 +387,7 @@ def score_detector(
         "samples": total,
         "scored_samples": complete,
         "unscored_samples": unscored,
+        "numerical_errors": numerical_errors,
         "missing_by_metric": dict(zip(detector.columns, missing)),
         "anomalous_samples": anomalous,
     }

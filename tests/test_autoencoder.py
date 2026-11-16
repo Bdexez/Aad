@@ -26,6 +26,17 @@ class NeuralDetectorTest(unittest.TestCase):
         scores = autoencoder_module._root_mean_square(residuals)
         np.testing.assert_allclose(scores, [1e200, 1e-200 / np.sqrt(2), 0.0], rtol=1e-14, atol=0)
 
+    def test_scoring_skips_a_row_that_overflows_without_dropping_its_batch(self):
+        model, _ = self.train()
+        model.network.scale[0] = 1e-200
+        with Storage(self.db, SCHEMA) as storage:
+            storage.insert_samples([self.sample(900, 0.0, temp_shift=1e200), self.sample(901, 0.0)])
+        summary = score_detector(self.db, model)
+        self.assertEqual((summary["samples"], summary["scored_samples"], summary["numerical_errors"]), (2, 1, 1))
+        self.assertTrue(all(count == 0 for count in summary["missing_by_metric"].values()))
+        only_overflow = score_detector(self.db, model, until=901)
+        self.assertEqual((only_overflow["scored_samples"], only_overflow["numerical_errors"]), (0, 1))
+
     @staticmethod
     def sample(ts, load, *, temp_shift=0):
         return {

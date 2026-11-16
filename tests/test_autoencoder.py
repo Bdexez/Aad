@@ -19,6 +19,13 @@ from collector.storage import Storage
 class NeuralDetectorTest(unittest.TestCase):
     columns = ("temp_c", "fan_rpm", "watts")
 
+    def test_reconstruction_rmse_handles_large_tiny_and_zero_residuals(self):
+        import numpy as np
+
+        residuals = np.array([[1e200, -1e200], [1e-200, 0.0], [0.0, 0.0]])
+        scores = autoencoder_module._root_mean_square(residuals)
+        np.testing.assert_allclose(scores, [1e200, 1e-200 / np.sqrt(2), 0.0], rtol=1e-14, atol=0)
+
     @staticmethod
     def sample(ts, load, *, temp_shift=0):
         return {

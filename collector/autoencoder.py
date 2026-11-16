@@ -96,7 +96,10 @@ def _normal_sample(
 def _root_mean_square(residuals):
     np = _numpy()
     with np.errstate(over="raise", invalid="raise"):
-        return np.sqrt(np.mean(np.square(residuals), axis=1))
+        peaks = np.abs(residuals).max(axis=1, keepdims=True)
+        normalized = np.divide(residuals, peaks, out=np.zeros_like(residuals), where=peaks != 0)
+        mean_square = np.minimum(1.0, np.mean(np.square(normalized), axis=1))
+        return peaks[:, 0] * np.sqrt(mean_square)
 
 
 def train_detector(

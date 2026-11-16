@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 import math
 from typing import TYPE_CHECKING
@@ -74,6 +75,7 @@ def fit_autoencoder(
     learning_rate: float = 0.01,
     activation: str = "tanh",
     decoder_width: int | None = None,
+    metric_names: Sequence[str] | None = None,
 ) -> Autoencoder:
     """Standardise les mesures d'entraînement et minimise leur erreur quadratique."""
     np = _numpy()
@@ -81,6 +83,8 @@ def fit_autoencoder(
     if values.ndim != 2 or len(values) < 2 or not np.isfinite(values).all():
         raise ValueError("l'entraînement nécessite au moins deux mesures complètes")
     width = values.shape[1]
+    if metric_names is not None and len(metric_names) != width:
+        raise ValueError("le nombre de noms de métriques doit correspondre aux colonnes d'entraînement")
     if not 1 <= hidden_size < width:
         raise ValueError("--hidden-size doit être compris entre 1 et le nombre de métriques moins 1")
     if activation not in ACTIVATIONS:
@@ -93,8 +97,13 @@ def fit_autoencoder(
         raise ValueError("époques, graine ou taux d'apprentissage invalide")
 
     with np.errstate(over="raise", invalid="raise", divide="raise"):
-        if (values.min(axis=0) == values.max(axis=0)).any():
-            raise ValueError("retirez les métriques constantes des colonnes d'entraînement")
+        constant = np.flatnonzero(values.min(axis=0) == values.max(axis=0))
+        if constant.size:
+            details = ""
+            if metric_names is not None:
+                names = ", ".join(metric_names[index] for index in constant)
+                details = f" ({names})"
+            raise ValueError(f"retirez les métriques constantes des colonnes d'entraînement{details}")
         center = values.mean(axis=0)
         scale = values.std(axis=0)
         if (scale == 0).any():

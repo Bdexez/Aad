@@ -162,7 +162,7 @@ def train_detector(
     calibration_values = np.asarray(calibration, dtype=float)
     network = fit_autoencoder(
         train_values, hidden_size=hidden_size, epochs=epochs, seed=seed, activation=activation,
-        decoder_width=decoder_width,
+        decoder_width=decoder_width, metric_names=selected,
     )
     training_scores = _root_mean_square(network.residuals(train_values))
     calibration_scores = np.sort(_root_mean_square(network.residuals(calibration_values)))

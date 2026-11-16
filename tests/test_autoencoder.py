@@ -107,6 +107,12 @@ class NeuralDetectorTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "calibration complètes"):
             self.train(train_until=800)
 
+    def test_training_error_identifies_constant_metrics(self):
+        with Storage(self.db, SCHEMA) as storage:
+            storage.conn.execute("UPDATE samples SET watts=80 WHERE ts < 600")
+        with self.assertRaisesRegex(ValueError, r"métriques constantes.*watts"):
+            self.train()
+
     def test_excludes_fault_annotations_from_both_normal_windows(self):
         with Storage(self.db, SCHEMA) as storage:
             for ts, boot in [(100, "boot"), (101, "other"), (600, "boot")]:

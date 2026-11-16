@@ -9,6 +9,7 @@ consécutifs en épisodes et identifie les capteurs contributeurs principaux.
 from __future__ import annotations
 
 import argparse
+from bisect import bisect_right
 from collections import deque
 from collections.abc import Sequence
 from contextlib import nullcontext
@@ -1110,12 +1111,15 @@ def tune_threshold(
         threshold = math.nextafter(calibration_score, math.inf)
         if not math.isfinite(threshold):
             raise ValueError("les scores de calibration dépassent les valeurs de seuil représentables")
+        calibration_alerts = len(ordered_scores) - bisect_right(ordered_scores, calibration_score)
         return {
             "target": {"label": target_label, "boot_id": boot_id, "since": since, "until": until},
             "quantile": calibration_quantile,
             "excluded_labels": list(exclude_labels),
             "quantile_score": calibration_score,
             "threshold": threshold,
+            "calibration_alerts": calibration_alerts,
+            "calibration_alert_rate": calibration_alerts / len(ordered_scores),
             "samples": len(scored),
             "scored_samples": len(ordered_scores),
             "unscored_samples": len(scored) - len(ordered_scores),

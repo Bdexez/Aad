@@ -71,6 +71,7 @@ class NeuralDetectorTest(unittest.TestCase):
         model, training = self.train(sample_limit=300)
         self.assertEqual(training["training"], {"complete": 512, "incomplete": 0, "used": 300})
         self.assertEqual(training["calibration"], {"complete": 64, "incomplete": 1, "used": 64})
+        self.assertEqual((training["calibration_alerts"], training["calibration_alert_rate"]), (0, 0.0))
         self.assertEqual(training["missing_by_metric"]["calibration"], {"temp_c": 0, "fan_rpm": 1, "watts": 1})
         self.assertEqual(training["hidden_size"], 1)
         self.assertLessEqual(training["median_rmse"]["calibration"], model.threshold)

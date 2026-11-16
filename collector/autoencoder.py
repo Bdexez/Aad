@@ -167,6 +167,7 @@ def train_detector(
     training_scores = _root_mean_square(network.residuals(train_values))
     calibration_scores = np.sort(_root_mean_square(network.residuals(calibration_values)))
     threshold = float(calibration_scores[math.ceil(quantile * len(calibration_scores)) - 1])
+    calibration_alerts = int(np.count_nonzero(calibration_scores > threshold))
     return NeuralDetector(tuple(selected), network, threshold, calibration_until), {
         "label": normal_label,
         "excluded_labels": list(excluded_labels),
@@ -174,6 +175,8 @@ def train_detector(
         "train_since": train_since,
         "train_until": train_until,
         "calibration_until": calibration_until,
+        "calibration_alerts": calibration_alerts,
+        "calibration_alert_rate": calibration_alerts / len(calibration_scores),
         "training": training_stats,
         "calibration": calibration_stats,
         "missing_by_metric": {

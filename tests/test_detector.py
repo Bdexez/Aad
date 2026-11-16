@@ -473,6 +473,7 @@ class BaselineDetectorTest(unittest.TestCase):
             ])
         calibrated = json.loads(out.getvalue())
         self.assertEqual(calibrated["scored_samples"], 4)
+        self.assertEqual((calibrated["calibration_alerts"], calibrated["calibration_alert_rate"]), (1, 0.25))
         self.assertEqual(calibrated["threshold"], math.nextafter(calibrated["quantile_score"], math.inf))
         result = detect_anomalies(
             self.db, **common, baseline_until=11000, threshold=calibrated["threshold"], min_samples=1,

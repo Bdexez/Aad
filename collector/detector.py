@@ -24,7 +24,8 @@ from .analysis_core import (
     _MAD_SCALE, _f1_metrics, _finite_condition, _is_finite_number, _numeric_metrics, _quantile, _roc_pr_auc,
 )
 from .database import (
-    SnapshotSource, has_label_boot_id, label_applies_sql, read_snapshot, resolve_boot_id, resolve_last_minutes, sample_filter_sql,
+    SnapshotSource, _evaluation_labels, _excluded_labels, _label_exists_clause, _normalize_label, _scoped_where,
+    has_label_boot_id, label_applies_sql, read_snapshot, resolve_boot_id, resolve_last_minutes, sample_filter_sql,
     starts_sample_segment, validate_time_range,
 )
 from .export import _output
@@ -142,37 +143,6 @@ def load_baseline_model(
     return meta, features, grouped
 
 
-def _label_exists_clause(label: str, *, boot_scoped: bool = False) -> tuple[str, list[str]]:
-    return (
-        f"EXISTS (SELECT 1 FROM labels AS l WHERE l.label = ? AND {label_applies_sql(boot_scoped=boot_scoped)})",
-        [label],
-    )
-
-
-def _normalize_label(label: str | None, option: str) -> str | None:
-    if label is None:
-        return None
-    stripped = label.strip()
-    if not stripped:
-        raise ValueError(f"{option} ne peut pas être vide")
-    return stripped
-
-
-def _evaluation_labels(positive: str | None, negative: str | None) -> tuple[str | None, str | None]:
-    positive = _normalize_label(positive, "--eval-label")
-    negative = _normalize_label(negative, "--negative-label")
-    if negative is not None and (positive is None or positive == negative):
-        raise ValueError("--negative-label nécessite un --eval-label différent")
-    return positive, negative
-
-
-def _excluded_labels(labels: Sequence[str]) -> tuple[str, ...]:
-    normalized = tuple(dict.fromkeys(label.strip() for label in labels))
-    if "" in normalized:
-        raise ValueError("--exclude-label ne peut pas être vide")
-    return normalized
-
-
 def _validate_output_paths(*paths: str | pathlib.Path | None) -> None:
     seen: set[pathlib.Path] = set()
     for path in paths:
@@ -185,29 +155,6 @@ def _validate_output_paths(*paths: str | pathlib.Path | None) -> None:
         if resolved in seen:
             raise ValueError(f"plusieurs sorties désignent le même fichier: {destination}")
         seen.add(resolved)
-
-
-def _scoped_where(
-    *,
-    boot_id: str | None = None,
-    since: int | None = None,
-    until: int | None = None,
-    label: str | None = None,
-    boot_scoped: bool = False,
-    exclude_labels: Sequence[str] = (),
-) -> tuple[str, list[str | int]]:
-    where, params = sample_filter_sql(boot_id=boot_id, since=since, until=until, alias="s")
-    if label is not None:
-        clause, l_params = _label_exists_clause(label, boot_scoped=boot_scoped)
-        where = (where + " AND " + clause) if where else (" WHERE " + clause)
-        params.extend(l_params)
-    if exclude_labels:
-        placeholders = ", ".join("?" for _ in exclude_labels)
-        match = label_applies_sql(boot_scoped=boot_scoped)
-        clause = f"NOT EXISTS (SELECT 1 FROM labels AS l WHERE l.label IN ({placeholders}) AND {match})"
-        where += (" AND " if where else " WHERE ") + clause
-        params.extend(exclude_labels)
-    return where, params
 
 
 def _robust_center_scale(values: list[float]) -> tuple[float, float, str] | None:

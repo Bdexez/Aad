@@ -21,8 +21,7 @@ from .database import (
     SnapshotSource, _evaluation_labels, _excluded_labels, _label_exists_clause, _scoped_where,
     has_label_boot_id, read_snapshot, resolve_boot_id, sample_filter_sql, validate_epoch_ms, validate_time_range,
 )
-from .detector import _read_model_json
-from .export import _output
+from .export import _output, _read_json
 from .neural import ACTIVATIONS, DEFAULT_EPOCHS, Autoencoder, _numpy, fit_autoencoder
 from .storage import quote_identifier
 
@@ -224,7 +223,7 @@ def load_model(path: str | pathlib.Path) -> NeuralDetector:
 
 
 def _load_model_with_metadata(path: str | pathlib.Path) -> tuple[NeuralDetector, dict]:
-    data = _read_model_json(path)
+    data = _read_json(path)
     if (
         not isinstance(data, dict) or data.get("kind") != "aad-autoencoder"
         or type(data.get("version")) is not int or data["version"] not in (1, 2, 3)

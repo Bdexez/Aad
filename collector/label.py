@@ -23,7 +23,7 @@ import pathlib
 import sqlite3
 
 from .database import label_record, resolve_boot_id, stage_database
-from .export import _output
+from .export import _output, _read_json
 from .main import SCHEMA, now_ms
 from .storage import Storage
 
@@ -99,7 +99,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             ap.error("l'identifiant du label doit être > 0")
     try:
         if args.command == "import":
-            entries = json.loads(args.path.read_text(encoding="utf-8"))
+            entries = _read_json(args.path)
             if not isinstance(entries, list):
                 raise ValueError("le fichier JSON doit contenir un tableau de fenêtres")
             destination = pathlib.Path(args.db)

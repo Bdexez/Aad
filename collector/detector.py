@@ -28,7 +28,7 @@ from .database import (
     has_label_boot_id, label_applies_sql, read_snapshot, resolve_boot_id, resolve_last_minutes, sample_filter_sql,
     starts_sample_segment, validate_time_range,
 )
-from .export import _output
+from .export import _output, _read_json
 from .storage import quote_identifier
 
 
@@ -104,18 +104,11 @@ def save_baseline_model(
     return target
 
 
-def _read_model_json(path: str | pathlib.Path) -> object:
-    def reject_constant(token: str) -> None:
-        raise ValueError(f"constante JSON invalide dans le modèle: {token}")
-
-    return json.loads(pathlib.Path(path).read_text(encoding="utf-8"), parse_constant=reject_constant)
-
-
 def load_baseline_model(
     path: str | pathlib.Path,
 ) -> tuple[dict, list[FeatureBaseline], dict[str, list[FeatureBaseline]]]:
     """Charge et valide un modèle de référence JSON."""
-    raw = _read_model_json(path)
+    raw = _read_json(path)
     if not isinstance(raw, dict) or type(raw.get("version")) is not int or raw["version"] != 1:
         raise ValueError("modèle de référence invalide ou version non supportée")
     items = raw.get("features")

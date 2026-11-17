@@ -20,7 +20,9 @@ import math
 import pathlib
 import sqlite3
 
-from .analysis_core import _MAD_SCALE, _finite_condition, _is_finite_number, _numeric_metrics, _quantile
+from .analysis_core import (
+    _MAD_SCALE, _f1_metrics, _finite_condition, _is_finite_number, _numeric_metrics, _quantile, _roc_pr_auc,
+)
 from .database import (
     SnapshotSource, has_label_boot_id, label_applies_sql, read_snapshot, resolve_boot_id, resolve_last_minutes, sample_filter_sql,
     starts_sample_segment, validate_time_range,
@@ -401,51 +403,6 @@ def _select_columns(
     if not selected and excluded:
         raise ValueError("toutes les colonnes numériques ont été exclues")
     return selected
-
-
-def _f1_metrics(tp: int, fp: int, fn: int, tn: int) -> dict:
-    precision = tp / (tp + fp) if (tp + fp) else None
-    recall = tp / (tp + fn) if (tp + fn) else None
-    f1_denominator = 2 * tp + fp + fn
-    f1 = 2 * tp / f1_denominator if f1_denominator else None
-    false_positive_rate = fp / (fp + tn) if (fp + tn) else None
-    return {
-        "tp": tp, "fp": fp, "fn": fn, "tn": tn,
-        "precision": precision, "recall": recall, "f1": f1,
-        "false_positive_rate": false_positive_rate,
-    }
-
-
-def _roc_pr_auc(scored: Sequence[tuple[float, bool]]) -> tuple[float | None, float | None]:
-    """Calcule ROC-AUC et average precision en groupant les scores ex æquo."""
-    n_pos = sum(1 for _, pos in scored if pos)
-    n_neg = len(scored) - n_pos
-    if n_pos == 0 or n_neg == 0:
-        return None, None
-
-    desc = sorted(scored, key=lambda item: item[0], reverse=True)
-    n = len(desc)
-    tp_cum = 0
-    twice_concordant = 0
-    ap_sum = 0.0
-    i = 0
-    while i < n:
-        j = i + 1
-        pos_in_tie = int(desc[i][1])
-        while j < n and desc[j][0] == desc[i][0]:
-            pos_in_tie += desc[j][1]
-            j += 1
-        if pos_in_tie:
-            tp_cum += pos_in_tie
-            ap_sum += (tp_cum / j) * pos_in_tie
-            # Chaque positif devance les négatifs restants et compte pour moitié face aux ex æquo.
-            neg_remaining = n_neg - (j - tp_cum)
-            neg_tied = j - i - pos_in_tie
-            twice_concordant += pos_in_tie * (2 * neg_remaining + neg_tied)
-        i = j
-    roc_auc = twice_concordant / (2 * n_pos * n_neg)
-    pr_auc = ap_sum / n_pos
-    return max(0.0, min(1.0, roc_auc)), max(0.0, min(1.0, pr_auc))
 
 
 def detect_anomalies(

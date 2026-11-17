@@ -16,14 +16,13 @@ import sqlite3
 import sys
 from typing import TextIO
 
-from .analysis_core import _is_finite_number, _numeric_metrics
+from .analysis_core import _f1_metrics, _is_finite_number, _numeric_metrics, _roc_pr_auc
 from .database import (
     SnapshotSource, has_label_boot_id, read_snapshot, resolve_boot_id, sample_filter_sql,
     validate_epoch_ms, validate_time_range,
 )
 from .detector import (
-    _evaluation_labels, _excluded_labels, _f1_metrics, _label_exists_clause, _read_model_json,
-    _roc_pr_auc, _scoped_where, _select_columns,
+    _evaluation_labels, _excluded_labels, _label_exists_clause, _read_model_json, _scoped_where, _select_columns,
 )
 from .export import _output
 from .neural import ACTIVATIONS, DEFAULT_EPOCHS, Autoencoder, _numpy, fit_autoencoder

@@ -21,7 +21,7 @@ import pathlib
 import sqlite3
 
 from .analysis_core import (
-    _MAD_SCALE, _f1_metrics, _finite_condition, _is_finite_number, _numeric_metrics, _quantile, _roc_pr_auc,
+    _MAD_SCALE, _f1_metrics, _finite_condition, _is_finite_number, _numeric_metrics, _quantile, _roc_pr_auc, _select_columns,
 )
 from .database import (
     SnapshotSource, _evaluation_labels, _excluded_labels, _label_exists_clause, _normalize_label, _scoped_where,
@@ -327,29 +327,6 @@ def _mean_score(scores: deque[float]) -> float:
         return total / len(scores)
     peak = max(scores)
     return peak * min(1.0, sum(score / peak for score in scores) / len(scores))
-
-
-def _select_columns(
-    numeric_names: list[str],
-    columns: Sequence[str] | None,
-    exclude_columns: Sequence[str] | None,
-) -> list[str]:
-    if columns is not None:
-        if exclude_columns is not None:
-            raise ValueError("--columns et --exclude-columns sont mutuellement exclusifs")
-        if not columns:
-            raise ValueError("aucune colonne sélectionnée")
-        unknown = set(columns) - set(numeric_names)
-        if unknown:
-            raise ValueError(f"métriques numériques introuvables: {', '.join(sorted(unknown))}")
-        if len(set(columns)) != len(columns):
-            raise ValueError("colonnes dupliquées")
-        return list(columns)
-    excluded = set(exclude_columns or ())
-    selected = [c for c in numeric_names if c not in excluded]
-    if not selected and excluded:
-        raise ValueError("toutes les colonnes numériques ont été exclues")
-    return selected
 
 
 def detect_anomalies(

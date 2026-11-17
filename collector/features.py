@@ -20,7 +20,7 @@ import sqlite3
 import sys
 from typing import TextIO
 
-from .analysis_core import _is_finite_number
+from .analysis_core import _is_finite_number, _select_columns
 from .database import (
     has_label_boot_id, label_applies_sql, label_record, read_snapshot, resolve_boot_id,
     resolve_last_minutes, sample_filter_sql, validate_time_range,
@@ -156,20 +156,7 @@ def export_features(
             for field in fields
             if field[1] not in ("sample_id", "ts", "boot_id") and column_affinity(field[2]) != "TEXT"
         ]
-        if columns is None:
-            excluded = set(exclude_columns or ())
-            selected_metrics = [c for c in numeric_cols if c not in excluded]
-            if not selected_metrics and excluded:
-                raise ValueError("toutes les colonnes numériques ont été exclues")
-        else:
-            selected_metrics = list(columns)
-            if not selected_metrics:
-                raise ValueError("aucune colonne numérique sélectionnée")
-            unknown = set(selected_metrics) - set(numeric_cols)
-            if unknown:
-                raise ValueError(f"colonnes numériques inconnues: {', '.join(sorted(unknown))}")
-            if len(set(selected_metrics)) != len(selected_metrics):
-                raise ValueError("colonnes dupliquées")
+        selected_metrics = _select_columns(numeric_cols, columns, exclude_columns)
 
         meta_cols = [c for c in ("sample_id", "ts", "boot_id") if c in available]
         query_cols = [*meta_cols, *selected_metrics]

@@ -68,6 +68,29 @@ def _numeric_metrics(conn: sqlite3.Connection) -> tuple[list[tuple[str, str]], s
     return metrics, order_col
 
 
+def _select_columns(
+    numeric_names: list[str],
+    columns: Sequence[str] | None,
+    exclude_columns: Sequence[str] | None,
+) -> list[str]:
+    if columns is not None:
+        if exclude_columns is not None:
+            raise ValueError("--columns et --exclude-columns sont mutuellement exclusifs")
+        if not columns:
+            raise ValueError("aucune colonne sélectionnée")
+        unknown = set(columns) - set(numeric_names)
+        if unknown:
+            raise ValueError(f"métriques numériques introuvables: {', '.join(sorted(unknown))}")
+        if len(set(columns)) != len(columns):
+            raise ValueError("colonnes dupliquées")
+        return list(columns)
+    excluded = set(exclude_columns or ())
+    selected = [c for c in numeric_names if c not in excluded]
+    if not selected and excluded:
+        raise ValueError("toutes les colonnes numériques ont été exclues")
+    return selected
+
+
 def _compute_numeric_stats(
     conn: sqlite3.Connection,
     metrics: list[tuple[str, str]],

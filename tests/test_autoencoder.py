@@ -37,6 +37,39 @@ class NeuralDetectorTest(unittest.TestCase):
         only_overflow = score_detector(self.db, model, until=901)
         self.assertEqual((only_overflow["scored_samples"], only_overflow["numerical_errors"]), (0, 1))
 
+    def test_scoring_groups_consecutive_anomalies_in_acquisition_order(self):
+        model, training = self.train(activation="linear")
+        save_model(self.model, model, training)
+        anomaly = self.sample(0, 0.0, temp_shift=100)
+        with Storage(self.db, SCHEMA) as storage:
+            storage.insert_samples([
+                anomaly | {"ts": 900},
+                {"ts": 901, "boot_id": "boot", "temp_c": 23},
+                *[anomaly | {"ts": ts} for ts in range(902, 1417)],
+                anomaly | {"ts": 1427},
+                anomaly | {"ts": 1426},
+                anomaly | {"ts": 1427, "temp_c": 200},
+                anomaly | {"ts": 1428, "boot_id": "other"},
+            ])
+        with redirect_stdout(io.StringIO()) as out:
+            main([
+                "autoencoder", "score", "--db", str(self.db), "--model", str(self.model),
+                "--min-samples", "2", "--max-gap-ms", "1",
+            ])
+        report = json.loads(out.getvalue())
+        self.assertEqual((report["anomalous_samples"], report["episode_samples"]), (520, 517))
+        self.assertEqual((report["min_samples"], report["max_gap_ms"]), (2, 1))
+        first, second = report["episodes"]
+        self.assertEqual((first["boot_id"], first["ts_start"], first["ts_end"], first["sample_count"]),
+                         ("boot", 902, 1416, 515))
+        self.assertEqual((second["boot_id"], second["ts_start"], second["ts_end"], second["sample_count"]),
+                         ("boot", 1426, 1427, 2))
+        self.assertEqual(second["top_sensor"], "temp_c")
+        self.assertGreater(second["peak_rmse"], first["peak_rmse"])
+        self.assertEqual(score_detector(self.db, model)["anomalous_samples"], report["anomalous_samples"])
+        with self.assertRaisesRegex(ValueError, "--max-gap-ms"):
+            score_detector(self.db, model, max_gap_ms=1)
+
     @staticmethod
     def sample(ts, load, *, temp_shift=0):
         return {

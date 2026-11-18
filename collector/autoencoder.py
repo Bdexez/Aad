@@ -19,7 +19,8 @@ from typing import TextIO
 from .analysis_core import _f1_metrics, _is_finite_number, _numeric_metrics, _roc_pr_auc, _select_columns
 from .database import (
     SnapshotSource, _evaluation_labels, _excluded_labels, _label_exists_clause, _scoped_where,
-    has_label_boot_id, read_snapshot, resolve_boot_id, sample_filter_sql, validate_epoch_ms, validate_time_range,
+    has_label_boot_id, read_snapshot, resolve_boot_id, sample_filter_sql, starts_sample_segment,
+    validate_epoch_ms, validate_time_range,
 )
 from .export import _output, _read_json
 from .neural import ACTIVATIONS, DEFAULT_EPOCHS, Autoencoder, _numpy, fit_autoencoder
@@ -282,6 +283,8 @@ def score_detector(
     negative_label: str | None = None,
     csv_target: TextIO | None = None,
     include_residuals: bool = False,
+    min_samples: int | None = None,
+    max_gap_ms: int | None = None,
 ) -> dict:
     """Score les mesures complètes et compte séparément celles qui sont incomplètes."""
     if since is None:
@@ -290,6 +293,10 @@ def score_detector(
     eval_label, negative_label = _evaluation_labels(eval_label, negative_label)
     if include_residuals and csv_target is None:
         raise ValueError("--include-residuals nécessite --export-scores")
+    if min_samples is not None and min_samples < 1:
+        raise ValueError("--min-samples doit être positif")
+    if max_gap_ms is not None and (min_samples is None or max_gap_ms < 1):
+        raise ValueError("--max-gap-ms doit être positif et nécessite --min-samples")
     where, params = sample_filter_sql(boot_id=boot_id, since=since, until=until, alias="s")
 
     writer = csv.writer(csv_target, lineterminator="\n") if csv_target is not None else None
@@ -305,6 +312,16 @@ def score_detector(
     missing = [0] * len(detector.columns)
     tp = fp = fn = tn = 0
     eval_scores: list[tuple[float, bool]] = []
+    episodes: list[dict] = []
+    episode: dict | None = None
+    previous: tuple[str, int] | None = None
+
+    def finish_episode() -> None:
+        nonlocal episode
+        if episode is not None and episode["sample_count"] >= min_samples:
+            episodes.append(episode)
+        episode = None
+
     np = _numpy()
     with read_snapshot(db) as conn:
         eval_sql, eval_params = ("0", [])
@@ -318,9 +335,12 @@ def score_detector(
         _select_columns([name for name, _ in metrics], detector.columns, None)
         projection = ", ".join(f"s.{quote_identifier(column)}" for column in detector.columns)
         sample_id_sql = "s.sample_id" if order_column == "sample_id" else "NULL"
+        order_sql = "s.ts, score_sample_id"
+        if min_samples is not None:
+            order_sql = f"s.boot_id, s.{quote_identifier(order_column)}"
         cursor = conn.execute(
             f"SELECT s.ts, s.boot_id, {sample_id_sql} AS score_sample_id, ({eval_sql}), ({negative_sql}), {projection}"
-            f" FROM samples AS s{where} ORDER BY s.ts, score_sample_id",
+            f" FROM samples AS s{where} ORDER BY {order_sql}",
             [*eval_params, *negative_params, *params],
         )
         while rows := cursor.fetchmany(512):
@@ -367,6 +387,20 @@ def score_detector(
                     if classification is not None:
                         unscored_positives += classification
                         unscored_negatives += 1 - classification
+                if min_samples is not None:
+                    if not prediction or starts_sample_segment(previous, boot, ts, max_gap_ms):
+                        finish_episode()
+                    if prediction:
+                        if episode is None:
+                            episode = {
+                                "boot_id": boot, "ts_start": ts, "ts_end": ts, "sample_count": 0,
+                                "peak_rmse": score, "top_sensor": sensor,
+                            }
+                        episode["ts_end"] = ts
+                        episode["sample_count"] += 1
+                        if score > episode["peak_rmse"]:
+                            episode.update(peak_rmse=score, top_sensor=sensor)
+                    previous = boot, ts
                 if writer is not None:
                     record = [ts, boot, sample_id, score, sensor, prediction, classification]
                     if include_residuals:
@@ -390,6 +424,14 @@ def score_detector(
         "missing_by_metric": dict(zip(detector.columns, missing)),
         "anomalous_samples": anomalous,
     }
+    if min_samples is not None:
+        finish_episode()
+        result.update(
+            min_samples=min_samples,
+            max_gap_ms=max_gap_ms,
+            episode_samples=sum(episode["sample_count"] for episode in episodes),
+            episodes=episodes,
+        )
     if eval_label is not None:
         roc_auc, pr_auc = _roc_pr_auc(eval_scores)
         result["evaluation"] = {
@@ -497,6 +539,8 @@ def main(argv: Sequence[str] | None = None) -> None:
         sub.add_argument("--negative-label", help="limiter l'évaluation aux mesures portant un des deux labels")
     score.add_argument("--export-scores", help="nouveau fichier CSV, ou - pour stdout")
     score.add_argument("--include-residuals", action="store_true", help="ajouter les erreurs signées par capteur au CSV")
+    score.add_argument("--min-samples", type=int, help="nombre de mesures anormales consécutives par épisode")
+    score.add_argument("--max-gap-ms", type=int, help="écart maximal en ms entre deux mesures d'un épisode")
     inspect.add_argument("--model", type=pathlib.Path, required=True, help="fichier modèle JSON")
     compare.add_argument("--models", nargs="+", type=pathlib.Path, required=True, help="fichiers modèles JSON à comparer")
 
@@ -546,6 +590,7 @@ def main(argv: Sequence[str] | None = None) -> None:
                     args.db, detector, boot_id=boot_id, since=args.since, until=args.until,
                     eval_label=args.eval_label, negative_label=args.negative_label, csv_target=target,
                     include_residuals=args.include_residuals,
+                    min_samples=args.min_samples, max_gap_ms=args.max_gap_ms,
                 )
             stream = sys.stderr if args.export_scores == "-" else sys.stdout
     except (ValueError, OSError, sqlite3.Error, ArithmeticError) as exc:

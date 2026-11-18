@@ -18,11 +18,11 @@ from typing import TextIO
 
 from .analysis_core import _f1_metrics, _is_finite_number, _numeric_metrics, _roc_pr_auc, _select_columns
 from .database import (
-    SnapshotSource, _evaluation_labels, _excluded_labels, _label_exists_clause, _scoped_where,
-    has_label_boot_id, read_snapshot, resolve_boot_id, sample_filter_sql, starts_sample_segment,
+    SnapshotSource, _evaluation_labels, _excluded_labels, _label_exists_clause, _normalize_label, _scoped_where,
+    exclusive_label_end, has_label_boot_id, read_snapshot, resolve_boot_id, sample_filter_sql, starts_sample_segment,
     validate_epoch_ms, validate_time_range,
 )
-from .export import _output, _read_json
+from .export import _output, _read_json, _validate_output_paths
 from .neural import ACTIVATIONS, DEFAULT_EPOCHS, Autoencoder, _numpy, fit_autoencoder
 from .storage import quote_identifier
 
@@ -448,6 +448,25 @@ def score_detector(
     return result
 
 
+def _export_episode_labels(path: pathlib.Path, episodes: Sequence[dict], label: str) -> None:
+    candidates = [
+        {
+            "boot_id": episode["boot_id"],
+            "ts_start": episode["ts_start"],
+            "ts_end": exclusive_label_end(episode["ts_end"]),
+            "label": label,
+            "notes": (
+                f"RMSE max={episode['peak_rmse']:.4g}, n={episode['sample_count']}, "
+                f"capteur={episode['top_sensor']}"
+            ),
+        }
+        for episode in episodes
+    ]
+    with _output(path) as stream:
+        json.dump(candidates, stream, ensure_ascii=False, indent=2)
+        stream.write("\n")
+
+
 def compare_models(
     db: SnapshotSource,
     models: Sequence[str | pathlib.Path],
@@ -541,6 +560,9 @@ def main(argv: Sequence[str] | None = None) -> None:
     score.add_argument("--include-residuals", action="store_true", help="ajouter les erreurs signées par capteur au CSV")
     score.add_argument("--min-samples", type=int, help="nombre de mesures anormales consécutives par épisode")
     score.add_argument("--max-gap-ms", type=int, help="écart maximal en ms entre deux mesures d'un épisode")
+    score.add_argument("--export-labels", type=pathlib.Path,
+                       help="exporter les épisodes en JSON compatible `label import` (défaut : 3 mesures par épisode)")
+    score.add_argument("--label-name", help="nom de label pour --export-labels (défaut : candidate_anomaly)")
     inspect.add_argument("--model", type=pathlib.Path, required=True, help="fichier modèle JSON")
     compare.add_argument("--models", nargs="+", type=pathlib.Path, required=True, help="fichiers modèles JSON à comparer")
 
@@ -584,14 +606,23 @@ def main(argv: Sequence[str] | None = None) -> None:
             )
             stream = sys.stdout
         else:
+            min_samples = args.min_samples
+            if args.label_name is not None and args.export_labels is None:
+                score.error("--label-name nécessite --export-labels")
+            label_name = _normalize_label(args.label_name, "--label-name") or "candidate_anomaly"
+            if args.export_labels is not None and min_samples is None:
+                min_samples = 3
+            _validate_output_paths(None if args.export_scores == "-" else args.export_scores, args.export_labels)
             detector = load_model(args.model)
             with _output(args.export_scores) if args.export_scores is not None else nullcontext() as target:
                 result = score_detector(
                     args.db, detector, boot_id=boot_id, since=args.since, until=args.until,
                     eval_label=args.eval_label, negative_label=args.negative_label, csv_target=target,
                     include_residuals=args.include_residuals,
-                    min_samples=args.min_samples, max_gap_ms=args.max_gap_ms,
+                    min_samples=min_samples, max_gap_ms=args.max_gap_ms,
                 )
+                if args.export_labels is not None:
+                    _export_episode_labels(args.export_labels, result["episodes"], label_name)
             stream = sys.stderr if args.export_scores == "-" else sys.stdout
     except (ValueError, OSError, sqlite3.Error, ArithmeticError) as exc:
         parser.error(str(exc))

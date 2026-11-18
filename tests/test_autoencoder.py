@@ -1,4 +1,4 @@
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 import csv
 from importlib.util import find_spec
 import io
@@ -69,6 +69,33 @@ class NeuralDetectorTest(unittest.TestCase):
         self.assertEqual(score_detector(self.db, model)["anomalous_samples"], report["anomalous_samples"])
         with self.assertRaisesRegex(ValueError, "--max-gap-ms"):
             score_detector(self.db, model, max_gap_ms=1)
+
+    def test_scoring_exports_boot_scoped_episode_labels_for_import(self):
+        model, training = self.train(activation="linear")
+        save_model(self.model, model, training)
+        last_ts = (1 << 63) - 1
+        with Storage(self.db, SCHEMA) as storage:
+            storage.insert_samples([
+                *[self.sample(ts, 0.0, temp_shift=100) for ts in range(last_ts - 2, last_ts + 1)],
+                self.sample(last_ts, 0.0, temp_shift=100) | {"boot_id": "other"},
+            ])
+        labels = self.model.with_name("labels.json")
+        args = ["autoencoder", "score", "--db", str(self.db), "--model", str(self.model),
+                "--export-labels", str(labels), "--label-name", "review"]
+        with self.assertRaises(SystemExit), redirect_stderr(io.StringIO()) as errors:
+            main([*args, "--export-scores", str(labels)])
+        self.assertIn("même fichier", errors.getvalue())
+        self.assertFalse(labels.exists())
+        with redirect_stdout(io.StringIO()) as out:
+            main(args)
+        self.assertEqual(json.loads(out.getvalue())["episode_samples"], 3)
+        candidate, = json.loads(labels.read_text())
+        self.assertEqual((candidate["boot_id"], candidate["ts_start"], candidate["ts_end"], candidate["label"]),
+                         ("boot", last_ts - 2, None, "review"))
+        with redirect_stdout(io.StringIO()):
+            main(["label", "--db", str(self.db), "import", str(labels)])
+        summary = score_detector(self.db, model, eval_label="review")
+        self.assertEqual((summary["evaluation"]["tp"], summary["evaluation"]["fp"]), (3, 1))
 
     @staticmethod
     def sample(ts, load, *, temp_shift=0):

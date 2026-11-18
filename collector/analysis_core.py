@@ -13,6 +13,7 @@ import sqlite3
 import sys
 from typing import TypeGuard
 
+from .database import _label_exists_clause, has_label_boot_id, label_applies_sql
 from .storage import column_affinity, quote_identifier
 
 _META_COLUMNS = frozenset({"sample_id", "ts", "boot_id"})
@@ -249,6 +250,53 @@ def _f1_metrics(tp: int, fp: int, fn: int, tn: int) -> dict:
         "tp": tp, "fp": fp, "fn": fn, "tn": tn,
         "precision": precision, "recall": recall, "f1": f1,
         "false_positive_rate": false_positive_rate,
+    }
+
+
+def _episode_metrics(
+    conn: sqlite3.Connection,
+    *,
+    eval_label: str,
+    negative_label: str | None,
+    target_where: str,
+    target_params: Sequence,
+    order_column: str,
+    positive_runs: Sequence[tuple[str, int, int]],
+    detected_episodes: int,
+    evaluated_episodes: int,
+) -> dict:
+    """Compte les fenêtres annotées couvertes par des mesures effectives de la cible."""
+    scoped = has_label_boot_id(conn)
+    gt_scope = (target_where + " AND ") if target_where else " WHERE "
+    gt_query = (
+        "SELECT gt.id FROM labels AS gt WHERE gt.label = ?"
+        f" AND EXISTS (SELECT 1 FROM samples AS s{gt_scope}{label_applies_sql('gt', boot_scoped=scoped)}"
+    )
+    gt_params = [eval_label, *target_params]
+    if negative_label is not None:
+        clause, params = _label_exists_clause(negative_label, boot_scoped=scoped)
+        gt_query += " AND NOT " + clause
+        gt_params.extend(params)
+    gt_windows = sum(1 for _ in conn.execute(gt_query + ")", gt_params))
+    run_scope = f" AND s.boot_id = ? AND s.{quote_identifier(order_column)} BETWEEN ? AND ?)"
+    matched_gt: set[int] = set()
+    for run in positive_runs:
+        matched_gt.update(row[0] for row in conn.execute(gt_query + run_scope, [*gt_params, *run]))
+    matched_episodes = len(positive_runs)
+    precision = matched_episodes / evaluated_episodes if evaluated_episodes else None
+    recall = len(matched_gt) / gt_windows if gt_windows else None
+    f1 = 0.0 if evaluated_episodes or gt_windows else None
+    if precision and recall:
+        f1 = 2 * precision * recall / (precision + recall)
+    return {
+        "gt_windows": gt_windows,
+        "detected_episodes": detected_episodes,
+        "evaluated_episodes": evaluated_episodes,
+        "matched_gt_windows": len(matched_gt),
+        "matched_episodes": matched_episodes,
+        "episode_precision": precision,
+        "episode_recall": recall,
+        "episode_f1": f1,
     }
 
 

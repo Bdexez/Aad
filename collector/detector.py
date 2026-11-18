@@ -21,11 +21,12 @@ import pathlib
 import sqlite3
 
 from .analysis_core import (
-    _MAD_SCALE, _f1_metrics, _finite_condition, _is_finite_number, _numeric_metrics, _quantile, _roc_pr_auc, _select_columns,
+    _MAD_SCALE, _episode_metrics, _f1_metrics, _finite_condition, _is_finite_number, _numeric_metrics, _quantile,
+    _roc_pr_auc, _select_columns,
 )
 from .database import (
     SnapshotSource, _evaluation_labels, _excluded_labels, _label_exists_clause, _normalize_label, _scoped_where,
-    exclusive_label_end, has_label_boot_id, label_applies_sql, read_snapshot, resolve_boot_id, resolve_last_minutes,
+    exclusive_label_end, has_label_boot_id, read_snapshot, resolve_boot_id, resolve_last_minutes,
     sample_filter_sql, starts_sample_segment, validate_time_range,
 )
 from .export import _output, _read_json, _validate_output_paths
@@ -653,38 +654,11 @@ def detect_anomalies(
 
         episode_eval = None
         if eval_label is not None:
-            # Une annotation compte seulement si la cible contient une mesure de sa fenêtre.
-            gt_scope = (target_where + " AND ") if target_where else " WHERE "
-            gt_query = (
-                "SELECT gt.id FROM labels AS gt WHERE gt.label = ?"
-                f" AND EXISTS (SELECT 1 FROM samples AS s{gt_scope}{label_applies_sql('gt', boot_scoped=scoped_labels)}"
+            episode_eval = _episode_metrics(
+                conn, eval_label=eval_label, negative_label=negative_label,
+                target_where=target_where, target_params=target_params, order_column=order_col,
+                positive_runs=positive_runs, detected_episodes=len(episodes), evaluated_episodes=evaluated_episodes,
             )
-            gt_params = [eval_label, *target_params]
-            if negative_label is not None:
-                clause, params = _label_exists_clause(negative_label, boot_scoped=scoped_labels)
-                gt_query += " AND NOT " + clause
-                gt_params.extend(params)
-            gt_rows = conn.execute(gt_query + ")", gt_params).fetchall()
-            matched_gt: set[int] = set()
-            run_scope = f" AND s.boot_id = ? AND s.{quote_identifier(order_col)} BETWEEN ? AND ?)"
-            for run in positive_runs:
-                matched_gt.update(row[0] for row in conn.execute(gt_query + run_scope, [*gt_params, *run]))
-            matched_ep = len(positive_runs)
-            ep_prec = matched_ep / evaluated_episodes if evaluated_episodes else None
-            ep_rec = len(matched_gt) / len(gt_rows) if gt_rows else None
-            ep_f1 = 0.0 if evaluated_episodes or gt_rows else None
-            if matched_ep:
-                ep_f1 = 2 * ep_prec * ep_rec / (ep_prec + ep_rec)
-            episode_eval = {
-                "gt_windows": len(gt_rows),
-                "detected_episodes": len(episodes),
-                "evaluated_episodes": evaluated_episodes,
-                "matched_gt_windows": len(matched_gt),
-                "matched_episodes": matched_ep,
-                "episode_precision": ep_prec,
-                "episode_recall": ep_rec,
-                "episode_f1": ep_f1,
-            }
 
     if export_labels is not None:
         lbl_path = pathlib.Path(export_labels)

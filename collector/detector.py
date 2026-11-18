@@ -28,7 +28,7 @@ from .database import (
     has_label_boot_id, label_applies_sql, read_snapshot, resolve_boot_id, resolve_last_minutes, sample_filter_sql,
     starts_sample_segment, validate_time_range,
 )
-from .export import _output, _read_json
+from .export import _output, _read_json, _validate_output_paths
 from .storage import quote_identifier
 
 
@@ -134,20 +134,6 @@ def load_baseline_model(
         if value is not None and (not isinstance(value, str) or not value):
             raise ValueError(f"champ {key} invalide dans le modèle de référence")
     return meta, features, grouped
-
-
-def _validate_output_paths(*paths: str | pathlib.Path | None) -> None:
-    seen: set[pathlib.Path] = set()
-    for path in paths:
-        if path is None:
-            continue
-        destination = pathlib.Path(path)
-        if destination.exists() or destination.is_symlink():
-            raise FileExistsError(f"la destination existe déjà: {destination}")
-        resolved = destination.resolve()
-        if resolved in seen:
-            raise ValueError(f"plusieurs sorties désignent le même fichier: {destination}")
-        seen.add(resolved)
 
 
 def _robust_center_scale(values: list[float]) -> tuple[float, float, str] | None:

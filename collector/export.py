@@ -286,6 +286,20 @@ def export_events(
         return count
 
 
+def _validate_output_paths(*paths: str | pathlib.Path | None) -> None:
+    seen: set[pathlib.Path] = set()
+    for path in paths:
+        if path is None:
+            continue
+        destination = pathlib.Path(path)
+        if destination.exists() or destination.is_symlink():
+            raise FileExistsError(f"la destination existe déjà: {destination}")
+        resolved = destination.resolve()
+        if resolved in seen:
+            raise ValueError(f"plusieurs sorties désignent le même fichier: {destination}")
+        seen.add(resolved)
+
+
 @contextmanager
 def _output(destination: str | pathlib.Path):
     if destination == "-":

@@ -16,7 +16,7 @@ import sqlite3
 import sys
 from typing import TextIO
 
-from .analysis_core import _f1_metrics, _is_finite_number, _numeric_metrics, _roc_pr_auc, _select_columns
+from .analysis_core import _episode_metrics, _f1_metrics, _is_finite_number, _numeric_metrics, _roc_pr_auc, _select_columns
 from .database import (
     SnapshotSource, _evaluation_labels, _excluded_labels, _label_exists_clause, _normalize_label, _scoped_where,
     exclusive_label_end, has_label_boot_id, read_snapshot, resolve_boot_id, sample_filter_sql, starts_sample_segment,
@@ -314,15 +314,26 @@ def score_detector(
     eval_scores: list[tuple[float, bool]] = []
     episodes: list[dict] = []
     episode: dict | None = None
+    episode_start_key = episode_end_key = 0
+    episode_has_truth = episode_has_positive = False
+    evaluated_episodes = 0
+    positive_runs: list[tuple[str, int, int]] = []
     previous: tuple[str, int] | None = None
 
     def finish_episode() -> None:
-        nonlocal episode
-        if episode is not None and episode["sample_count"] >= min_samples:
+        nonlocal episode, episode_has_truth, episode_has_positive, evaluated_episodes
+        if episode is None:
+            return
+        if episode["sample_count"] >= min_samples:
             episodes.append(episode)
+            evaluated_episodes += int(episode_has_truth)
+            if episode_has_positive:
+                positive_runs.append((episode["boot_id"], episode_start_key, episode_end_key))
         episode = None
+        episode_has_truth = episode_has_positive = False
 
     np = _numpy()
+    episode_eval = {}
     with read_snapshot(db) as conn:
         eval_sql, eval_params = ("0", [])
         negative_sql, negative_params = ("0", [])
@@ -391,7 +402,9 @@ def score_detector(
                     if not prediction or starts_sample_segment(previous, boot, ts, max_gap_ms):
                         finish_episode()
                     if prediction:
+                        episode_end_key = ts if sample_id is None else sample_id
                         if episode is None:
+                            episode_start_key = episode_end_key
                             episode = {
                                 "boot_id": boot, "ts_start": ts, "ts_end": ts, "sample_count": 0,
                                 "peak_rmse": score, "top_sensor": sensor,
@@ -400,6 +413,8 @@ def score_detector(
                         episode["sample_count"] += 1
                         if score > episode["peak_rmse"]:
                             episode.update(peak_rmse=score, top_sensor=sensor)
+                        episode_has_truth |= classification is not None
+                        episode_has_positive |= bool(classification)
                     previous = boot, ts
                 if writer is not None:
                     record = [ts, boot, sample_id, score, sensor, prediction, classification]
@@ -409,6 +424,14 @@ def score_detector(
                         else:
                             record.extend(float(value) for value in sensor_residuals)
                     writer.writerow(record)
+        if min_samples is not None:
+            finish_episode()
+            if eval_label is not None:
+                episode_eval = _episode_metrics(
+                    conn, eval_label=eval_label, negative_label=negative_label,
+                    target_where=where, target_params=params, order_column=order_column,
+                    positive_runs=positive_runs, detected_episodes=len(episodes), evaluated_episodes=evaluated_episodes,
+                )
 
     unscored = total - complete
     result = {
@@ -425,7 +448,6 @@ def score_detector(
         "anomalous_samples": anomalous,
     }
     if min_samples is not None:
-        finish_episode()
         result.update(
             min_samples=min_samples,
             max_gap_ms=max_gap_ms,
@@ -444,6 +466,7 @@ def score_detector(
             "scored_only": _f1_metrics(tp, fp, fn, tn),
             "roc_auc": roc_auc,
             "pr_auc": pr_auc,
+            **episode_eval,
         }
     return result
 

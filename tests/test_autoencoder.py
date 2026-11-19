@@ -97,6 +97,31 @@ class NeuralDetectorTest(unittest.TestCase):
         summary = score_detector(self.db, model, eval_label="review")
         self.assertEqual((summary["evaluation"]["tp"], summary["evaluation"]["fp"]), (3, 1))
 
+    def test_scoring_evaluates_episodes_only_where_annotations_cover_target_samples(self):
+        model, _ = self.train(activation="linear")
+        with Storage(self.db, SCHEMA) as storage:
+            storage.insert_samples([
+                *[self.sample(ts, 0.0, temp_shift=100) for ts in (900, 901, 910, 911, 920, 921)],
+                self.sample(930, 0.0),
+                self.sample(941, 0.0, temp_shift=100) | {"boot_id": "other"},
+            ])
+            for ts, end, label, boot in [
+                (900, 901, "fault", "boot"),
+                (910, 911, "verified", "boot"),
+                (920, 922, "fault", "boot"),
+                (920, 922, "verified", "boot"),
+                (930, 931, "fault", "boot"),
+                (940, 942, "fault", "boot"),
+            ]:
+                storage.end_label(end, storage.start_label(ts, label, boot_id=boot))
+        evaluation = score_detector(
+            self.db, model, min_samples=2, max_gap_ms=1, eval_label="fault", negative_label="verified",
+        )["evaluation"]
+        self.assertEqual((evaluation["gt_windows"], evaluation["matched_gt_windows"]), (2, 1))
+        self.assertEqual((evaluation["detected_episodes"], evaluation["evaluated_episodes"]), (3, 2))
+        self.assertEqual(evaluation["episode_f1"], 0.5)
+        self.assertEqual(evaluation["conflicting_samples"], 2)
+
     @staticmethod
     def sample(ts, load, *, temp_shift=0):
         return {

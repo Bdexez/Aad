@@ -147,7 +147,7 @@ aad autoencoder inspect --model data/autoencoder.json
 
 Training learns sensor relationships from complete, normal-labelled readings before `--train-until`. Calibration sets the threshold at the 99th percentile of the reconstruction errors on subsequent normal-labelled readings. Scoring starts at `--calibration-until` by default. The JSON summary reports scoring coverage, and the CSV lists each score and the sensor with the largest standardized reconstruction error. Incomplete readings have blank scores.
 
-Add `--min-samples 3 --max-gap-ms 5000` to group consecutive threshold breaches into episodes. Episode mode processes measurements in acquisition order within each boot and closes a run at a normal or unscored measurement, a clock regression, or a gap larger than the configured maximum. The report includes episode boundaries and peak scores while retaining evaluation by individual measurement.
+Add `--min-samples 3 --max-gap-ms 5000` to group consecutive threshold breaches into episodes. Episode mode processes measurements in acquisition order within each boot and closes a run at a normal or unscored measurement, a clock regression, or a gap larger than the configured maximum. With `--eval-label`, the report includes episode precision and recall alongside evaluation by individual measurement.
 
 Use `--export-labels data/candidates.json` to save the detected episodes as boot-scoped candidate annotations for review and `aad label import`. The export defaults to three consecutive anomalous measurements per episode and uses `candidate_anomaly` as the label by default. Within each boot, imported labels apply to all measurements in the exported time interval.
 

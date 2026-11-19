@@ -250,7 +250,7 @@ class NeuralDetectorTest(unittest.TestCase):
             with patch.object(autoencoder_module, "score_detector", write_after_scoring), redirect_stdout(io.StringIO()) as out:
                 main([
                     "autoencoder", "compare", "--db", str(self.db), "--models", str(pca_path), str(self.model),
-                    "--eval-label", "cooling_failure",
+                    "--eval-label", "cooling_failure", "--min-samples", "1", "--max-gap-ms", "5",
                 ])
         self.assertTrue(mutated)
         result = json.loads(out.getvalue())
@@ -259,6 +259,7 @@ class NeuralDetectorTest(unittest.TestCase):
         self.assertTrue(result["same_columns"])
         self.assertEqual(result["matching_samples"], {"training": True, "calibration": True})
         self.assertEqual([run["calibration_until"] for run in result["runs"]], [900, 910])
+        self.assertEqual([run["evaluation"]["episode_f1"] for run in result["runs"]], [1.0, 1.0])
         with redirect_stdout(io.StringIO()) as out:
             main(["autoencoder", "inspect", "--model", str(self.model)])
         self.assertEqual(json.loads(out.getvalue())["decoder_width"], 5)

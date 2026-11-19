@@ -499,6 +499,8 @@ def compare_models(
     boot_id: str | None = None,
     since: int | None = None,
     until: int | None = None,
+    min_samples: int | None = None,
+    max_gap_ms: int | None = None,
 ) -> dict:
     """Évalue plusieurs modèles sur la même fenêtre et le même snapshot."""
     if len(models) < 2:
@@ -522,7 +524,7 @@ def compare_models(
                 sample_sha256[split] = digest if isinstance(digest, str) else None
             run = score_detector(
                 conn, detector, boot_id=boot_id, since=since, until=until,
-                eval_label=eval_label, negative_label=negative_label,
+                eval_label=eval_label, negative_label=negative_label, min_samples=min_samples, max_gap_ms=max_gap_ms,
             )
             runs.append({
                 "model": path, "calibration_until": detector.calibration_until,
@@ -579,10 +581,10 @@ def main(argv: Sequence[str] | None = None) -> None:
         sub.add_argument("--until", type=int, help="fin exclusive en epoch ms")
         sub.add_argument("--eval-label", required=sub is compare, help="label positif comparé aux scores")
         sub.add_argument("--negative-label", help="limiter l'évaluation aux mesures portant un des deux labels")
+        sub.add_argument("--min-samples", type=int, help="nombre de mesures anormales consécutives par épisode")
+        sub.add_argument("--max-gap-ms", type=int, help="écart maximal en ms entre deux mesures d'un épisode")
     score.add_argument("--export-scores", help="nouveau fichier CSV, ou - pour stdout")
     score.add_argument("--include-residuals", action="store_true", help="ajouter les erreurs signées par capteur au CSV")
-    score.add_argument("--min-samples", type=int, help="nombre de mesures anormales consécutives par épisode")
-    score.add_argument("--max-gap-ms", type=int, help="écart maximal en ms entre deux mesures d'un épisode")
     score.add_argument("--export-labels", type=pathlib.Path,
                        help="exporter les épisodes en JSON compatible `label import` (défaut : 3 mesures par épisode)")
     score.add_argument("--label-name", help="nom de label pour --export-labels (défaut : candidate_anomaly)")
@@ -625,7 +627,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         elif args.command == "compare":
             result = compare_models(
                 args.db, args.models, eval_label=args.eval_label, boot_id=boot_id, since=args.since, until=args.until,
-                negative_label=args.negative_label,
+                negative_label=args.negative_label, min_samples=args.min_samples, max_gap_ms=args.max_gap_ms,
             )
             stream = sys.stdout
         else:

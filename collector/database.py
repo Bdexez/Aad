@@ -36,6 +36,11 @@ def exclusive_label_end(last_ts: int) -> int | None:
     return last_ts + 1 if last_ts < _SQLITE_INT_MAX else None
 
 
+def expand_timestamp_bounds(start: int, end: int, margin: int) -> tuple[int, int]:
+    """Étend des bornes inclusives dans la plage des entiers SQLite."""
+    return max(_SQLITE_INT_MIN, start - margin), min(_SQLITE_INT_MAX, end + margin)
+
+
 def resolve_last_minutes(
     last_minutes: float | None,
     since: int | None,

@@ -88,6 +88,18 @@ class BaselineDetectorTest(unittest.TestCase):
         events = res["episodes"][0]["events"]
         self.assertEqual([(e["ts"], e["kind"]) for e in events], [(15500, "thermal_trip"), (16000, "mce")])
 
+    def test_event_margin_stays_within_sqlite_timestamp_bounds(self):
+        self.seed_experiment()
+        limit = (1 << 63) - 1
+        self.storage.insert_samples([{"ts": limit - 1, "boot_id": "a", "temp_c": 85.0, "fan_rpm": 1200.0}])
+        self.storage.add_event(limit, "kmsg", "thermal_trip", "critical", "core temp high", boot_id="a")
+        res = detect_anomalies(
+            self.db, baseline_label="normal", since=limit - 1, threshold=4.0, min_samples=1, event_margin_ms=5000,
+        )
+        episode, = res["episodes"]
+        event, = episode["events"]
+        self.assertEqual((event["ts"], event["kind"]), (limit, "thermal_trip"))
+
     def test_episode_recall_counts_only_annotations_with_target_samples(self):
         self.seed_experiment()
         self.storage.insert_samples([

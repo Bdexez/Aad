@@ -26,7 +26,7 @@ from .analysis_core import (
 )
 from .database import (
     SnapshotSource, _evaluation_labels, _excluded_labels, _label_exists_clause, _normalize_label, _scoped_where,
-    exclusive_label_end, has_label_boot_id, read_snapshot, resolve_boot_id, resolve_last_minutes,
+    exclusive_label_end, expand_timestamp_bounds, has_label_boot_id, read_snapshot, resolve_boot_id, resolve_last_minutes,
     sample_filter_sql, starts_sample_segment, validate_time_range,
 )
 from .export import _output, _read_json, _validate_output_paths
@@ -634,7 +634,7 @@ def detect_anomalies(
         event_cols = {row[1] for row in conn.execute("PRAGMA table_info(events)")}
         for ep in episodes:
             if event_cols:
-                event_params = [ep["ts_start"] - event_margin_ms, ep["ts_end"] + event_margin_ms]
+                event_params = list(expand_timestamp_bounds(ep["ts_start"], ep["ts_end"], event_margin_ms))
                 boot_filter = ""
                 if "boot_id" in event_cols:
                     # Les événements historiques restent rapprochés par leur horodatage.

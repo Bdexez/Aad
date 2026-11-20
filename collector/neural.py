@@ -24,6 +24,19 @@ def _numpy():
     return numpy
 
 
+def _standardize(values, center, scale):
+    np = _numpy()
+    with np.errstate(over="ignore"):
+        centered = values - center
+    scaled = centered / scale
+    # Si la soustraction déborde, diviser d'abord peut conserver un résultat fini.
+    overflow = np.isinf(centered)
+    if overflow.any():
+        rows, columns = np.nonzero(overflow)
+        scaled[rows, columns] = values[rows, columns] / scale[columns] - center[columns] / scale[columns]
+    return scaled
+
+
 @dataclass(frozen=True)
 class Autoencoder:
     center: NDArray[np.float64]
@@ -56,7 +69,7 @@ class Autoencoder:
             raise ValueError("l'autoencodeur attend des mesures complètes et de largeur fixe")
         behavior = "raise" if strict else "ignore"
         with np.errstate(over=behavior, invalid=behavior, divide=behavior):
-            scaled = (values - self.center) / self.scale
+            scaled = _standardize(values, self.center, self.scale)
             hidden = scaled @ self.encoder + self.hidden_bias
             if self.activation == "tanh":
                 hidden = np.tanh(hidden)
@@ -96,19 +109,28 @@ def fit_autoencoder(
     if epochs < 1 or seed < 0 or learning_rate <= 0 or not math.isfinite(learning_rate):
         raise ValueError("époques, graine ou taux d'apprentissage invalide")
 
-    with np.errstate(over="raise", invalid="raise", divide="raise"):
-        constant = np.flatnonzero(values.min(axis=0) == values.max(axis=0))
+    with np.errstate(over="raise", invalid="raise", divide="raise", under="ignore"):
+        minima = values.min(axis=0)
+        maxima = values.max(axis=0)
+        constant = np.flatnonzero(minima == maxima)
         if constant.size:
             details = ""
             if metric_names is not None:
                 names = ", ".join(metric_names[index] for index in constant)
                 details = f" ({names})"
             raise ValueError(f"retirez les métriques constantes des colonnes d'entraînement{details}")
-        center = values.mean(axis=0)
-        scale = values.std(axis=0)
+        # Un facteur puissance de deux préserve les mantisses tout en bornant les carrés.
+        _, exponents = np.frexp(np.maximum(-minima, maxima))
+        bounded = np.ldexp(values, -exponents)
+        bounded_min = np.ldexp(minima, -exponents)
+        bounded_max = np.ldexp(maxima, -exponents)
+        mean = np.clip(bounded.mean(axis=0), bounded_min, bounded_max)
+        center = np.ldexp(mean, exponents)
+        spread = np.minimum(bounded.std(axis=0), np.maximum(-bounded_min, bounded_max))
+        scale = np.ldexp(spread, exponents)
         if (scale == 0).any():
             raise ValueError("la dispersion de certaines métriques est trop petite pour être représentée")
-        scaled = (values - center) / scale
+        scaled = _standardize(values, center, scale)
         if activation == "linear":
             _, _, axes = np.linalg.svd(scaled, full_matrices=False)
             decoder = axes[:hidden_size].copy()

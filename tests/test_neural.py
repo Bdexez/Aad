@@ -45,6 +45,17 @@ class AutoencoderTest(unittest.TestCase):
         np.testing.assert_allclose(model.residuals(expected), 0.0, atol=1e-12)
         self.assertGreater(float(np.abs(model.residuals(inconsistent)).max()), 0.3)
 
+    def test_training_standardizes_finite_metrics_at_extreme_scales(self):
+        import numpy as np
+
+        largest = np.finfo(float).max
+        training = [[-largest, 2e-200], [largest, -1e-200], [largest, -1e-200]]
+        model = fit_autoencoder(training, hidden_size=1, activation="linear")
+        self.assertTrue(np.isfinite(model.center).all())
+        self.assertTrue(np.isfinite(model.scale).all())
+        self.assertTrue((model.scale > 0).all())
+        np.testing.assert_allclose(model.residuals(training), 0.0, atol=1e-12)
+
     def test_learns_sensor_relationship_and_separates_unseen_anomalies(self):
         import numpy as np
 

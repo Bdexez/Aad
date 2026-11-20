@@ -204,6 +204,21 @@ class NeuralDetectorTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, r"métriques constantes.*watts"):
             self.train()
 
+    def test_training_report_keeps_large_calibration_median_finite(self):
+        boot = "extreme"
+        with Storage(self.db, SCHEMA) as storage:
+            storage.insert_samples([
+                {"ts": ts, "boot_id": boot, "temp_c": x, "fan_rpm": y}
+                for ts, x, y in [(1, -1.0, -1.0), (2, 1.0, 1.0), (3, 1.6e308, -1.6e308), (4, 1.6e308, -1.6e308)]
+            ])
+            storage.end_label(5, storage.start_label(1, "normal", boot_id=boot))
+        model, training = self.train(
+            activation="linear", columns=("temp_c", "fan_rpm"), boot_id=boot, train_until=3, calibration_until=5,
+        )
+        self.assertGreater(model.threshold, 1e308)
+        self.assertEqual(training["median_rmse"]["calibration"], model.threshold)
+        save_model(self.model, model, training)
+
     def test_excludes_fault_annotations_from_both_normal_windows(self):
         with Storage(self.db, SCHEMA) as storage:
             for ts, boot in [(100, "boot"), (101, "other"), (600, "boot")]:

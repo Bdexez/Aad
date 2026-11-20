@@ -17,7 +17,7 @@ import sys
 from typing import TextIO
 
 from .analysis_core import (
-    _attach_episode_events, _episode_metrics, _f1_metrics, _is_finite_number, _numeric_metrics, _roc_pr_auc,
+    _attach_episode_events, _episode_metrics, _f1_metrics, _is_finite_number, _numeric_metrics, _quantile, _roc_pr_auc,
     _select_columns,
 )
 from .database import (
@@ -184,8 +184,8 @@ def train_detector(
             "calibration": dict(zip(selected, calibration_missing)),
         },
         "median_rmse": {
-            "training": float(np.median(training_scores)),
-            "calibration": float(np.median(calibration_scores)),
+            "training": _quantile(sorted(training_scores.tolist()), 0.5),
+            "calibration": _quantile(calibration_scores.tolist(), 0.5),
         },
         "sample_sha256": {
             "training": sha256(train_values.astype("<f8", copy=False).tobytes()).hexdigest(),

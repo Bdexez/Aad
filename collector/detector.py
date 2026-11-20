@@ -21,12 +21,12 @@ import pathlib
 import sqlite3
 
 from .analysis_core import (
-    _MAD_SCALE, _episode_metrics, _f1_metrics, _finite_condition, _is_finite_number, _numeric_metrics, _quantile,
-    _roc_pr_auc, _select_columns,
+    _MAD_SCALE, _attach_episode_events, _episode_metrics, _f1_metrics, _finite_condition, _is_finite_number,
+    _numeric_metrics, _quantile, _roc_pr_auc, _select_columns,
 )
 from .database import (
     SnapshotSource, _evaluation_labels, _excluded_labels, _label_exists_clause, _normalize_label, _scoped_where,
-    exclusive_label_end, expand_timestamp_bounds, has_label_boot_id, read_snapshot, resolve_boot_id, resolve_last_minutes,
+    exclusive_label_end, has_label_boot_id, read_snapshot, resolve_boot_id, resolve_last_minutes,
     sample_filter_sql, starts_sample_segment, validate_time_range,
 )
 from .export import _output, _read_json, _validate_output_paths
@@ -631,26 +631,7 @@ def detect_anomalies(
                         tn += 1
         flush_run()
 
-        event_cols = {row[1] for row in conn.execute("PRAGMA table_info(events)")}
-        for ep in episodes:
-            if event_cols:
-                event_params = list(expand_timestamp_bounds(ep["ts_start"], ep["ts_end"], event_margin_ms))
-                boot_filter = ""
-                if "boot_id" in event_cols:
-                    # Les événements historiques restent rapprochés par leur horodatage.
-                    boot_filter = " AND (boot_id = ? OR boot_id IS NULL)"
-                    event_params.append(ep["boot_id"])
-                ev_rows = conn.execute(
-                    "SELECT ts, source, kind, severity, message FROM events"
-                    f" WHERE ts >= ? AND ts <= ?{boot_filter} ORDER BY ts, id",
-                    event_params,
-                ).fetchall()
-                ep["events"] = [
-                    {"ts": r[0], "source": r[1], "kind": r[2], "severity": r[3], "message": r[4]}
-                    for r in ev_rows
-                ]
-            else:
-                ep["events"] = []
+        _attach_episode_events(conn, episodes, event_margin_ms)
 
         episode_eval = None
         if eval_label is not None:

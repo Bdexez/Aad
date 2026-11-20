@@ -13,7 +13,7 @@ import sqlite3
 import sys
 from typing import TypeGuard
 
-from .database import _label_exists_clause, has_label_boot_id, label_applies_sql
+from .database import _label_exists_clause, expand_timestamp_bounds, has_label_boot_id, label_applies_sql
 from .storage import column_affinity, quote_identifier
 
 _META_COLUMNS = frozenset({"sample_id", "ts", "boot_id"})
@@ -298,6 +298,26 @@ def _episode_metrics(
         "episode_recall": recall,
         "episode_f1": f1,
     }
+
+
+def _attach_episode_events(conn: sqlite3.Connection, episodes: Sequence[dict], margin_ms: int) -> None:
+    if not episodes:
+        return
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(events)")}
+    boot_filter = " AND (boot_id = ? OR boot_id IS NULL)" if "boot_id" in columns else ""
+    fields = ("ts", "source", "kind", "severity", "message")
+    for episode in episodes:
+        episode["events"] = []
+        if not columns:
+            continue
+        params = list(expand_timestamp_bounds(episode["ts_start"], episode["ts_end"], margin_ms))
+        if boot_filter:
+            params.append(episode["boot_id"])
+        cursor = conn.execute(
+            f"SELECT {', '.join(fields)} FROM events WHERE ts BETWEEN ? AND ?{boot_filter} ORDER BY ts, id",
+            params,
+        )
+        episode["events"] = [dict(zip(fields, row)) for row in cursor]
 
 
 def _roc_pr_auc(scored: Sequence[tuple[float, bool]]) -> tuple[float | None, float | None]:

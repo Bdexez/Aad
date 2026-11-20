@@ -149,7 +149,7 @@ Training learns sensor relationships from complete, normal-labelled readings bef
 
 Add `--min-samples 3 --max-gap-ms 5000` to group consecutive threshold breaches into episodes. Episode mode processes measurements in acquisition order within each boot and closes a run at a normal or unscored measurement, a clock regression, or a gap larger than the configured maximum. With `--eval-label`, the report includes episode precision and recall alongside evaluation by individual measurement.
 
-Use `--export-labels data/candidates.json` to save the detected episodes as boot-scoped candidate annotations for review and `aad label import`. The export defaults to three consecutive anomalous measurements per episode and uses `candidate_anomaly` as the label by default. Within each boot, imported labels apply to all measurements in the exported time interval.
+Use `--event-margin-ms 5000` with episode scoring to include nearby hardware and kernel events. Use `--export-labels data/candidates.json` to save the detected episodes as boot-scoped candidate annotations for review and `aad label import`. The export defaults to three consecutive anomalous measurements per episode and uses `candidate_anomaly` as the label by default. Within each boot, imported labels apply to all measurements in the exported time interval.
 
 For a comparison with the statistical detector, use the same test window, sensors and annotation. Check scoring coverage alongside F1 and precision-recall AUC. The autoencoder currently has synthetic validation, so detection quality on real campaigns remains to be measured.
 

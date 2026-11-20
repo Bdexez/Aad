@@ -16,7 +16,10 @@ import sqlite3
 import sys
 from typing import TextIO
 
-from .analysis_core import _episode_metrics, _f1_metrics, _is_finite_number, _numeric_metrics, _roc_pr_auc, _select_columns
+from .analysis_core import (
+    _attach_episode_events, _episode_metrics, _f1_metrics, _is_finite_number, _numeric_metrics, _roc_pr_auc,
+    _select_columns,
+)
 from .database import (
     SnapshotSource, _evaluation_labels, _excluded_labels, _label_exists_clause, _normalize_label, _scoped_where,
     exclusive_label_end, has_label_boot_id, read_snapshot, resolve_boot_id, sample_filter_sql, starts_sample_segment,
@@ -285,6 +288,7 @@ def score_detector(
     include_residuals: bool = False,
     min_samples: int | None = None,
     max_gap_ms: int | None = None,
+    event_margin_ms: int | None = None,
 ) -> dict:
     """Score les mesures complètes et compte séparément celles qui sont incomplètes."""
     if since is None:
@@ -297,6 +301,8 @@ def score_detector(
         raise ValueError("--min-samples doit être positif")
     if max_gap_ms is not None and (min_samples is None or max_gap_ms < 1):
         raise ValueError("--max-gap-ms doit être positif et nécessite --min-samples")
+    if event_margin_ms is not None and (min_samples is None or event_margin_ms < 0):
+        raise ValueError("--event-margin-ms doit être positif ou nul et nécessite le regroupement en épisodes")
     where, params = sample_filter_sql(boot_id=boot_id, since=since, until=until, alias="s")
 
     writer = csv.writer(csv_target, lineterminator="\n") if csv_target is not None else None
@@ -426,6 +432,8 @@ def score_detector(
                     writer.writerow(record)
         if min_samples is not None:
             finish_episode()
+            if event_margin_ms is not None:
+                _attach_episode_events(conn, episodes, event_margin_ms)
             if eval_label is not None:
                 episode_eval = _episode_metrics(
                     conn, eval_label=eval_label, negative_label=negative_label,
@@ -454,6 +462,8 @@ def score_detector(
             episode_samples=sum(episode["sample_count"] for episode in episodes),
             episodes=episodes,
         )
+    if event_margin_ms is not None:
+        result["event_margin_ms"] = event_margin_ms
     if eval_label is not None:
         roc_auc, pr_auc = _roc_pr_auc(eval_scores)
         result["evaluation"] = {
@@ -588,6 +598,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     score.add_argument("--export-labels", type=pathlib.Path,
                        help="exporter les épisodes en JSON compatible `label import` (défaut : 3 mesures par épisode)")
     score.add_argument("--label-name", help="nom de label pour --export-labels (défaut : candidate_anomaly)")
+    score.add_argument("--event-margin-ms", type=int, help="joindre les événements autour des épisodes dans cette marge")
     inspect.add_argument("--model", type=pathlib.Path, required=True, help="fichier modèle JSON")
     compare.add_argument("--models", nargs="+", type=pathlib.Path, required=True, help="fichiers modèles JSON à comparer")
 
@@ -644,7 +655,7 @@ def main(argv: Sequence[str] | None = None) -> None:
                     args.db, detector, boot_id=boot_id, since=args.since, until=args.until,
                     eval_label=args.eval_label, negative_label=args.negative_label, csv_target=target,
                     include_residuals=args.include_residuals,
-                    min_samples=min_samples, max_gap_ms=args.max_gap_ms,
+                    min_samples=min_samples, max_gap_ms=args.max_gap_ms, event_margin_ms=args.event_margin_ms,
                 )
                 if args.export_labels is not None:
                     _export_episode_labels(args.export_labels, result["episodes"], label_name)

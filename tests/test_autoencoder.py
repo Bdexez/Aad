@@ -51,10 +51,13 @@ class NeuralDetectorTest(unittest.TestCase):
                 anomaly | {"ts": 1427, "temp_c": 200},
                 anomaly | {"ts": 1428, "boot_id": "other"},
             ])
+            storage.add_event(1417, "kmsg", "thermal_trip", "critical", boot_id="boot")
+            storage.add_event(1417, "kmsg", "gpu_reset", "error", boot_id="other")
+            storage.add_event(1418, "kmsg", "fan_warning", "warning")
         with redirect_stdout(io.StringIO()) as out:
             main([
                 "autoencoder", "score", "--db", str(self.db), "--model", str(self.model),
-                "--min-samples", "2", "--max-gap-ms", "1",
+                "--min-samples", "2", "--max-gap-ms", "1", "--event-margin-ms", "2",
             ])
         report = json.loads(out.getvalue())
         self.assertEqual((report["anomalous_samples"], report["episode_samples"]), (520, 517))
@@ -66,6 +69,9 @@ class NeuralDetectorTest(unittest.TestCase):
                          ("boot", 1426, 1427, 2))
         self.assertEqual(second["top_sensor"], "temp_c")
         self.assertGreater(second["peak_rmse"], first["peak_rmse"])
+        self.assertEqual(report["event_margin_ms"], 2)
+        self.assertEqual([event["kind"] for event in first["events"]], ["thermal_trip", "fan_warning"])
+        self.assertEqual(second["events"], [])
         self.assertEqual(score_detector(self.db, model)["anomalous_samples"], report["anomalous_samples"])
         with self.assertRaisesRegex(ValueError, "--max-gap-ms"):
             score_detector(self.db, model, max_gap_ms=1)

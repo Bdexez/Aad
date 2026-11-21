@@ -271,6 +271,18 @@ class Storage:
             )
         return cur.rowcount > 0
 
+    def add_events(self, rows: Sequence[tuple], *, boot_id: str | None = None) -> None:
+        """Rejoue un lot d'événements dans une seule transaction."""
+        self.conn.execute("BEGIN")
+        try:
+            for row in rows:
+                self.add_event(*row, boot_id=boot_id)
+            self.conn.execute("COMMIT")
+        except BaseException:
+            if self.conn.in_transaction:
+                self.conn.execute("ROLLBACK")
+            raise
+
     def recent_events(self, limit: int = 20) -> list[tuple]:
         return self.conn.execute(
             "SELECT ts, source, kind, severity, message FROM events"

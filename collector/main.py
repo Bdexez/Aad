@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 from collections import deque
 from collections.abc import Sequence
+from itertools import islice
 import json
 import logging
 import math
@@ -40,6 +41,7 @@ FLUSH_INTERVAL = 30.0
 #: Garde-fou si la base devient inécrivable : on jette plutôt que d'OOM.
 MAX_BUFFER = 10_000
 MAX_EVENT_BUFFER = 10_000
+EVENT_BATCH_SIZE = 256
 
 SCHEMA = pathlib.Path(__file__).resolve().with_name("schema.sql")
 
@@ -197,16 +199,17 @@ class Collector:
 
     def _flush_events(self) -> None:
         while self._event_buffer:
-            event = self._event_buffer[0]
+            batch = list(islice(self._event_buffer, EVENT_BATCH_SIZE))
             try:
-                self.storage.add_event(*event, boot_id=self.boot)
+                self.storage.add_events(batch, boot_id=self.boot)
             except (sqlite3.Error, OSError):
                 log.exception("écriture de %d événement(s) en attente impossible",
                               len(self._event_buffer))
                 break
-            self._event_buffer.popleft()
-            if event[-1] is not None:
-                self._event_dedup.discard(event[-1])
+            for _ in batch:
+                event = self._event_buffer.popleft()
+                if event[-1] is not None:
+                    self._event_dedup.discard(event[-1])
 
     def _record_failure(self, name: str, message: str) -> None:
         self._store_event("collector", "reader_fail", "warning", f"{name}: {message}")

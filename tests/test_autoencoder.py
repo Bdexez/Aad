@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 from collector import autoencoder as autoencoder_module
 from collector.__main__ import main
-from collector.autoencoder import load_model, save_model, score_detector, train_detector
+from collector.autoencoder import load_model, recalibrate_detector, save_model, score_detector, train_detector
 from collector.main import SCHEMA
 from collector.storage import Storage
 
@@ -218,6 +218,42 @@ class NeuralDetectorTest(unittest.TestCase):
         self.assertGreater(model.threshold, 1e308)
         self.assertEqual(training["median_rmse"]["calibration"], model.threshold)
         save_model(self.model, model, training)
+
+    def test_cli_recalibrates_a_saved_model_with_new_normal_measurements(self):
+        model, training = self.train(decoder_width=4, boot_id="boot")
+        save_model(self.model, model, training)
+        recalibrated_path = self.model.with_name("recalibrated.json")
+        with Storage(self.db, SCHEMA) as storage:
+            storage.insert_samples([
+                self.sample(ts, 0.0, temp_shift=shift) | {"boot_id": "other"}
+                for ts, shift in [(900, 2), (901, 3), (902, 100), (910, 100)]
+            ])
+            storage.end_label(910, storage.start_label(900, "new-normal", boot_id="other"))
+            storage.end_label(903, storage.start_label(902, "fault", boot_id="other"))
+        with redirect_stdout(io.StringIO()) as out:
+            main([
+                "autoencoder", "calibrate", "--db", str(self.db), "--model", str(self.model),
+                "--boot", "other", "--calibration-until", "910", "--normal-label", "new-normal",
+                "--exclude-label", "fault", "--quantile", "0.5", "--output", str(recalibrated_path),
+            ])
+        summary = json.loads(out.getvalue())
+        self.assertEqual((summary["calibration_since"], summary["calibration_until"]), (900, 910))
+        self.assertEqual((summary["boot_id"], summary["calibration_scope"]["boot_id"]), ("boot", "other"))
+        self.assertEqual(summary["calibration"]["used"], 2)
+        self.assertEqual(summary["calibration_alert_rate"], 0.5)
+        self.assertGreater(summary["threshold"], model.threshold)
+        self.assertEqual(summary["sample_sha256"]["training"], training["sample_sha256"]["training"])
+        self.assertNotEqual(summary["sample_sha256"]["calibration"], training["sample_sha256"]["calibration"])
+        old_model = json.loads(self.model.read_text())
+        new_model = json.loads(recalibrated_path.read_text())
+        self.assertEqual(old_model["parameters"], new_model["parameters"])
+        self.assertEqual(old_model["threshold"], model.threshold)
+        result = score_detector(self.db, load_model(recalibrated_path), boot_id="other")
+        self.assertEqual((result["target"]["since"], result["samples"], result["anomalous_samples"]), (910, 1, 1))
+        with self.assertRaisesRegex(ValueError, "fin de l'entraînement"):
+            recalibrate_detector(self.db, self.model, calibration_since=599, calibration_until=910)
+        with self.assertRaisesRegex(ValueError, "calibration complète"):
+            recalibrate_detector(self.db, self.model, calibration_until=910, boot_id="boot")
 
     def test_excludes_fault_annotations_from_both_normal_windows(self):
         with Storage(self.db, SCHEMA) as storage:

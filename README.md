@@ -161,6 +161,15 @@ aad autoencoder compare --db data/metrics.db --models data/pca.json data/autoenc
 
 The comparison uses a single SQLite snapshot and starts at the latest calibration cutoff by default. It reports whether the sensor lists and sampled training and calibration inputs match. Pass `--min-samples` and optionally `--max-gap-ms` to compare models with the same episode grouping rules.
 
+Use `aad autoencoder calibrate` to update a saved model's threshold on new normal-labelled measurements while keeping its learned weights.
+
+```bash
+aad autoencoder calibrate --db data/metrics.db --model data/autoencoder.json \
+  --calibration-until 1794472800000 --output data/recalibrated.json
+```
+
+By default the new window starts at the previous calibration cutoff. The new model stores the updated cutoff, sample coverage and alert rate.
+
 ## Feature engineering export
 
 Export ML-ready CSV/JSONL with per-boot streaming deltas, rates per second (`dX/dt`), rolling mean/std and decoded NVML throttle flags:

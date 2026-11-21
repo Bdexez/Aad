@@ -6,7 +6,7 @@ import argparse
 from collections.abc import Sequence
 from contextlib import nullcontext
 import csv
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from hashlib import sha256
 import json
 import math
@@ -185,6 +185,7 @@ def train_detector(
         "boot_id": boot_id,
         "train_since": train_since,
         "train_until": train_until,
+        "calibration_since": train_until,
         "calibration_until": calibration_until,
         "calibration_alerts": calibration_alerts,
         "calibration_alert_rate": calibration_alerts / len(calibration_values),
@@ -284,6 +285,69 @@ def _load_model_with_metadata(path: str | pathlib.Path) -> tuple[NeuralDetector,
     detector = NeuralDetector(tuple(columns), Autoencoder(**arrays, activation=activation), float(threshold), calibration_until)
     training = data.get("training")
     return detector, training if isinstance(training, dict) else {}
+
+
+def recalibrate_detector(
+    db: SnapshotSource,
+    model: str | pathlib.Path,
+    *,
+    calibration_until: int,
+    calibration_since: int | None = None,
+    normal_label: str = "normal",
+    exclude_labels: Sequence[str] = (),
+    boot_id: str | None = None,
+    quantile: float = 0.99,
+    sample_limit: int = 10_000,
+    seed: int = 0,
+) -> tuple[NeuralDetector, dict]:
+    """Recalibre le seuil d'un modèle existant en conservant ses paramètres."""
+    detector, original = _load_model_with_metadata(model)
+    if calibration_since is None:
+        calibration_since = detector.calibration_until
+    validate_time_range(calibration_since, calibration_until)
+    train_until = original.get("train_until")
+    if type(train_until) is int and calibration_since < train_until:
+        raise ValueError("--calibration-since doit être postérieur ou égal à la fin de l'entraînement")
+    normal_label = _normalize_label(normal_label, "--normal-label")
+    excluded_labels = _excluded_labels(exclude_labels)
+    if normal_label in excluded_labels:
+        raise ValueError("le label normal ne peut pas faire partie de --exclude-label")
+    if normal_label is None or not 0 < quantile < 1 or sample_limit < 1 or seed < 0:
+        raise ValueError("label, quantile, limite de mesures ou graine invalide")
+
+    with read_snapshot(db) as conn:
+        metrics, order_column = _numeric_metrics(conn)
+        selected = _select_columns([name for name, _ in metrics], detector.columns, None)
+        projection = ", ".join(f"s.{quote_identifier(column)}" for column in selected)
+        calibration, stats, missing = _normal_sample(
+            conn, projection, order_column, label=normal_label, excluded_labels=excluded_labels, boot_id=boot_id,
+            since=calibration_since, until=calibration_until, limit=sample_limit, rng=random.Random(seed),
+        )
+    if not calibration:
+        raise ValueError("au moins une mesure de calibration complète est requise")
+    values = _numpy().asarray(calibration, dtype=float)
+    threshold, alerts, median = _calibration_threshold(detector.network, values, quantile)
+    metadata = {
+        **original,
+        "calibration_since": calibration_since,
+        "calibration_until": calibration_until,
+        "calibration_scope": {
+            "boot_id": boot_id, "label": normal_label, "excluded_labels": list(excluded_labels),
+            "sample_limit": sample_limit, "seed": seed,
+        },
+        "calibration": stats,
+        "calibration_alerts": alerts,
+        "calibration_alert_rate": alerts / len(values),
+        "quantile": quantile,
+    }
+    for field, value in (
+        ("missing_by_metric", dict(zip(selected, missing))),
+        ("median_rmse", median),
+        ("sample_sha256", _sample_sha256(values)),
+    ):
+        existing = original.get(field)
+        metadata[field] = {**existing, "calibration": value} if isinstance(existing, dict) else {"calibration": value}
+    return replace(detector, threshold=threshold, calibration_until=calibration_until), metadata
 
 
 def score_detector(
@@ -570,33 +634,36 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description="Modèle neuronal de reconstruction des mesures AAD")
     commands = parser.add_subparsers(dest="command", required=True)
     train = commands.add_parser("train", help="entraîner et calibrer sur des fenêtres normales distinctes")
+    calibrate = commands.add_parser("calibrate", help="recalibrer le seuil d'un modèle enregistré")
     score = commands.add_parser("score", help="établir les scores et évaluer un modèle enregistré")
     inspect = commands.add_parser("inspect", help="inspecter un modèle et ses métadonnées d'entraînement")
     compare = commands.add_parser("compare", help="évaluer plusieurs modèles sur le même snapshot")
-    for sub in (train, score, compare):
+    for sub in (train, calibrate, score, compare):
         sub.add_argument("--db", default="data/metrics.db", help="base SQLite en lecture seule")
         boot = sub.add_mutually_exclusive_group()
         boot.add_argument("--boot", dest="boot_id", help="limiter à un boot_id")
         boot.add_argument("--latest-boot", action="store_true", help="limiter au boot le plus récent")
 
     train.add_argument("--columns", nargs="+", required=True, help="métriques numériques à apprendre")
-    train.add_argument("--normal-label", default="normal", help="label des mesures normales (défaut : normal)")
-    train.add_argument("--exclude-label", action="append", default=[],
-                       help="retirer un label de l'entraînement et de la calibration, option répétable")
     train.add_argument("--train-since", type=int, help="début inclusif de l'entraînement en epoch ms")
     train.add_argument("--train-until", type=int, required=True, help="début inclusif de la calibration en epoch ms")
-    train.add_argument("--calibration-until", type=int, required=True, help="fin exclusive de la calibration en epoch ms")
     train.add_argument("--hidden-size", type=int, help="largeur du goulot (défaut : moitié du nombre de métriques)")
     train.add_argument("--activation", choices=ACTIVATIONS, default="tanh",
                        help="goulot neuronal tanh ou référence linéaire par ACP (défaut : tanh)")
     train.add_argument("--decoder-width", type=int, help="ajouter une couche tanh de cette largeur au décodeur")
     train.add_argument("--epochs", type=int, help=f"nombre d'époques tanh (défaut : {DEFAULT_EPOCHS})")
-    train.add_argument("--quantile", type=float, default=0.99, help="quantile de calibration (défaut : 0.99)")
-    train.add_argument("--sample-limit", type=int, default=10_000, help="mesures conservées par fenêtre (défaut : 10000)")
-    train.add_argument("--seed", type=int, default=0, help="graine pour l'échantillonnage et l'entraînement")
-    train.add_argument("--output", required=True, help="nouveau fichier modèle JSON, ou - pour stdout")
+    calibrate.add_argument("--calibration-since", type=int, help="début inclusif (défaut : ancienne fin de calibration)")
+    for sub in (train, calibrate):
+        sub.add_argument("--normal-label", default="normal", help="label des mesures normales (défaut : normal)")
+        sub.add_argument("--exclude-label", action="append", default=[], help="retirer un label, option répétable")
+        sub.add_argument("--calibration-until", type=int, required=True, help="fin exclusive de la calibration en epoch ms")
+        sub.add_argument("--quantile", type=float, default=0.99, help="quantile de calibration (défaut : 0.99)")
+        sub.add_argument("--sample-limit", type=int, default=10_000, help="mesures conservées par fenêtre (défaut : 10000)")
+        sub.add_argument("--seed", type=int, default=0, help="graine pour l'échantillonnage")
+        sub.add_argument("--output", required=True, help="nouveau fichier modèle JSON, ou - pour stdout")
 
-    score.add_argument("--model", type=pathlib.Path, required=True, help="fichier modèle JSON")
+    for sub in (calibrate, score, inspect):
+        sub.add_argument("--model", type=pathlib.Path, required=True, help="fichier modèle JSON")
     for sub in (score, compare):
         sub.add_argument("--since", type=int, help="début inclusif en epoch ms (défaut : dernière fin de calibration)")
         sub.add_argument("--until", type=int, help="fin exclusive en epoch ms")
@@ -610,7 +677,6 @@ def main(argv: Sequence[str] | None = None) -> None:
                        help="exporter les épisodes en JSON compatible `label import` (défaut : 3 mesures par épisode)")
     score.add_argument("--label-name", help="nom de label pour --export-labels (défaut : candidate_anomaly)")
     score.add_argument("--event-margin-ms", type=int, help="joindre les événements autour des épisodes dans cette marge")
-    inspect.add_argument("--model", type=pathlib.Path, required=True, help="fichier modèle JSON")
     compare.add_argument("--models", nargs="+", type=pathlib.Path, required=True, help="fichiers modèles JSON à comparer")
 
     args = parser.parse_args(argv)
@@ -645,6 +711,16 @@ def main(argv: Sequence[str] | None = None) -> None:
             )
             save_model(args.output, detector, training)
             result = {"model": args.output, "threshold": detector.threshold, **training}
+            stream = sys.stderr if args.output == "-" else sys.stdout
+        elif args.command == "calibrate":
+            _validate_output_paths(None if args.output == "-" else args.output)
+            detector, training = recalibrate_detector(
+                args.db, args.model, calibration_since=args.calibration_since, calibration_until=args.calibration_until,
+                normal_label=args.normal_label, exclude_labels=args.exclude_label, boot_id=boot_id,
+                quantile=args.quantile, sample_limit=args.sample_limit, seed=args.seed,
+            )
+            save_model(args.output, detector, training)
+            result = {**training, "model": args.output, "threshold": detector.threshold}
             stream = sys.stderr if args.output == "-" else sys.stdout
         elif args.command == "compare":
             result = compare_models(

@@ -395,9 +395,9 @@ controls uniform reservoir sampling and initialization. The versioned JSON
 model stores the selected metrics, parameters, training metadata and threshold.
 The training summary includes the median reconstruction error in each window.
 It also reports the observed alert rate at the chosen calibration threshold.
-Training and scoring summaries report missing or invalid readings per input metric.
-It also records SHA-256 digests of the sampled matrices in row order as
+The training summary records SHA-256 digests of the sampled matrices in row order as
 little-endian float64, so repeated runs can verify their inputs.
+Training and scoring summaries report missing or invalid readings per input metric.
 
 `score` defaults to measurements at or after the model's calibration cutoff.
 `--eval-label` reports precision, recall and F1 both across the full target
@@ -409,6 +409,23 @@ columns contain the standardized reading minus its reconstruction.
 Use `--negative-label normal` with `--eval-label` to evaluate confirmed
 negatives. The report counts rows carrying neither label or both labels
 outside the confusion metrics.
+
+`--min-samples N` groups at least N consecutive anomalous measurements per
+boot in acquisition order. Normal or unscored measurements and backward clock
+steps end an episode. `--max-gap-ms` also splits episodes after a longer gap.
+An evaluated episode must contain at least one measurement with a known class.
+Episode recall counts annotated windows that contain at least one target
+measurement, and matching uses the samples that make up each episode.
+
+`--event-margin-ms` includes hardware and kernel events near each episode.
+`--export-labels FILE` produces boot-scoped candidate annotations for
+`aad label import`. Exporting candidates enables grouping with a default of
+three measurements per episode. `--label-name` sets the annotation label.
+`compare` scores multiple models on one database snapshot. It uses the most
+recent calibration cutoff as the default start and reports whether the models
+used the same input sensors and sampled data. To compare episode metrics, pass
+the same grouping options to `compare`.
+
 See the [README command examples](../README.md#neural-anomaly-detection).
 
 ### Backing up during collection

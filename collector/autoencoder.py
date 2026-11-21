@@ -102,6 +102,19 @@ def _root_mean_square(residuals):
         return peaks[:, 0] * np.sqrt(mean_square)
 
 
+def _calibration_threshold(network: Autoencoder, values, quantile: float) -> tuple[float, int, float]:
+    np = _numpy()
+    scores = np.sort(_root_mean_square(network.residuals(values)))
+    threshold = float(scores[math.ceil(quantile * len(scores)) - 1])
+    alerts = int(np.count_nonzero(scores > threshold))
+    median = _quantile(scores.tolist(), 0.5)
+    return threshold, alerts, median
+
+
+def _sample_sha256(values) -> str:
+    return sha256(values.astype("<f8", copy=False).tobytes()).hexdigest()
+
+
 def train_detector(
     db: str | pathlib.Path,
     *,
@@ -165,9 +178,7 @@ def train_detector(
         decoder_width=decoder_width, metric_names=selected,
     )
     training_scores = _root_mean_square(network.residuals(train_values))
-    calibration_scores = np.sort(_root_mean_square(network.residuals(calibration_values)))
-    threshold = float(calibration_scores[math.ceil(quantile * len(calibration_scores)) - 1])
-    calibration_alerts = int(np.count_nonzero(calibration_scores > threshold))
+    threshold, calibration_alerts, median_calibration = _calibration_threshold(network, calibration_values, quantile)
     return NeuralDetector(tuple(selected), network, threshold, calibration_until), {
         "label": normal_label,
         "excluded_labels": list(excluded_labels),
@@ -176,7 +187,7 @@ def train_detector(
         "train_until": train_until,
         "calibration_until": calibration_until,
         "calibration_alerts": calibration_alerts,
-        "calibration_alert_rate": calibration_alerts / len(calibration_scores),
+        "calibration_alert_rate": calibration_alerts / len(calibration_values),
         "training": training_stats,
         "calibration": calibration_stats,
         "missing_by_metric": {
@@ -185,11 +196,11 @@ def train_detector(
         },
         "median_rmse": {
             "training": _quantile(sorted(training_scores.tolist()), 0.5),
-            "calibration": _quantile(calibration_scores.tolist(), 0.5),
+            "calibration": median_calibration,
         },
         "sample_sha256": {
-            "training": sha256(train_values.astype("<f8", copy=False).tobytes()).hexdigest(),
-            "calibration": sha256(calibration_values.astype("<f8", copy=False).tobytes()).hexdigest(),
+            "training": _sample_sha256(train_values),
+            "calibration": _sample_sha256(calibration_values),
         },
         "hidden_size": hidden_size,
         "activation": activation,

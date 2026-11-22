@@ -167,8 +167,9 @@ def prune_boot(
     }
 
 
-def main(argv: Sequence[str] | None = None) -> None:
+def main(argv: Sequence[str] | None = None, *, prog: str | None = None) -> None:
     parser = argparse.ArgumentParser(
+        prog=prog,
         description="Purge contrôlée d'une base AAD (simulation dry-run par défaut)"
     )
     parser.add_argument("--db", default="data/metrics.db", help="base SQLite existante")

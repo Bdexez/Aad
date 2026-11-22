@@ -117,8 +117,8 @@ def format_summary_markdown(result: dict) -> str:
     return "\n".join(lines)
 
 
-def main(argv: Sequence[str] | None = None) -> None:
-    parser = argparse.ArgumentParser(description="Synthèse de santé globale d'une base AAD")
+def main(argv: Sequence[str] | None = None, *, prog: str | None = None) -> None:
+    parser = argparse.ArgumentParser(prog=prog, description="Synthèse de santé globale d'une base AAD")
     parser.add_argument("--db", default="data/metrics.db", help="base SQLite existante")
     parser.add_argument("--boot", dest="boot_id", help="limiter à un boot_id")
     parser.add_argument("--latest-boot", action="store_true", help="limiter au boot le plus récent")

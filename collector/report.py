@@ -111,8 +111,8 @@ def dataset_report(
         }
 
 
-def main(argv: Sequence[str] | None = None) -> None:
-    parser = argparse.ArgumentParser(description="État et complétude du dataset AAD")
+def main(argv: Sequence[str] | None = None, *, prog: str | None = None) -> None:
+    parser = argparse.ArgumentParser(prog=prog, description="État et complétude du dataset AAD")
     parser.add_argument("--db", default="data/metrics.db", help="base SQLite existante")
     parser.add_argument("--json", action="store_true", help="rapport JSON pour les scripts")
     parser.add_argument("--boot", dest="boot_id", help="limiter les mesures à un boot_id")

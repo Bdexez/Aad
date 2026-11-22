@@ -630,8 +630,8 @@ def compare_models(
     }
 
 
-def main(argv: Sequence[str] | None = None) -> None:
-    parser = argparse.ArgumentParser(description="Modèle neuronal de reconstruction des mesures AAD")
+def main(argv: Sequence[str] | None = None, *, prog: str | None = None) -> None:
+    parser = argparse.ArgumentParser(prog=prog, description="Modèle neuronal de reconstruction des mesures AAD")
     commands = parser.add_subparsers(dest="command", required=True)
     train = commands.add_parser("train", help="entraîner et calibrer sur des fenêtres normales distinctes")
     calibrate = commands.add_parser("calibrate", help="recalibrer le seuil d'un modèle enregistré")

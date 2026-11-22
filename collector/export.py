@@ -317,8 +317,8 @@ def _output(destination: str | pathlib.Path):
         raise
 
 
-def main(argv: Sequence[str] | None = None) -> None:
-    parser = argparse.ArgumentParser(description="Exporter les mesures, labels ou événements")
+def main(argv: Sequence[str] | None = None, *, prog: str | None = None) -> None:
+    parser = argparse.ArgumentParser(prog=prog, description="Exporter les mesures, labels ou événements")
     parser.add_argument("--db", default="data/metrics.db", help="base SQLite existante, ouverte en lecture seule")
     parser.add_argument("--output", default="-", help="nouveau fichier de sortie, ou - pour stdout (défaut)")
     parser.add_argument("--format", choices=("csv", "jsonl"), default="csv", help="format de sortie (défaut : csv)")

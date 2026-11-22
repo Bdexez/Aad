@@ -152,8 +152,9 @@ def merge_databases(
     }
 
 
-def main(argv: Sequence[str] | None = None) -> None:
+def main(argv: Sequence[str] | None = None, *, prog: str | None = None) -> None:
     parser = argparse.ArgumentParser(
+        prog=prog,
         description="Fusionner plusieurs bases SQLite AAD dans une nouvelle base"
     )
     parser.add_argument("sources", nargs="+", type=pathlib.Path, help="bases SQLite sources (>= 2)")

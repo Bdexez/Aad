@@ -256,8 +256,8 @@ def write_html_report(
     return dest
 
 
-def main(argv: Sequence[str] | None = None) -> None:
-    parser = argparse.ArgumentParser(description="Générer un rapport HTML autonome du dataset AAD")
+def main(argv: Sequence[str] | None = None, *, prog: str | None = None) -> None:
+    parser = argparse.ArgumentParser(prog=prog, description="Générer un rapport HTML autonome du dataset AAD")
     parser.add_argument("--db", default="data/metrics.db", help="base SQLite existante")
     parser.add_argument("--output", required=True, type=pathlib.Path, help="nouveau fichier HTML de sortie")
     parser.add_argument("--boot", dest="boot_id", help="limiter à un boot_id")

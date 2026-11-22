@@ -49,8 +49,8 @@ def human(ts_ms: int | None) -> str:
         return f"{ts_ms} ms"
 
 
-def main(argv: Sequence[str] | None = None) -> None:
-    ap = argparse.ArgumentParser(description="Annotation des expériences (table labels)")
+def main(argv: Sequence[str] | None = None, *, prog: str | None = None) -> None:
+    ap = argparse.ArgumentParser(prog=prog, description="Annotation des expériences (table labels)")
     ap.add_argument("--db", default="data/metrics.db")
     ap.add_argument("--schema", type=pathlib.Path, default=SCHEMA)
     sub = ap.add_subparsers(dest="command", required=True)

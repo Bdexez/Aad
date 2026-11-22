@@ -84,7 +84,14 @@ class UnifiedCliEntryPointTest(unittest.TestCase):
                 with self.assertRaises(SystemExit) as exc:
                     cli_entry.main([cmd, "--help"])
                 self.assertEqual(exc.exception.code, 0)
-                self.assertIn("usage:", out.getvalue())
+                self.assertIn(f"usage: python -m collector {cmd}", out.getvalue())
+
+    def test_installed_entrypoint_help_identifies_nested_commands(self):
+        with patch.object(cli_entry.sys, "argv", ["/usr/local/bin/aad", "autoencoder", "calibrate", "--help"]):
+            with redirect_stdout(io.StringIO()) as out, self.assertRaises(SystemExit) as exc:
+                cli_entry.main()
+        self.assertEqual(exc.exception.code, 0)
+        self.assertIn("usage: aad autoencoder calibrate", out.getvalue())
 
 
 if __name__ == "__main__":

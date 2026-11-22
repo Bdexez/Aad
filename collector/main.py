@@ -525,8 +525,8 @@ def run_scan(top: int = 6, *, as_json: bool = False) -> None:
           + ("Rien de bloquant." if not result["criticals"] else "À examiner avant de collecter."))
 
 
-def main(argv: Sequence[str] | None = None) -> None:
-    ap = argparse.ArgumentParser(description="AAD — collecte de télémétrie matérielle")
+def main(argv: Sequence[str] | None = None, *, prog: str | None = None) -> None:
+    ap = argparse.ArgumentParser(prog=prog, description="AAD — collecte de télémétrie matérielle")
     ap.add_argument("--db", default="data/metrics.db")
     ap.add_argument("--period", type=float, default=1.0, help="secondes entre deux samples")
     ap.add_argument("--duration", type=float, help="arrêt automatique après N secondes")

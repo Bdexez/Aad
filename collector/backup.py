@@ -127,8 +127,8 @@ def backup_database(
     return destination
 
 
-def main(argv: Sequence[str] | None = None) -> None:
-    parser = argparse.ArgumentParser(description="Sauvegarder ou vérifier une base AAD")
+def main(argv: Sequence[str] | None = None, *, prog: str | None = None) -> None:
+    parser = argparse.ArgumentParser(prog=prog, description="Sauvegarder ou vérifier une base AAD")
     parser.add_argument("--db", default="data/metrics.db", help="base SQLite existante")
     parser.add_argument("--output", type=pathlib.Path, help="nouveau fichier de sauvegarde")
     parser.add_argument("--verify", action="store_true", help="vérifier l'intégrité d'une base en lecture seule")

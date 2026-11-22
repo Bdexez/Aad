@@ -183,6 +183,26 @@ class ProcTest(unittest.TestCase):
         self.assertIsNone(out["swap_used_mb"])
         self.assertEqual(out["load1"], 0.51)
 
+    def test_bad_memory_counters_leave_cpu_and_other_metrics_available(self):
+        reader = ProcReader(root=self.root)
+        self.assertTrue(reader.setup())
+        reader.read()
+        self.write_stat(idle=1075, busy=25)
+        write(self.root / "meminfo", "MemTotal: 1024 kB\nMemAvailable: 2048 kB\n"
+                                     "SwapTotal: ² kB\nSwapFree: 0 kB\n")
+        out = reader.read()
+        self.assertEqual(out["cpu_util"], 0.25)
+        self.assertEqual(out["cpu_freq_avg"], 3500.0)
+        self.assertIsNone(out["mem_used_mb"])
+        self.assertIsNone(out["swap_used_mb"])
+        write(self.root / "meminfo", "MemTotal: 2048 kB\nMemAvailable: 1024 kB\n"
+                                     f"SwapTotal: {'9' * 5000} kB\nSwapFree: 0 kB\n")
+        write(self.root / "loadavg", "-1.0 0.0 0.0 1/100 10\n")
+        out = reader.read()
+        self.assertEqual(out["mem_used_mb"], 1.0)
+        self.assertIsNone(out["swap_used_mb"])
+        self.assertIsNone(out["load1"])
+
 
 class ContextTest(unittest.TestCase):
     def setUp(self):

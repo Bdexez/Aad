@@ -72,11 +72,11 @@ class RaplTest(unittest.TestCase):
         self.assertEqual(reader.read(), {"rapl_pkg_watts": None})
 
     def test_derives_power(self):
-        self.zone("intel-rapl:0", "package-0", 0)
+        self.zone("intel-rapl:0", "package-0", 0, maximum=262_000_000)
         reader = self.reader([0.0, 1.0])
         reader.setup()
         reader.read()
-        self.set_energy("intel-rapl:0", 65_000_000 // 1000 * 1000)  # 65 mJ en 1 s
+        self.set_energy("intel-rapl:0", 65_000_000)  # 65 J en 1 s
         self.assertAlmostEqual(reader.read()["rapl_pkg_watts"], 65.0, places=3)
 
     def test_wrap_does_not_produce_negative_power(self):
@@ -108,3 +108,21 @@ class RaplTest(unittest.TestCase):
         # Le point précédent a été oublié : pas de dérivée sur un trou.
         write(self.root / "intel-rapl:0" / "energy_uj", "500000\n")
         self.assertEqual(reader.read(), {"rapl_pkg_watts": None})
+
+    def test_out_of_range_energy_breaks_the_power_derivative(self):
+        zone = "intel-rapl:0"
+        self.zone(zone, "package-0", 200_000)
+        reader = self.reader(range(6))
+        self.assertTrue(reader.setup())
+        self.assertIsNone(reader.read()["rapl_pkg_watts"])
+        for energy in (-1, 1_000_001, 100_000):
+            self.set_energy(zone, energy)
+            self.assertIsNone(reader.read()["rapl_pkg_watts"])
+        self.set_energy(zone, 200_000)
+        self.assertAlmostEqual(reader.read()["rapl_pkg_watts"], 0.1)
+
+    def test_invalid_counter_bounds_disable_a_zone(self):
+        for energy, maximum in [(0, -1), (-1, 1_000_000), (1_000_001, 1_000_000)]:
+            with self.subTest(energy=energy, maximum=maximum):
+                self.zone("intel-rapl:0", "package-0", energy, maximum)
+                self.assertFalse(RaplReader(root=self.root).setup())

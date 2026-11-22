@@ -85,11 +85,15 @@ class RaplReader(Reader):
             energy = zone / "energy_uj"
             # Une seule lecture de test : elle échoue en PermissionError si on
             # n'est pas root, ce qui est le cas nominal hors systemd.
-            if registry.read_int(energy) is None:
+            initial = registry.read_int(energy)
+            if initial is None:
                 continue
             maximum = registry.read_int(zone / "max_energy_range_uj")
-            if not maximum:
-                log.warning("%s sans max_energy_range_uj, zone ignorée", zone)
+            if maximum is None or not 0 < maximum < 1 << 64:
+                log.warning("%s avec max_energy_range_uj invalide, zone ignorée", zone)
+                continue
+            if not 0 <= initial <= maximum:
+                log.warning("%s avec energy_uj hors plage, zone ignorée", zone)
                 continue
             field = registry.unique_metric_name(
                 self._field_name(match, registry.read_text(zone / "name"), multi), zones
@@ -112,7 +116,7 @@ class RaplReader(Reader):
         for field, path in self._zones.items():
             energy = registry.read_int(path)
             now = time.monotonic()
-            if energy is None:
+            if energy is None or not 0 <= energy <= self._max[field]:
                 out[field] = None
                 self._prev.pop(field, None)
                 continue

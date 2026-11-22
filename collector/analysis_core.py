@@ -52,7 +52,12 @@ def _quantile(sorted_values: Sequence[int | float], q: float) -> float | None:
     hi = math.ceil(pos)
     if lo == hi:
         return float(sorted_values[lo])
-    return sorted_values[lo] + (sorted_values[hi] - sorted_values[lo]) * (pos - lo)
+    lower, upper = sorted_values[lo], sorted_values[hi]
+    fraction = pos - lo
+    span = upper - lower
+    if lower < 0 < upper and math.isinf(span):
+        return lower * (1 - fraction) + upper * fraction
+    return lower + span * fraction
 
 
 def _numeric_metrics(conn: sqlite3.Connection) -> tuple[list[tuple[str, str]], str]:

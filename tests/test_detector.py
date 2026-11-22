@@ -100,6 +100,22 @@ class BaselineDetectorTest(unittest.TestCase):
         event, = episode["events"]
         self.assertEqual((event["ts"], event["kind"]), (limit, "thermal_trip"))
 
+    def test_baseline_and_z_scores_support_extreme_finite_sensor_values(self):
+        self.storage.insert_samples([
+            {"ts": 1, "boot_id": "a", "temp_c": 1e308, "fan_rpm": 0.0, "stuck": -9.1e307},
+            {"ts": 2, "boot_id": "a", "temp_c": 1.5e308, "fan_rpm": 0.0, "stuck": 9.1e307},
+            {"ts": 3, "boot_id": "a", "temp_c": 1.5e308, "fan_rpm": 1e-200},
+            {"ts": 4, "boot_id": "a", "temp_c": -1e308, "fan_rpm": 1e-200, "stuck": 0.0},
+        ])
+        self.storage.end_label(4, self.storage.start_label(1, "normal"))
+        result = detect_anomalies(self.db, baseline_label="normal", since=4, min_samples=1, threshold=4)
+        self.assertEqual(result["baseline"]["features_used"], 3)
+        episode, = result["episodes"]
+        contributor = episode["top_contributors"][0]
+        self.assertEqual(contributor["column"], "temp_c")
+        self.assertLess(contributor["peak_z"], -8)
+        self.assertTrue(math.isfinite(contributor["peak_z"]))
+
     def test_episode_recall_counts_only_annotations_with_target_samples(self):
         self.seed_experiment()
         self.storage.insert_samples([

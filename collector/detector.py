@@ -19,6 +19,7 @@ import json
 import math
 import pathlib
 import sqlite3
+import statistics
 
 from .analysis_core import (
     _MAD_SCALE, _attach_episode_events, _episode_metrics, _f1_metrics, _finite_condition, _is_finite_number,
@@ -142,16 +143,21 @@ def _robust_center_scale(values: list[float]) -> tuple[float, float, str] | None
     if n < 2:
         return None
     ordered = sorted(values)
+    if ordered[0] == ordered[-1]:
+        return None
     median = _quantile(ordered, 0.50)
     abs_devs = sorted(abs(v - median) for v in ordered)
     mad = _quantile(abs_devs, 0.50)
     if mad is not None and mad > 0.0:
-        return median, mad / _MAD_SCALE, "mad"
-    mean = sum(ordered) / n
-    var = sum((v - mean) ** 2 for v in ordered) / (n - 1)
-    std = math.sqrt(max(0.0, var))
+        scale = mad / _MAD_SCALE
+        if math.isfinite(scale):
+            return median, scale, "mad"
+    try:
+        std = statistics.stdev(ordered)
+    except OverflowError:
+        return None
     if std > 0.0:
-        return mean, std, "std"
+        return float(statistics.mean(ordered)), std, "std"
     return None
 
 
@@ -209,7 +215,7 @@ def _fit_baseline(
             slope = sum((x - mx) * (y - my) for x, y in pairs) / sxx
             intercept = my - slope * mx
             residuals = [y - (intercept + slope * x) for x, y in pairs]
-            stats = _robust_center_scale(residuals)
+            stats = _robust_center_scale(residuals) if all(map(math.isfinite, residuals)) else None
             if stats is None:
                 skipped.append(col)
             else:
@@ -278,7 +284,11 @@ def _score_sample(
             if not _is_finite_number(control_value):
                 continue
             expected += fb.intercept + fb.slope * control_value
-        z = (value - expected) / fb.scale
+        delta = value - expected
+        if math.isinf(delta) and math.isfinite(expected):
+            z = value / fb.scale - expected / fb.scale
+        else:
+            z = delta / fb.scale
         if not math.isfinite(z):
             continue
         if signed_residuals is not None:

@@ -103,8 +103,8 @@ class AnalyzeDatasetTest(unittest.TestCase):
         self.assertEqual(stats["span"]["mean"], 0.0)
         self.assertIsNone(stats["span"]["std"])
 
-    def test_numeric_stats_support_wide_per_core_telemetry_schemas(self):
-        cores = [f"cpu{index}_util" for index in range(512)]
+    def test_numeric_stats_and_clipping_support_wide_per_core_telemetry_schemas(self):
+        cores = [f"cpu{index}_util" for index in range(700)]
         self.storage.ensure_columns(cores)
         self.storage.insert_samples([
             {"ts": ts, "boot_id": "a", **dict.fromkeys(cores, value)}
@@ -115,6 +115,9 @@ class AnalyzeDatasetTest(unittest.TestCase):
         observed_cores = [metric for metric in metrics if metric["column"] in core_names]
         self.assertEqual([metric["column"] for metric in observed_cores], cores)
         self.assertTrue(all(metric["mean"] == 0.5 for metric in observed_cores))
+        clipping = detect_clipping(self.db, min_pct=50)["clipped_metrics"]
+        self.assertEqual([metric["column"] for metric in clipping], sorted(cores))
+        self.assertTrue(all(metric["at_max_count"] == 1 for metric in clipping))
 
     def test_correlation_modes_use_pairs_of_finite_numeric_measurements(self):
         self.storage.ensure_columns(["power_w"])

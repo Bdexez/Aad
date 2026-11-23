@@ -21,6 +21,7 @@ from .analysis_core import (
     _MAD_SCALE,
     _META_COLUMNS,
     _OnlineCovariance,
+    _STATS_BATCH_SIZE,
     _compute_numeric_stats,
     _finite_condition,
     _finite_sql,
@@ -1373,9 +1374,10 @@ def detect_clipping(
             selected = numeric_names
 
         clipped: list[dict] = []
-        if selected:
+        for start in range(0, len(selected), _STATS_BATCH_SIZE):
+            batch = selected[start:start + _STATS_BATCH_SIZE]
             p1_exprs = []
-            for col in selected:
+            for col in batch:
                 qc = _finite_sql(quote_identifier(col))
                 p1_exprs.append(f"COUNT({qc}), MIN({qc}), MAX({qc})")
             p1_row = conn.execute(
@@ -1385,7 +1387,7 @@ def detect_clipping(
             non_const: list[tuple[str, int, float, float]] = []
             p2_exprs = []
             p2_params: list[float] = []
-            for idx, col in enumerate(selected):
+            for idx, col in enumerate(batch):
                 n, lo, hi = p1_row[idx * 3 : (idx + 1) * 3]
                 if n >= 2 and lo is not None and hi is not None and lo < hi:
                     qc = quote_identifier(col)
@@ -1416,7 +1418,7 @@ def detect_clipping(
                             "at_max_count": at_max,
                             "at_max_pct": pct_max,
                         })
-                clipped.sort(key=lambda item: (-max(item["at_min_pct"], item["at_max_pct"]), item["column"]))
+        clipped.sort(key=lambda item: (-max(item["at_min_pct"], item["at_max_pct"]), item["column"]))
 
     return {
         "boot_id": boot_id,

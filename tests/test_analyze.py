@@ -335,6 +335,21 @@ class AnalyzeDatasetTest(unittest.TestCase):
             analyze_module.main(["--db", str(self.db), "--outliers", "--columns", "temp_c"])
         self.assertIn("outliers=1/10", out.getvalue())
 
+    def test_outlier_report_uses_null_for_an_unrepresentable_interquartile_range(self):
+        readings = [(-1.7e308, -1.7e308), (-1.7e308, 1.3e308), (1.7e308, 1.4e308),
+                    (1.7e308, 1.5e308), (1.7e308, 1.6e308)]
+        self.storage.insert_samples([
+            {"ts": ts, "boot_id": "a", "temp_c": value, "stuck": clustered}
+            for ts, (value, clustered) in enumerate(readings)
+        ])
+        with redirect_stdout(io.StringIO()) as out:
+            analyze_module.main(["--db", str(self.db), "--outliers", "--json"])
+        result = json.loads(out.getvalue(), parse_constant=lambda value: self.fail(f"invalid JSON number {value}"))
+        stats = {row["column"]: row for row in result["metrics"]}
+        self.assertIsNone(stats["temp_c"]["iqr"])
+        self.assertEqual(stats["stuck"]["outlier_count"], 1)
+        self.assertEqual(stats["stuck"]["min_outlier"], -1.7e308)
+
     def test_label_audit_limits_windows_and_overlap_bounds_to_the_requested_period(self):
         old = self.storage.start_label(50, "old")
         self.storage.end_label(100, old)

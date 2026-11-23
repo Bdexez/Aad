@@ -472,10 +472,15 @@ def detect_outliers(
             median = _quantile(values, 0.50)
             p75 = _quantile(values, 0.75)
             iqr = p75 - p25
-            abs_devs = sorted(abs(v - median) for v in values)
-            mad = _quantile(abs_devs, 0.50)
-            if mad is not None and mad > 0.0:
-                outliers = [v for v in values if _MAD_SCALE * abs(v - median) / mad > z_threshold]
+            scale = 1.0
+            if not math.isfinite(max(median - values[0], values[-1] - median)):
+                scale = float(max(abs(values[0]), abs(values[-1])))
+            center = median / scale
+            abs_devs = sorted(abs(v / scale - center) for v in values)
+            scaled_mad = _quantile(abs_devs, 0.50)
+            mad = scaled_mad * scale
+            if scaled_mad > 0.0:
+                outliers = [v for v in values if _MAD_SCALE * abs(v / scale - center) / scaled_mad > z_threshold]
             else:
                 outliers = []
             results.append({
@@ -484,8 +489,8 @@ def detect_outliers(
                 "p25": p25,
                 "median": median,
                 "p75": p75,
-                "iqr": iqr,
-                "mad": mad,
+                "iqr": iqr if math.isfinite(iqr) else None,
+                "mad": mad if math.isfinite(mad) else None,
                 "outlier_count": len(outliers),
                 "outlier_pct": _percentage(len(outliers), present),
                 "min_outlier": outliers[0] if outliers else None,

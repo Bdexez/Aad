@@ -19,6 +19,8 @@ from .storage import column_affinity, quote_identifier
 _META_COLUMNS = frozenset({"sample_id", "ts", "boot_id"})
 #: Facteur de cohérence normale pour le z-score modifié d'Iglewicz & Hoaglin.
 _MAD_SCALE = 0.6744897501960817
+# Chaque métrique occupe quatre colonnes du premier SELECT et deux paramètres du second.
+_STATS_BATCH_SIZE = 128
 
 
 def _is_finite_number(value: object) -> TypeGuard[int | float]:
@@ -126,9 +128,21 @@ def _compute_numeric_stats(
     where: str,
     params: Sequence[str | int],
 ) -> list[dict]:
-    """Statistiques descriptives en deux passes SQLite (O(1) mémoire Python)."""
-    if not metrics:
-        return []
+    """Agrège les métriques par lot, avec une mémoire indépendante du nombre de mesures."""
+    result = []
+    for start in range(0, len(metrics), _STATS_BATCH_SIZE):
+        batch = metrics[start:start + _STATS_BATCH_SIZE]
+        result.extend(_compute_numeric_stats_batch(conn, batch, total_samples, where, params))
+    return result
+
+
+def _compute_numeric_stats_batch(
+    conn: sqlite3.Connection,
+    metrics: list[tuple[str, str]],
+    total_samples: int,
+    where: str,
+    params: Sequence[str | int],
+) -> list[dict]:
     def aggregates(expressions: Sequence[str]) -> tuple:
         parts = [f"COUNT({expr}), MIN({expr}), MAX({expr}), AVG({expr})" for expr in expressions]
         return conn.execute("SELECT " + ", ".join(parts) + " FROM samples AS s" + where, params).fetchone()

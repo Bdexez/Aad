@@ -86,6 +86,23 @@ class AnalyzeDatasetTest(unittest.TestCase):
         self.assertEqual((outliers["present"], outliers["median"]), (2, 45.0))
         self.assertEqual((clipping["present"], clipping["min"], clipping["max"]), (2, 40.0, 50.0))
 
+    def test_numeric_stats_keep_representable_moments_at_extreme_scales(self):
+        self.storage.ensure_columns(["span"])
+        self.storage.insert_samples([
+            {"ts": 1, "boot_id": "a", "temp_c": 1e308, "stuck": 1e-200, "span": -1.7e308},
+            {"ts": 2, "boot_id": "a", "temp_c": 1.1e308, "stuck": 2e-200, "span": 1.7e308},
+            {"ts": 3, "boot_id": "a", "temp_c": 1.2e308, "stuck": 3e-200},
+            {"ts": 4, "boot_id": "a", "temp_c": float("inf"), "stuck": "invalid"},
+        ])
+        stats = {row["column"]: row for row in analyze_dataset(self.db)["metrics"]}
+        self.assertAlmostEqual(stats["temp_c"]["mean"] / 1e308, 1.1)
+        self.assertAlmostEqual(stats["temp_c"]["std"] / 1e307, 1.0)
+        self.assertEqual(stats["temp_c"]["invalid"], 1)
+        self.assertAlmostEqual(stats["stuck"]["mean"] / 1e-200, 2.0)
+        self.assertAlmostEqual(stats["stuck"]["std"] / 1e-200, 1.0)
+        self.assertEqual(stats["span"]["mean"], 0.0)
+        self.assertIsNone(stats["span"]["std"])
+
     def test_correlation_modes_use_pairs_of_finite_numeric_measurements(self):
         self.storage.ensure_columns(["power_w"])
         self.storage.insert_samples([

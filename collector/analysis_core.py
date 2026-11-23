@@ -97,6 +97,28 @@ def _select_columns(
     return selected
 
 
+def _scaled_numeric_stats(
+    conn: sqlite3.Connection,
+    expression: str,
+    where: str,
+    params: Sequence[str | int],
+    present: int,
+    magnitude: float,
+) -> tuple[float, float | None]:
+    """Recalcule à une échelle bornée quand les agrégats bruts dépassent la précision flottante."""
+    scaled = f"({expression} / ?)"
+    source = " FROM samples AS s" + where
+    (mean,) = conn.execute(f"SELECT AVG({scaled})" + source, [magnitude, *params]).fetchone()
+    delta = f"({scaled} - ?)"
+    (sum_sq,) = conn.execute(
+        f"SELECT SUM({delta} * {delta})" + source,
+        [magnitude, mean, magnitude, mean, *params],
+    ).fetchone()
+    mean = magnitude * max(-1.0, min(1.0, mean))
+    std = magnitude * math.sqrt(sum_sq / (present - 1))
+    return mean, std if math.isfinite(std) else None
+
+
 def _compute_numeric_stats(
     conn: sqlite3.Connection,
     metrics: list[tuple[str, str]],
@@ -144,12 +166,18 @@ def _compute_numeric_stats(
             [*var_params, *params],
         ).fetchone()
         for idx, sum_sq in zip(var_indices, sq_row):
-            present = pass1[idx][2]
-            if _is_finite_number(sum_sq) and present > 1:
-                stds[idx] = math.sqrt(max(0.0, sum_sq) / (present - 1))
+            _, _, present, minimum, maximum, _ = pass1[idx]
+            if minimum == maximum:
+                stds[idx] = 0.0
+            elif _is_finite_number(sum_sq) and sum_sq >= sys.float_info.min:
+                stds[idx] = math.sqrt(sum_sq) / math.sqrt(present - 1)
 
     result = []
     for idx, (name, coltype, present, minimum, maximum, mean) in enumerate(pass1):
+        std = stds.get(idx)
+        if present > 1 and std is None:
+            magnitude = float(max(abs(minimum), abs(maximum)))
+            mean, std = _scaled_numeric_stats(conn, expressions[idx], where, params, present, magnitude)
         result.append({
             "column": name,
             "type": coltype,
@@ -160,7 +188,7 @@ def _compute_numeric_stats(
             "min": minimum,
             "max": maximum,
             "mean": mean,
-            "std": stds.get(idx),
+            "std": std,
             "is_constant": present > 0 and minimum == maximum,
         })
     return result

@@ -19,9 +19,8 @@ anomaly detector on it.**
 Targets: clogged heatsink, fan curve set too low, blocked airflow, unstable
 overclock.
 
-This repository contains the **collection stage**. Without clean, contextualised
-data, the model stage has nothing to learn from — so that is the one we take care
-of first.
+AAD collects and annotates hardware telemetry, checks dataset quality, and
+scores recordings with a statistical baseline or an optional neural autoencoder.
 
 <details>
 <summary><b>📑 Contents</b></summary>
@@ -425,6 +424,13 @@ three measurements per episode. `--label-name` sets the annotation label.
 recent calibration cutoff as the default start and reports whether the models
 used the same input sensors and sampled data. To compare episode metrics, pass
 the same grouping options to `compare`.
+
+`calibrate` takes a saved model and writes a new model with the same weights
+and an updated threshold. Its calibration window defaults to the previous
+cutoff through the new `--calibration-until` value, exclusive. Pass
+`--calibration-since` to choose another start at or beyond the end of training.
+The new artifact records the calibration window and label scope, the sampled
+data fingerprint, and the observed alert rate.
 
 See the [README command examples](../README.md#neural-anomaly-detection).
 

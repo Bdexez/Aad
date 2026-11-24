@@ -297,6 +297,62 @@ def compare_labels(
     }
 
 
+def _pearson_batch(
+    conn: sqlite3.Connection,
+    target: str,
+    columns: Sequence[str],
+    where: str,
+    params: Sequence[str | int],
+    min_pairs: int,
+) -> list[dict]:
+    pairs = []
+    p1_exprs = []
+    target_finite = _finite_condition(target)
+    for column in columns:
+        quoted = quote_identifier(column)
+        condition = f"{target_finite} AND {_finite_condition(quoted)}"
+        pairs.append((column, quoted, condition))
+        p1_exprs.append(
+            f"COUNT(CASE WHEN {condition} THEN 1 END),"
+            f" AVG(CASE WHEN {condition} THEN {target} END),"
+            f" AVG(CASE WHEN {condition} THEN {quoted} END)"
+        )
+    source = " FROM samples AS s" + where
+    p1_row = conn.execute("SELECT " + ", ".join(p1_exprs) + source, params).fetchone()
+
+    p2_exprs = []
+    p2_params: list[float] = []
+    p2_columns: list[str] = []
+    counts: dict[str, int] = {}
+    for index, (column, quoted, condition) in enumerate(pairs):
+        count, mean_x, mean_y = p1_row[index * 3 : (index + 1) * 3]
+        counts[column] = count
+        if count >= min_pairs and _is_finite_number(mean_x) and _is_finite_number(mean_y):
+            dx, dy = f"({target} - ?)", f"({quoted} - ?)"
+            p2_exprs.append(
+                f"SUM(CASE WHEN {condition} THEN {dx} * {dy} END),"
+                f" SUM(CASE WHEN {condition} THEN {dx} * {dx} END),"
+                f" SUM(CASE WHEN {condition} THEN {dy} * {dy} END)"
+            )
+            p2_params.extend((mean_x, mean_y, mean_x, mean_x, mean_y, mean_y))
+            p2_columns.append(column)
+
+    coefficients: dict[str, float | None] = {}
+    if p2_columns:
+        p2_row = conn.execute(
+            "SELECT " + ", ".join(p2_exprs) + source,
+            [*p2_params, *params],
+        ).fetchone()
+        for index, column in enumerate(p2_columns):
+            coefficients[column] = _pearson_from_sums(*p2_row[index * 3 : (index + 1) * 3])
+
+    result = []
+    for column in columns:
+        r = coefficients.get(column)
+        result.append({"column": column, "pairs": counts[column], "r": r, "r_squared": None if r is None else r * r})
+    return result
+
+
 def correlate_metric(
     db: str | pathlib.Path,
     target_column: str,
@@ -344,71 +400,17 @@ def correlate_metric(
                     "r": r,
                     "r_squared": None if r is None else r * r,
                 })
-            correlations.sort(
-                key=lambda item: (
-                    item["r"] is None,
-                    -(abs(item["r"]) if item["r"] is not None else 0.0),
-                    item["column"],
-                )
+        else:
+            for start in range(0, len(others), _STATS_BATCH_SIZE):
+                batch = others[start:start + _STATS_BATCH_SIZE]
+                correlations.extend(_pearson_batch(conn, qt, batch, where, params, min_pairs))
+        correlations.sort(
+            key=lambda item: (
+                item["r"] is None,
+                -(abs(item["r"]) if item["r"] is not None else 0.0),
+                item["column"],
             )
-        elif others:
-            p1_exprs = []
-            for col in others:
-                qc = quote_identifier(col)
-                cond = f"{_finite_condition(qt)} AND {_finite_condition(qc)}"
-                p1_exprs.append(
-                    f"COUNT(CASE WHEN {cond} THEN 1 END),"
-                    f" AVG(CASE WHEN {cond} THEN {qt} END),"
-                    f" AVG(CASE WHEN {cond} THEN {qc} END)"
-                )
-            p1_row = conn.execute(
-                "SELECT " + ", ".join(p1_exprs) + " FROM samples AS s" + where,
-                params,
-            ).fetchone()
-
-            p2_exprs = []
-            p2_params: list[float] = []
-            p2_cols: list[tuple[int, str, int]] = []
-            pairs_by_col: dict[str, int] = {}
-            for idx, col in enumerate(others):
-                pairs, mx, my = p1_row[idx * 3 : (idx + 1) * 3]
-                pairs_by_col[col] = pairs
-                if pairs >= min_pairs and _is_finite_number(mx) and _is_finite_number(my):
-                    qc = quote_identifier(col)
-                    cond = f"{_finite_condition(qt)} AND {_finite_condition(qc)}"
-                    p2_exprs.append(
-                        f"SUM(CASE WHEN {cond} THEN ({qt} - ?) * ({qc} - ?) END),"
-                        f" SUM(CASE WHEN {cond} THEN ({qt} - ?) * ({qt} - ?) END),"
-                        f" SUM(CASE WHEN {cond} THEN ({qc} - ?) * ({qc} - ?) END)"
-                    )
-                    p2_params.extend((mx, my, mx, mx, my, my))
-                    p2_cols.append((len(p2_cols), col, pairs))
-
-            r_by_col: dict[str, float | None] = {}
-            if p2_exprs:
-                p2_row = conn.execute(
-                    "SELECT " + ", ".join(p2_exprs) + " FROM samples AS s" + where,
-                    [*p2_params, *params],
-                ).fetchone()
-                for pos, col, _ in p2_cols:
-                    sxy, sxx, syy = p2_row[pos * 3 : (pos + 1) * 3]
-                    r_by_col[col] = _pearson_from_sums(sxy, sxx, syy)
-
-            for col in others:
-                r = r_by_col.get(col)
-                correlations.append({
-                    "column": col,
-                    "pairs": pairs_by_col[col],
-                    "r": r,
-                    "r_squared": None if r is None else r * r,
-                })
-            correlations.sort(
-                key=lambda item: (
-                    item["r"] is None,
-                    -(abs(item["r"]) if item["r"] is not None else 0.0),
-                    item["column"],
-                )
-            )
+        )
     return {
         "boot_id": boot_id,
         "window": {"since": since, "until": until},

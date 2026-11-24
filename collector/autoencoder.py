@@ -388,6 +388,7 @@ def score_detector(
         writer.writerow(header)
 
     total = complete = anomalous = unscored_positives = unscored_negatives = 0
+    min_rmse, max_rmse, mean_rmse = math.inf, 0.0, 0.0
     unlabelled = conflicting = 0
     numerical_errors = 0
     missing = [0] * len(detector.columns)
@@ -463,6 +464,9 @@ def score_detector(
                     prediction = int(score > detector.threshold)
                     complete += 1
                     anomalous += prediction
+                    min_rmse = min(min_rmse, score)
+                    max_rmse = max(max_rmse, score)
+                    mean_rmse += (score - mean_rmse) / complete
                     if classification is not None:
                         eval_scores.append((score, bool(classification)))
                         if classification:
@@ -529,6 +533,12 @@ def score_detector(
         "numerical_errors": numerical_errors,
         "missing_by_metric": dict(zip(detector.columns, missing)),
         "anomalous_samples": anomalous,
+        "alert_rate": anomalous / complete if complete else None,
+        "score_rmse": {
+            "min": min_rmse if complete else None,
+            "mean": mean_rmse if complete else None,
+            "max": max_rmse if complete else None,
+        },
     }
     if min_samples is not None:
         result.update(

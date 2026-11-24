@@ -36,6 +36,8 @@ class NeuralDetectorTest(unittest.TestCase):
         self.assertTrue(all(count == 0 for count in summary["missing_by_metric"].values()))
         only_overflow = score_detector(self.db, model, until=901)
         self.assertEqual((only_overflow["scored_samples"], only_overflow["numerical_errors"]), (0, 1))
+        self.assertIsNone(only_overflow["alert_rate"])
+        self.assertEqual(only_overflow["score_rmse"], {"min": None, "mean": None, "max": None})
 
     def test_scoring_groups_consecutive_anomalies_in_acquisition_order(self):
         model, training = self.train(activation="linear")
@@ -393,6 +395,10 @@ class NeuralDetectorTest(unittest.TestCase):
         with scores.open(newline="") as stream:
             records = list(csv.DictReader(stream))
         self.assertEqual([r["ts"] for r in records], ["900", "901", "902"])
+        rmse = [float(record["reconstruction_rmse"]) for record in records[:2]]
+        self.assertEqual(summary["alert_rate"], 0.5)
+        self.assertEqual((summary["score_rmse"]["min"], summary["score_rmse"]["max"]), (min(rmse), max(rmse)))
+        self.assertAlmostEqual(summary["score_rmse"]["mean"], sum(rmse) / len(rmse))
         self.assertEqual(records[1]["top_sensor"], "temp_c")
         residuals = [float(records[1][f"residual_{column}"]) for column in self.columns]
         self.assertGreater(residuals[0], 0)

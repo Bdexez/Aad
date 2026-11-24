@@ -403,6 +403,8 @@ Training and scoring summaries report missing or invalid readings per input metr
 and under `scored_only`. ROC-AUC and average precision use scored rows.
 The summary counts incomplete inputs, including how many carry the evaluation label.
 It also counts rows whose finite inputs produce a nonfinite reconstruction error.
+For scored rows it reports the alert rate and the minimum, mean and maximum
+reconstruction error.
 `--include-residuals` adds one column per sensor to `--export-scores`. These
 columns contain the standardized reading minus its reconstruction.
 Use `--negative-label normal` with `--eval-label` to evaluate confirmed

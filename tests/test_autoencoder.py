@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 from collector import autoencoder as autoencoder_module
 from collector.__main__ import main
-from collector.autoencoder import load_model, recalibrate_detector, save_model, score_detector, train_detector
+from collector.autoencoder import compare_models, load_model, recalibrate_detector, save_model, score_detector, train_detector
 from collector.main import SCHEMA
 from collector.storage import Storage
 
@@ -316,12 +316,28 @@ class NeuralDetectorTest(unittest.TestCase):
         self.assertEqual(result["target"]["since"], 910)
         self.assertEqual([run["samples"] for run in result["runs"]], [2, 2])
         self.assertTrue(result["same_columns"])
+        self.assertTrue(result["same_scored_rows"])
         self.assertEqual(result["matching_samples"], {"training": True, "calibration": True})
         self.assertEqual([run["calibration_until"] for run in result["runs"]], [900, 910])
         self.assertEqual([run["evaluation"]["episode_f1"] for run in result["runs"]], [1.0, 1.0])
         with redirect_stdout(io.StringIO()) as out:
             main(["autoencoder", "inspect", "--model", str(self.model)])
         self.assertEqual(json.loads(out.getvalue())["decoder_width"], 5)
+
+    def test_comparison_detects_different_scored_rows_even_when_counts_match(self):
+        first, first_training = self.train(activation="linear", columns=("temp_c", "fan_rpm"))
+        second, second_training = self.train(activation="linear", columns=("temp_c", "watts"))
+        alternative = self.model.with_name("alternative.json")
+        save_model(self.model, first, first_training)
+        save_model(alternative, second, second_training)
+        with Storage(self.db, SCHEMA) as storage:
+            storage.insert_samples([
+                self.sample(900, 0.0) | {"watts": None},
+                self.sample(901, 0.0) | {"fan_rpm": None},
+            ])
+        comparison = compare_models(self.db, [self.model, alternative], eval_label="fault")
+        self.assertEqual([run["scored_samples"] for run in comparison["runs"]], [1, 1])
+        self.assertFalse(comparison["same_scored_rows"])
 
     def test_cli_trains_and_persists_the_linear_reference(self):
         with Storage(self.db, SCHEMA) as storage:

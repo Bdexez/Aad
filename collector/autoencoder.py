@@ -392,6 +392,7 @@ def score_detector(
     unlabelled = conflicting = 0
     numerical_errors = 0
     missing = [0] * len(detector.columns)
+    scoring_mask = sha256()
     tp = fp = fn = tn = 0
     eval_scores: list[tuple[float, bool]] = []
     episodes: list[dict] = []
@@ -438,6 +439,7 @@ def score_detector(
         )
         while rows := cursor.fetchmany(512):
             complete_rows = [_is_complete(row[5:]) for row in rows]
+            batch_mask = bytearray()
             values = [row[5:] for row, valid in zip(rows, complete_rows) if valid]
             usable = iter(())
             scores = iter(())
@@ -483,6 +485,7 @@ def score_detector(
                     if classification is not None:
                         unscored_positives += classification
                         unscored_negatives += 1 - classification
+                batch_mask.append(prediction is not None)
                 if min_samples is not None:
                     if not prediction or starts_sample_segment(previous, boot, ts, max_gap_ms):
                         finish_episode()
@@ -509,6 +512,7 @@ def score_detector(
                         else:
                             record.extend(float(value) for value in sensor_residuals)
                     writer.writerow(record)
+            scoring_mask.update(batch_mask)
         if min_samples is not None:
             finish_episode()
             if event_margin_ms is not None:
@@ -530,6 +534,7 @@ def score_detector(
         "samples": total,
         "scored_samples": complete,
         "unscored_samples": unscored,
+        "scored_mask_sha256": scoring_mask.hexdigest(),
         "numerical_errors": numerical_errors,
         "missing_by_metric": dict(zip(detector.columns, missing)),
         "anomalous_samples": anomalous,
@@ -635,6 +640,7 @@ def compare_models(
         "eval_label": eval_label,
         "negative_label": negative_label,
         "same_columns": all(run["columns"] == runs[0]["columns"] for run in runs),
+        "same_scored_rows": len({run["scored_mask_sha256"] for run in runs}) == 1,
         "matching_samples": sample_matches,
         "runs": runs,
     }

@@ -424,8 +424,10 @@ measurement, and matching uses the samples that make up each episode.
 three measurements per episode. `--label-name` sets the annotation label.
 `compare` scores multiple models on one database snapshot. It uses the most
 recent calibration cutoff as the default start and reports whether the models
-used the same input sensors and sampled data. To compare episode metrics, pass
-the same grouping options to `compare`.
+used the same input sensors and sampled data. It also checks whether they
+scored the same rows within the target, using a fingerprint of the ordered
+scoring mask. To compare episode metrics, pass the same grouping options to
+`compare`.
 
 `calibrate` takes a saved model and writes a new model with the same weights
 and an updated threshold. Its calibration window defaults to the previous

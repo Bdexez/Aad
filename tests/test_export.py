@@ -219,6 +219,21 @@ class ExportTest(unittest.TestCase):
             "bucket_ts": 1000, "boot_id": "a", "sample_count": 2, "temperature": 45.0,
         })
 
+    def test_downsample_keeps_exact_integer_buckets_near_sqlite_timestamp_limits(self):
+        earliest = -(1 << 63)
+        latest = (1 << 63) - 1
+        timestamps = [earliest, earliest + 1, earliest + 2, -3, -1, 0, latest]
+        self.storage.insert_samples([{"ts": ts, "boot_id": "a", "temperature": 42.0} for ts in timestamps])
+        target = io.StringIO()
+        export_downsampled(self.db, target, bucket_ms=3, fmt="jsonl")
+        rows = [json.loads(line) for line in target.getvalue().splitlines()]
+        expect = {}
+        for ts in timestamps:
+            bucket = ts // 3 * 3
+            expect[bucket] = expect.get(bucket, 0) + 1
+        self.assertEqual([(row["bucket_ts"], row["sample_count"]) for row in rows], sorted(expect.items()))
+        self.assertTrue(all(type(row["bucket_ts"]) is int for row in rows))
+
     def test_downsample_averages_only_finite_numeric_measurements(self):
         self.storage.insert_samples([
             {"ts": 1100, "boot_id": "a", "temperature": 40.0},

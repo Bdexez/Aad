@@ -201,32 +201,29 @@ def export_downsampled(
         header = ["bucket_ts", "boot_id", "sample_count", *selected]
         aggs = ", ".join(f"AVG({_finite_sql('s.' + quote_identifier(col))})" for col in selected)
         select_aggs = f", {aggs}" if aggs else ""
-        # Division entière SQLite (tronque vers 0) ; ajustement pour ts négatifs.
-        bucket_expr = (
-            "CASE WHEN s.ts >= 0 THEN (s.ts / ?) * ?"
-            " ELSE ((s.ts - ? + 1) / ?) * ? END"
-        )
+        # L'indice est toujours représentable dans SQLite, même si sa borne basse ne l'est pas.
+        bucket_expr = "(s.ts / ?) - (s.ts < 0 AND s.ts % ? != 0)"
         sql = (
-            f"SELECT {bucket_expr} AS bucket_ts, s.boot_id, COUNT(*){select_aggs}"
+            f"SELECT {bucket_expr}, s.boot_id, COUNT(*){select_aggs}"
             f" FROM samples AS s{where}"
             " GROUP BY s.boot_id, 1"
-            " ORDER BY bucket_ts, s.boot_id"
+            " ORDER BY 1, s.boot_id"
         )
-        cursor = conn.execute(sql, [bucket_ms, bucket_ms, bucket_ms, bucket_ms, bucket_ms, *params])
+        cursor = conn.execute(sql, [bucket_ms, bucket_ms, *params])
         count = 0
-        if fmt == "csv":
-            writer = csv.writer(target, lineterminator="\n")
+        writer = csv.writer(target, lineterminator="\n") if fmt == "csv" else None
+        if writer is not None:
             writer.writerow(header)
-            for row in cursor:
+        for index, *values in cursor:
+            row = (index * bucket_ms, *values)
+            if writer is not None:
                 writer.writerow(row)
-                count += 1
-        else:
-            for row in cursor:
+            else:
                 target.write(
                     json.dumps(_json_row(header, row), ensure_ascii=False, allow_nan=False, separators=(",", ":"))
                     + "\n"
                 )
-                count += 1
+            count += 1
         return count
 
 

@@ -3,6 +3,7 @@ import csv
 from importlib.util import find_spec
 import io
 import json
+import os
 import pathlib
 import tempfile
 import unittest
@@ -287,6 +288,23 @@ class NeuralDetectorTest(unittest.TestCase):
                 "--decoder-width", "5",
             ])
         self.assertEqual(json.loads(out.getvalue())["decoder_width"], 5)
+
+    def test_explicit_dash_filename_is_distinct_from_stdout(self):
+        previous = pathlib.Path.cwd()
+        try:
+            os.chdir(self.db.parent)
+            with redirect_stdout(io.StringIO()) as out:
+                main([
+                    "autoencoder", "train", "--db", str(self.db), "--columns", *self.columns,
+                    "--train-until", "600", "--calibration-until", "900", "--output", "./-",
+                ])
+            self.assertEqual(json.loads(out.getvalue())["model"], "./-")
+            model = load_model(pathlib.Path("-"))
+            self.assertEqual(model.columns, self.columns)
+            with self.assertRaises(FileExistsError):
+                save_model(pathlib.Path("-"), model, {})
+        finally:
+            os.chdir(previous)
 
     def test_compare_uses_one_snapshot_and_starts_after_both_calibrations(self):
         linear, linear_metadata = self.train(activation="linear")

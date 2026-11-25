@@ -228,7 +228,7 @@ def save_model(path: str | pathlib.Path, detector: NeuralDetector, training: dic
         "training": training,
         "parameters": {name: getattr(detector.network, name).tolist() for name in fields},
     }
-    with _output(str(pathlib.Path(path))) as stream:
+    with _output(path) as stream:
         json.dump(payload, stream, ensure_ascii=False, allow_nan=False, indent=2)
         stream.write("\n")
 

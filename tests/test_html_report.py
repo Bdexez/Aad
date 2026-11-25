@@ -98,6 +98,14 @@ class HtmlReportTest(unittest.TestCase):
         self.assertIn("<td>2 / 4 (2 invalide(s))</td>", doc)
         self.assertIn("<polyline", doc)
 
+    def test_sparklines_keep_finite_coordinates_across_extreme_readings(self):
+        self.storage.insert_samples([
+            {"ts": ts, "boot_id": "a", "temp_c": value}
+            for ts, value in [(1, -1.7e308), (2, 0), (3, 1.7e308)]
+        ])
+        doc = render_html_report(self.db)
+        self.assertIn('points="2.0,26.0 80.0,14.0 158.0,2.0"', doc)
+
     def test_sparklines_bound_points_for_irregular_and_duplicate_timestamps(self):
         self.storage.insert_samples([
             {"ts": ts, "boot_id": "a", "temp_c": value}

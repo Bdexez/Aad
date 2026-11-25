@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 from collections.abc import Sequence
 import html
+import math
 import pathlib
 import sqlite3
 
@@ -28,6 +29,11 @@ def _sparkline_svg(values: list[float], width: int = 160, height: int = 28) -> s
         return '<svg width="160" height="28" aria-label="courbe indisponible"></svg>'
     lo, hi = min(values), max(values)
     span = hi - lo
+    if not math.isfinite(span):
+        scale = max(abs(lo), abs(hi))
+        values = [value / scale for value in values]
+        lo, hi = lo / scale, hi / scale
+        span = hi - lo
     pad = 2.0
     usable_w = width - 2 * pad
     usable_h = height - 2 * pad

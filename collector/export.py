@@ -32,7 +32,15 @@ def _read_json(path: str | pathlib.Path) -> object:
     def reject_constant(token: str) -> None:
         raise ValueError(f"constante JSON invalide: {token}")
 
-    return json.loads(pathlib.Path(path).read_text(encoding="utf-8"), parse_constant=reject_constant)
+    def finite_float(token: str) -> float:
+        value = float(token)
+        if not math.isfinite(value):
+            raise ValueError("nombre JSON hors de la plage flottante")
+        return value
+
+    return json.loads(
+        pathlib.Path(path).read_text(encoding="utf-8"), parse_constant=reject_constant, parse_float=finite_float,
+    )
 
 
 def _iter_samples(

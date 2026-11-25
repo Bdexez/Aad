@@ -189,6 +189,9 @@ class NeuralDetectorTest(unittest.TestCase):
         self.model.write_text(json.dumps({**data, "training": {"invalid": float("inf")}}))
         with self.assertRaisesRegex(ValueError, "constante JSON invalide"):
             load_model(self.model)
+        self.model.write_text(json.dumps({**data, "training": {"metric": "oversized"}}).replace('"oversized"', "1e309"))
+        with self.assertRaisesRegex(ValueError, "nombre JSON hors"):
+            load_model(self.model)
         data["parameters"]["scale"][0] = 0
         self.model.write_text(json.dumps(data))
         with self.assertRaisesRegex(ValueError, "paramètres invalides"):

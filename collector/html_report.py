@@ -141,8 +141,9 @@ def render_html_report(
         f"<td>{b['gaps']}</td><td>{b['duplicate_timestamps']}</td><td>{b['clock_regressions']}</td></tr>"
         for b in ana["cadence"]
     )
+    constant_badge = ' <span class="tag">constante</span>'
     metric_rows = "".join(
-        f"<tr><td><code>{esc(m['column'])}</code>{' <span class=\"tag\">constante</span>' if m['is_constant'] else ''}</td>"
+        f"<tr><td><code>{esc(m['column'])}</code>{constant_badge if m['is_constant'] else ''}</td>"
         f"<td>{m['present']} / {samples['count']}"
         f"{' ({} invalide(s))'.format(m['invalid']) if m['invalid'] else ''}</td>"
         f"<td>{_fmt(m['min'])}</td><td>{_fmt(m['mean'])}</td><td>{_fmt(m['std'])}</td><td>{_fmt(m['max'])}</td>"

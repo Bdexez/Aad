@@ -107,7 +107,8 @@ class ContextReader(Reader):
         sockets = []
         for root in roots:
             try:
-                for path in root.glob("hypr/*/.socket.sock"):
+                for session in (root / "hypr").glob("*"):
+                    path = session / ".socket.sock"
                     try:
                         sockets.append((path.stat().st_mtime, path))
                     except OSError:

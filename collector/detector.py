@@ -152,8 +152,11 @@ def _robust_center_scale(values: list[float]) -> tuple[float, float, str] | None
         scale = mad / _MAD_SCALE
         if math.isfinite(scale):
             return median, scale, "mad"
+    _, exponent = math.frexp(max(abs(ordered[0]), abs(ordered[-1])))
     try:
-        std = statistics.stdev(ordered)
+        # Python 3.10 calcule la variance flottante avant d'en prendre la racine.
+        bounded_std = statistics.stdev(math.ldexp(value, -exponent) for value in ordered)
+        std = math.ldexp(bounded_std, exponent)
     except OverflowError:
         return None
     if std > 0.0:

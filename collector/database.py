@@ -31,8 +31,8 @@ def validate_time_range(since: int | None, until: int | None) -> None:
         raise ValueError("--until doit être supérieur à --since")
 
 
-def exclusive_label_end(last_ts: int) -> int | None:
-    """Inclut la dernière mesure dans une annotation semi-ouverte."""
+def exclusive_timestamp_end(last_ts: int) -> int | None:
+    """Convertit un dernier horodatage inclusif en borne supérieure exclusive."""
     return last_ts + 1 if last_ts < _SQLITE_INT_MAX else None
 
 

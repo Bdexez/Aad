@@ -27,7 +27,7 @@ from .analysis_core import (
 )
 from .database import (
     SnapshotSource, _evaluation_labels, _excluded_labels, _label_exists_clause, _normalize_label, _scoped_where,
-    exclusive_label_end, has_label_boot_id, read_snapshot, resolve_boot_id, resolve_last_minutes,
+    exclusive_timestamp_end, has_label_boot_id, read_snapshot, resolve_boot_id, resolve_last_minutes,
     sample_filter_sql, starts_sample_segment, validate_time_range,
 )
 from .export import _output, _read_json, _validate_output_paths
@@ -660,7 +660,7 @@ def detect_anomalies(
         candidates = [
             {
                 "ts_start": ep["ts_start"],
-                "ts_end": exclusive_label_end(ep["ts_end"]),
+                "ts_end": exclusive_timestamp_end(ep["ts_end"]),
                 "label": clean_name,
                 "boot_id": ep["boot_id"],
                 "notes": (

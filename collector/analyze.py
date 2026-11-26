@@ -34,8 +34,8 @@ from .analysis_core import (
     _spearman_lists,
 )
 from .database import (
-    SnapshotSource, has_event_boot_id, has_label_boot_id, label_applies_sql, label_record, read_snapshot,
-    resolve_boot_id, resolve_last_minutes, sample_filter_sql, starts_sample_segment, validate_time_range,
+    SnapshotSource, exclusive_timestamp_end, has_event_boot_id, has_label_boot_id, label_applies_sql, label_record,
+    read_snapshot, resolve_boot_id, resolve_last_minutes, sample_filter_sql, starts_sample_segment, validate_time_range,
 )
 from .storage import column_affinity, quote_identifier
 
@@ -661,7 +661,7 @@ def analyze_drift(
         width = max(1, span // slices)
         first_until = min_ts + width
         last_since = max_ts + 1 - width
-        last_until = max_ts + 1
+        last_until = exclusive_timestamp_end(max_ts)
 
         f_where, f_params = sample_filter_sql(boot_id=boot_id, since=min_ts, until=first_until, alias="s")
         l_where, l_params = sample_filter_sql(boot_id=boot_id, since=last_since, until=last_until, alias="s")

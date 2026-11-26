@@ -22,7 +22,7 @@ from .analysis_core import (
 )
 from .database import (
     SnapshotSource, _evaluation_labels, _excluded_labels, _label_exists_clause, _normalize_label, _scoped_where,
-    exclusive_label_end, has_label_boot_id, read_snapshot, resolve_boot_id, sample_filter_sql, starts_sample_segment,
+    exclusive_timestamp_end, has_label_boot_id, read_snapshot, resolve_boot_id, sample_filter_sql, starts_sample_segment,
     validate_epoch_ms, validate_time_range,
 )
 from .export import _output, _read_json, _validate_output_paths
@@ -576,7 +576,7 @@ def _export_episode_labels(path: pathlib.Path, episodes: Sequence[dict], label: 
         {
             "boot_id": episode["boot_id"],
             "ts_start": episode["ts_start"],
-            "ts_end": exclusive_label_end(episode["ts_end"]),
+            "ts_end": exclusive_timestamp_end(episode["ts_end"]),
             "label": label,
             "notes": (
                 f"RMSE max={episode['peak_rmse']:.4g}, n={episode['sample_count']}, "

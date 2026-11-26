@@ -468,6 +468,17 @@ class AnalyzeDatasetTest(unittest.TestCase):
         self.assertIn("Dérive temporelle", out.getvalue())
         self.assertIn("temp_c", out.getvalue())
 
+    def test_drift_includes_the_last_supported_sqlite_timestamp(self):
+        limit = (1 << 63) - 1
+        self.storage.insert_samples([
+            {"ts": ts, "boot_id": "a", "temp_c": value}
+            for ts, value in [(1, 40.0), (2, 42.0), (limit - 1, 60.0), (limit, 62.0)]
+        ])
+        drift = analyze_drift(self.db)
+        self.assertIsNone(drift["last_slice"]["until"])
+        self.assertEqual(drift["last_slice"]["samples"], 2)
+        self.assertEqual(drift["metrics"][0]["delta_mean"], 20.0)
+
     def test_analyze_by_group_splits_stats_by_context_including_null(self):
         self.storage.ensure_columns(["is_gaming"])
         self.storage.insert_samples([

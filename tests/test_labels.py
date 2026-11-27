@@ -1,9 +1,10 @@
 from __future__ import annotations
 
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import closing, redirect_stderr, redirect_stdout
 import io
 import json
 import pathlib
+import sqlite3
 import tempfile
 import unittest
 from unittest import mock
@@ -175,6 +176,23 @@ class LabelsTest(unittest.TestCase):
             label_module.main(["--db", str(copied), "import", str(exported)])
         with Storage(copied, SCHEMA) as storage:
             self.assertEqual([row[-1] for row in storage.list_labels(include_boot=True)], ["older", "latest"])
+
+    def test_label_list_and_export_leave_legacy_database_unchanged(self):
+        legacy = self.db.with_name("legacy.db")
+        with closing(sqlite3.connect(legacy)) as conn:
+            conn.executescript(
+                "CREATE TABLE labels (id INTEGER PRIMARY KEY, ts_start INTEGER, ts_end INTEGER, label TEXT, notes TEXT);"
+                "INSERT INTO labels VALUES (1, 1000, NULL, 'normal', 'legacy');"
+                "INSERT INTO labels VALUES (2, 2000, 3000, 'fault', 'closed');"
+            )
+        original = legacy.read_bytes()
+        listing, _ = self.cli("list", "--json", db=legacy)
+        exported, _ = self.cli("export", db=legacy)
+        self.assertEqual(json.loads(listing), [
+            {"id": 1, "ts_start": 1000, "ts_end": None, "label": "normal", "notes": "legacy"},
+        ])
+        self.assertEqual([row["label"] for row in json.loads(exported)], ["normal", "fault"])
+        self.assertEqual(legacy.read_bytes(), original)
 
     def test_export_and_idempotent_import_roundtrip(self):
         first = self.storage.start_label(100, "normal", "baseline")

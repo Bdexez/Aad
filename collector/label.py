@@ -22,7 +22,7 @@ import json
 import pathlib
 import sqlite3
 
-from .database import label_record, resolve_boot_id, stage_database
+from .database import label_record, label_rows, read_snapshot, resolve_boot_id, stage_database
 from .export import _output, _read_json
 from .main import SCHEMA, now_ms
 from .storage import Storage
@@ -112,6 +112,28 @@ def main(argv: Sequence[str] | None = None, *, prog: str | None = None) -> None:
             print(f"{inserted} label(s) importé(s), {skipped} doublon(s) ignoré(s)")
             return
 
+        if args.command in ("list", "export"):
+            exporting = args.command == "export"
+            with read_snapshot(args.db) as conn:
+                rows = label_rows(
+                    conn, include_closed=exporting or args.all, label=None if exporting else args.label,
+                    include_boot=True,
+                )
+            if exporting:
+                payload = [label_record(row, include_id=False) for row in rows]
+                with _output(args.output) as stream:
+                    stream.write(json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
+                    stream.flush()
+            elif args.json:
+                print(json.dumps([label_record(row) for row in rows], ensure_ascii=False, indent=2))
+            else:
+                if not rows:
+                    print("aucun label" if args.all else "aucun label ouvert")
+                for label_id, start_ts, end_ts, label, notes, boot_id in rows:
+                    scope_text = f"  boot={boot_id}" if boot_id is not None else ""
+                    print(f"#{label_id}  {human(start_ts)} → {human(end_ts)}  {label}  {notes}{scope_text}")
+            return
+
         boot = (
             resolve_boot_id(args.db, boot_id=args.boot_id, latest_boot=args.latest_boot)
             if args.command == "start" else None
@@ -133,23 +155,6 @@ def main(argv: Sequence[str] | None = None, *, prog: str | None = None) -> None:
                 if not storage.delete_label(args.id):
                     raise ValueError(f"label #{args.id} introuvable")
                 print(f"label #{args.id} supprimé")
-            elif args.command == "export":
-                rows = storage.list_labels(include_closed=True, include_boot=True)
-                payload = [label_record(row, include_id=False) for row in rows]
-                with _output(args.output) as stream:
-                    stream.write(json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
-                    stream.flush()
-            else:
-                rows = storage.list_labels(include_closed=args.all, label=args.label, include_boot=True)
-                if args.json:
-                    payload = [label_record(row) for row in rows]
-                    print(json.dumps(payload, ensure_ascii=False, indent=2))
-                else:
-                    if not rows:
-                        print("aucun label" if args.all else "aucun label ouvert")
-                    for label_id, start_ts, end_ts, label, notes, boot_id in rows:
-                        scope_text = f"  boot={boot_id}" if boot_id is not None else ""
-                        print(f"#{label_id}  {human(start_ts)} → {human(end_ts)}  {label}  {notes}{scope_text}")
     except (ValueError, OSError, sqlite3.Error) as exc:
         ap.error(str(exc))
 

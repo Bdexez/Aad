@@ -14,7 +14,7 @@ import pathlib
 import re
 import sqlite3
 
-from .database import validate_epoch_ms
+from .database import label_rows, validate_epoch_ms
 
 log = logging.getLogger(__name__)
 
@@ -340,20 +340,7 @@ class Storage:
     def list_labels(
         self, include_closed: bool = False, *, label: str | None = None, include_boot: bool = False,
     ) -> list[tuple]:
-        filters: list[str] = []
-        params: list[str] = []
-        if not include_closed:
-            filters.append("ts_end IS NULL")
-        if label is not None:
-            filters.append("label = ?")
-            params.append(label)
-        where = " WHERE " + " AND ".join(filters) if filters else ""
-        boot = ", boot_id" if include_boot else ""
-        return self.conn.execute(
-            f"SELECT id, ts_start, ts_end, label, notes{boot} FROM labels" + where
-            + " ORDER BY ts_start, id",
-            params,
-        ).fetchall()
+        return label_rows(self.conn, include_closed=include_closed, label=label, include_boot=include_boot)
 
     def open_labels(self) -> list[sqlite3.Row]:
         cur = self.conn.execute(

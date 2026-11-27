@@ -194,6 +194,30 @@ def has_label_boot_id(conn: sqlite3.Connection) -> bool:
     return any(row[1] == "boot_id" for row in conn.execute("PRAGMA table_info(labels)"))
 
 
+def label_rows(
+    conn: sqlite3.Connection,
+    *,
+    include_closed: bool = False,
+    label: str | None = None,
+    include_boot: bool = False,
+) -> list[tuple]:
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(labels)")}
+    if not columns:
+        return []
+    filters = []
+    params = []
+    if not include_closed:
+        filters.append("ts_end IS NULL")
+    if label is not None:
+        filters.append("label = ?")
+        params.append(label)
+    where = " WHERE " + " AND ".join(filters) if filters else ""
+    projection = "id, ts_start, ts_end, label, notes"
+    if include_boot:
+        projection += ", boot_id" if "boot_id" in columns else ", NULL"
+    return conn.execute(f"SELECT {projection} FROM labels{where} ORDER BY ts_start, id", params).fetchall()
+
+
 def label_record(row: tuple, *, include_id: bool = True) -> dict:
     label_id, start, end, label, notes, boot = row
     result = {"label": label, "notes": notes, "ts_start": start, "ts_end": end}

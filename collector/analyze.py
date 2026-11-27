@@ -35,7 +35,8 @@ from .analysis_core import (
 )
 from .database import (
     SnapshotSource, exclusive_timestamp_end, has_event_boot_id, has_label_boot_id, label_applies_sql, label_record,
-    read_snapshot, resolve_boot_id, resolve_last_minutes, sample_filter_sql, starts_sample_segment, validate_time_range,
+    read_snapshot, resolve_boot_id, resolve_last_minutes, sample_filter_sql, starts_sample_segment, validate_epoch_ms,
+    validate_time_range,
 )
 from .storage import column_affinity, quote_identifier
 
@@ -1601,6 +1602,7 @@ def event_impact(
         raise ValueError("--event-impact ne peut pas être vide")
     if window_ms <= 0:
         raise ValueError("--impact-window-ms doit être > 0")
+    validate_epoch_ms(window_ms, "--impact-window-ms")
     validate_time_range(since, until)
     base_where, base_params = sample_filter_sql(boot_id=boot_id, since=since, until=until, alias="s")
     prefix = (base_where + " AND ") if base_where else " WHERE "
@@ -1623,8 +1625,8 @@ def event_impact(
             association = " AND (e.boot_id = s.boot_id OR e.boot_id IS NULL)"
         ev_cond = " AND ".join(ev_filters)
         match = prefix + f"EXISTS (SELECT 1 FROM events AS e WHERE {ev_cond}{association}"
-        before_where = match + " AND e.ts > s.ts AND e.ts <= s.ts + ?)"
-        after_where = match + " AND e.ts <= s.ts AND e.ts > s.ts - ?)"
+        before_where = match + " AND e.ts > s.ts AND e.ts - s.ts <= ?)"
+        after_where = match + " AND e.ts <= s.ts AND s.ts - e.ts < ?)"
         sample_params = [*base_params, *ev_params, window_ms]
 
         events_found = conn.execute(

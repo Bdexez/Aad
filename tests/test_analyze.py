@@ -745,6 +745,17 @@ class AnalyzeDatasetTest(unittest.TestCase):
             analyze_module.main(["--db", str(self.db), "--core-skew"])
         self.assertIn("Asymétrie inter-cœurs", out.getvalue())
 
+    def test_event_impact_includes_nearby_samples_at_the_lower_sqlite_limit(self):
+        earliest = -(1 << 63)
+        self.storage.add_event(earliest, "kmsg", "fault", boot_id="a")
+        self.storage.insert_samples([
+            {"ts": earliest + index, "boot_id": "a", "temp_c": 40.0 + index} for index in range(3)
+        ])
+        impact = event_impact(self.db, "fault", window_ms=2)
+        self.assertEqual((impact["before_samples"], impact["after_samples"]), (0, 2))
+        with self.assertRaisesRegex(ValueError, "impact-window-ms"):
+            event_impact(self.db, "fault", window_ms=1 << 63)
+
     def test_event_impact_and_label_summary_use_the_event_boot(self):
         self.storage.insert_samples([
             {"ts": 1000, "boot_id": "a", "temp_c": 50.0},

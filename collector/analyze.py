@@ -34,9 +34,9 @@ from .analysis_core import (
     _spearman_lists,
 )
 from .database import (
-    SnapshotSource, exclusive_timestamp_end, has_event_boot_id, has_label_boot_id, label_applies_sql, label_record,
-    read_snapshot, resolve_boot_id, resolve_last_minutes, sample_filter_sql, starts_sample_segment, validate_epoch_ms,
-    validate_time_range,
+    _SQLITE_INT_MAX, _SQLITE_INT_MIN, SnapshotSource, exclusive_timestamp_end, has_event_boot_id, has_label_boot_id,
+    label_applies_sql, label_record, read_snapshot, resolve_boot_id, resolve_last_minutes, sample_filter_sql,
+    starts_sample_segment, validate_epoch_ms, validate_time_range,
 )
 from .storage import column_affinity, quote_identifier
 
@@ -1625,21 +1625,23 @@ def event_impact(
             association = " AND (e.boot_id = s.boot_id OR e.boot_id IS NULL)"
         ev_cond = " AND ".join(ev_filters)
         match = prefix + f"EXISTS (SELECT 1 FROM events AS e WHERE {ev_cond}{association}"
-        before_where = match + " AND e.ts > s.ts AND e.ts - s.ts <= ?)"
-        after_where = match + " AND e.ts <= s.ts AND s.ts - e.ts < ?)"
-        sample_params = [*base_params, *ev_params, window_ms]
+        # Les bornes inclusives restent des contraintes d'index sur e.ts.
+        before_where = match + " AND e.ts > s.ts AND e.ts <= min(?, s.ts + ?))"
+        after_where = match + " AND e.ts <= s.ts AND e.ts >= max(?, s.ts - ?))"
+        before_params = [*base_params, *ev_params, _SQLITE_INT_MAX, window_ms]
+        after_params = [*base_params, *ev_params, _SQLITE_INT_MIN, window_ms - 1]
 
         events_found = conn.execute(
             f"SELECT COUNT(*) FROM events AS e WHERE {ev_cond}", ev_params
         ).fetchone()[0]
         before_count = conn.execute(
-            "SELECT COUNT(*) FROM samples AS s" + before_where, sample_params
+            "SELECT COUNT(*) FROM samples AS s" + before_where, before_params
         ).fetchone()[0]
         after_count = conn.execute(
-            "SELECT COUNT(*) FROM samples AS s" + after_where, sample_params
+            "SELECT COUNT(*) FROM samples AS s" + after_where, after_params
         ).fetchone()[0]
-        before_stats = _compute_numeric_stats(conn, metrics, before_count, before_where, sample_params)
-        after_stats = _compute_numeric_stats(conn, metrics, after_count, after_where, sample_params)
+        before_stats = _compute_numeric_stats(conn, metrics, before_count, before_where, before_params)
+        after_stats = _compute_numeric_stats(conn, metrics, after_count, after_where, after_params)
 
     diffs = []
     for before, after in zip(before_stats, after_stats):

@@ -40,6 +40,19 @@ from .database import (
 from .storage import column_affinity, quote_identifier
 
 
+def _mean_shift(
+    before: float | None, after: float | None, std: float | None,
+) -> tuple[float | None, float | None]:
+    if before is None or after is None:
+        return None, None
+    delta = after - before
+    finite_delta = math.isfinite(delta)
+    if std is None or std <= 0.0:
+        return delta if finite_delta else None, None
+    standardized = delta / std if finite_delta else after / std - before / std
+    return delta if finite_delta else None, standardized if math.isfinite(standardized) else None
+
+
 def _interval_quantile(histogram: Sequence[tuple[int, int]], count: int, q: float) -> float | None:
     if not count:
         return None
@@ -271,8 +284,7 @@ def compare_labels(
     for base, target in zip(base_stats, target_stats):
         b_mean, b_std = base["mean"], base["std"]
         t_mean, t_std = target["mean"], target["std"]
-        delta = None if b_mean is None or t_mean is None else t_mean - b_mean
-        z_shift = None if delta is None or b_std is None or b_std == 0.0 else delta / b_std
+        delta, z_shift = _mean_shift(b_mean, t_mean, b_std)
         comparisons.append({
             "column": base["column"],
             "baseline_present": base["present"],
@@ -674,8 +686,7 @@ def analyze_drift(
     for first, last in zip(first_stats, last_stats):
         f_mean, f_std = first["mean"], first["std"]
         l_mean, l_std = last["mean"], last["std"]
-        delta = None if f_mean is None or l_mean is None else l_mean - f_mean
-        z_drift = None if delta is None or f_std is None or f_std == 0.0 else delta / f_std
+        delta, z_drift = _mean_shift(f_mean, l_mean, f_std)
         drifts.append({
             "column": first["column"],
             "first_present": first["present"],
@@ -1552,8 +1563,7 @@ def compare_boots(
     for base, target in zip(b_stats, t_stats):
         b_mean, b_std = base["mean"], base["std"]
         t_mean, t_std = target["mean"], target["std"]
-        delta = None if b_mean is None or t_mean is None else t_mean - b_mean
-        z_shift = None if delta is None or b_std is None or b_std == 0.0 else delta / b_std
+        delta, z_shift = _mean_shift(b_mean, t_mean, b_std)
         comparisons.append({
             "column": base["column"],
             "baseline_present": base["present"],
@@ -1633,8 +1643,7 @@ def event_impact(
     for before, after in zip(before_stats, after_stats):
         b_mean, b_std = before["mean"], before["std"]
         a_mean, a_std = after["mean"], after["std"]
-        delta = None if b_mean is None or a_mean is None else a_mean - b_mean
-        z_shift = None if delta is None or b_std is None or b_std == 0.0 else delta / b_std
+        delta, z_shift = _mean_shift(b_mean, a_mean, b_std)
         diffs.append({
             "column": before["column"],
             "before_present": before["present"],

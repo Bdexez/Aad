@@ -479,6 +479,18 @@ class AnalyzeDatasetTest(unittest.TestCase):
         self.assertEqual(drift["last_slice"]["samples"], 2)
         self.assertEqual(drift["metrics"][0]["delta_mean"], 20.0)
 
+    def test_drift_keeps_a_finite_z_score_when_mean_shift_exceeds_float_range(self):
+        self.storage.insert_samples([
+            {"ts": ts, "boot_id": "a", "temp_c": value}
+            for ts, value in [(1, 1.1e308), (2, 1.3e308), (3, -1.4e308), (4, -1.5e308)]
+        ])
+        with redirect_stdout(io.StringIO()) as out:
+            analyze_module.main(["--db", str(self.db), "--drift", "--json"])
+        result = json.loads(out.getvalue(), parse_constant=lambda value: self.fail(f"invalid JSON number {value}"))
+        row = next(stat for stat in result["metrics"] if stat["column"] == "temp_c")
+        self.assertIsNone(row["delta_mean"])
+        self.assertAlmostEqual(row["z_drift"], -2.65 * math.sqrt(2) / 0.2)
+
     def test_analyze_by_group_splits_stats_by_context_including_null(self):
         self.storage.ensure_columns(["is_gaming"])
         self.storage.insert_samples([

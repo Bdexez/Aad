@@ -65,7 +65,7 @@ def resolve_last_minutes(
 
 
 def resolve_boot_id(
-    db: str | pathlib.Path,
+    db: SnapshotSource,
     *,
     boot_id: str | None = None,
     latest_boot: bool = False,
@@ -200,9 +200,10 @@ def label_rows(
     include_closed: bool = False,
     label: str | None = None,
     include_boot: bool = False,
+    boot_id: str | None = None,
 ) -> list[tuple]:
     columns = {row[1] for row in conn.execute("PRAGMA table_info(labels)")}
-    if not columns:
+    if not columns or (boot_id is not None and "boot_id" not in columns):
         return []
     filters = []
     params = []
@@ -211,6 +212,9 @@ def label_rows(
     if label is not None:
         filters.append("label = ?")
         params.append(label)
+    if boot_id is not None:
+        filters.append("boot_id = ?")
+        params.append(boot_id)
     where = " WHERE " + " AND ".join(filters) if filters else ""
     projection = "id, ts_start, ts_end, label, notes"
     if include_boot:

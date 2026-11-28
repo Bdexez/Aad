@@ -208,6 +208,16 @@ class LabelsTest(unittest.TestCase):
         self.assertEqual([row["label"] for row in json.loads(exported)], ["normal", "fault"])
         self.assertEqual(legacy.read_bytes(), original)
 
+    def test_list_and_export_can_select_annotations_for_one_boot_and_label(self):
+        self.storage.insert_samples([{"ts": 100, "boot_id": "older"}, {"ts": 200, "boot_id": "latest"}])
+        for label, boot in [("fault", "older"), ("normal", "latest"), ("fault", "latest"), ("fault", None)]:
+            self.storage.start_label(100, label, boot_id=boot)
+
+        listing, _ = self.cli("list", "--boot", "older", "--json")
+        self.assertEqual([(row["boot_id"], row["label"]) for row in json.loads(listing)], [("older", "fault")])
+        exported, _ = self.cli("export", "--latest-boot", "--label", "fault")
+        self.assertEqual([(row["boot_id"], row["label"]) for row in json.loads(exported)], [("latest", "fault")])
+
     def test_export_and_idempotent_import_roundtrip(self):
         first = self.storage.start_label(100, "normal", "baseline")
         self.storage.end_label(200, first)

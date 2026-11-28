@@ -58,19 +58,12 @@ def main(argv: Sequence[str] | None = None, *, prog: str | None = None) -> None:
     start = sub.add_parser("start", help="ouvrir une fenêtre labellisée")
     start.add_argument("label")
     start.add_argument("-n", "--notes", default="")
-    scope = start.add_mutually_exclusive_group()
-    scope.add_argument("--boot", dest="boot_id", help="appliquer l'annotation à ce boot uniquement")
-    scope.add_argument("--latest-boot", action="store_true", help="appliquer l'annotation au boot le plus récent")
 
     end = sub.add_parser("end", help="fermer une fenêtre (toutes si id omis)")
     end.add_argument("id", nargs="?", type=int)
-    scope = end.add_mutually_exclusive_group()
-    scope.add_argument("--boot", dest="boot_id", help="fermer les fenêtres propres à ce boot")
-    scope.add_argument("--latest-boot", action="store_true", help="fermer les fenêtres propres au boot le plus récent")
 
     listing = sub.add_parser("list", help="lister les fenêtres ouvertes")
     listing.add_argument("--all", action="store_true", help="inclure les fenêtres terminées")
-    listing.add_argument("--label", help="filtrer sur un nom de label exact")
     listing.add_argument("--json", action="store_true", help="sortie JSON pour les scripts")
 
     note = sub.add_parser("note", help="mettre à jour les notes d'une fenêtre existante")
@@ -82,12 +75,20 @@ def main(argv: Sequence[str] | None = None, *, prog: str | None = None) -> None:
 
     exp = sub.add_parser("export", help="exporter toutes les fenêtres en JSON portable")
     exp.add_argument("--output", default="-", help="nouveau fichier JSON, ou - pour stdout")
+    for read_command in (listing, exp):
+        read_command.add_argument("--label", help="filtrer sur un nom de label exact")
+
+    for scoped_command in (start, end, listing, exp):
+        scope = scoped_command.add_mutually_exclusive_group()
+        scope.add_argument("--boot", dest="boot_id", help="limiter aux annotations propres à ce boot")
+        scope.add_argument("--latest-boot", action="store_true", help="utiliser le boot le plus récent")
 
     imp = sub.add_parser("import", help="importer des fenêtres depuis un fichier JSON (idempotent)")
     imp.add_argument("path", type=pathlib.Path)
 
     args = ap.parse_args(argv)
-    if args.command in ("start", "end") and args.boot_id is not None:
+    scoped = args.command in ("start", "end", "list", "export")
+    if scoped and args.boot_id is not None:
         args.boot_id = args.boot_id.strip()
         if not args.boot_id:
             ap.error("--boot ne peut pas être vide")
@@ -118,9 +119,9 @@ def main(argv: Sequence[str] | None = None, *, prog: str | None = None) -> None:
         if args.command in ("list", "export"):
             exporting = args.command == "export"
             with read_snapshot(args.db) as conn:
+                boot = resolve_boot_id(conn, boot_id=args.boot_id, latest_boot=args.latest_boot)
                 rows = label_rows(
-                    conn, include_closed=exporting or args.all, label=None if exporting else args.label,
-                    include_boot=True,
+                    conn, include_closed=exporting or args.all, label=args.label, include_boot=True, boot_id=boot,
                 )
             if exporting:
                 payload = [label_record(row, include_id=False) for row in rows]
@@ -137,10 +138,7 @@ def main(argv: Sequence[str] | None = None, *, prog: str | None = None) -> None:
                     print(f"#{label_id}  {human(start_ts)} → {human(end_ts)}  {label}  {notes}{scope_text}")
             return
 
-        boot = (
-            resolve_boot_id(args.db, boot_id=args.boot_id, latest_boot=args.latest_boot)
-            if args.command in ("start", "end") else None
-        )
+        boot = resolve_boot_id(args.db, boot_id=args.boot_id, latest_boot=args.latest_boot) if scoped else None
         with Storage(args.db, args.schema) as storage:
             if args.command == "start":
                 if args.label not in KNOWN_LABELS:

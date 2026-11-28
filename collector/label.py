@@ -64,6 +64,9 @@ def main(argv: Sequence[str] | None = None, *, prog: str | None = None) -> None:
 
     end = sub.add_parser("end", help="fermer une fenêtre (toutes si id omis)")
     end.add_argument("id", nargs="?", type=int)
+    scope = end.add_mutually_exclusive_group()
+    scope.add_argument("--boot", dest="boot_id", help="fermer les fenêtres propres à ce boot")
+    scope.add_argument("--latest-boot", action="store_true", help="fermer les fenêtres propres au boot le plus récent")
 
     listing = sub.add_parser("list", help="lister les fenêtres ouvertes")
     listing.add_argument("--all", action="store_true", help="inclure les fenêtres terminées")
@@ -84,14 +87,14 @@ def main(argv: Sequence[str] | None = None, *, prog: str | None = None) -> None:
     imp.add_argument("path", type=pathlib.Path)
 
     args = ap.parse_args(argv)
+    if args.command in ("start", "end") and args.boot_id is not None:
+        args.boot_id = args.boot_id.strip()
+        if not args.boot_id:
+            ap.error("--boot ne peut pas être vide")
     if args.command == "start":
         args.label = args.label.strip()
         if not args.label:
             ap.error("le label ne peut pas être vide")
-        if args.boot_id is not None:
-            args.boot_id = args.boot_id.strip()
-            if not args.boot_id:
-                ap.error("--boot ne peut pas être vide")
     elif args.command != "import":
         if not pathlib.Path(args.db).is_file():
             ap.error(f"base introuvable: {args.db}")
@@ -136,7 +139,7 @@ def main(argv: Sequence[str] | None = None, *, prog: str | None = None) -> None:
 
         boot = (
             resolve_boot_id(args.db, boot_id=args.boot_id, latest_boot=args.latest_boot)
-            if args.command == "start" else None
+            if args.command in ("start", "end") else None
         )
         with Storage(args.db, args.schema) as storage:
             if args.command == "start":
@@ -145,7 +148,7 @@ def main(argv: Sequence[str] | None = None, *, prog: str | None = None) -> None:
                 label_id = storage.start_label(now_ms(), args.label, args.notes, boot_id=boot)
                 print(f"label {label_id} ouvert: {args.label}")
             elif args.command == "end":
-                closed = storage.end_label(now_ms(), args.id)
+                closed = storage.end_label(now_ms(), args.id, boot_id=boot)
                 print(f"{closed} label(s) fermé(s)")
             elif args.command == "note":
                 if not storage.update_label_notes(args.id, args.notes):

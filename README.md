@@ -52,6 +52,8 @@ For unattended collection, see the [systemd unit](systemd/aad-collector.service)
 
 Use `aad label start airflow_blocked --latest-boot` or pass `--boot BOOT_ID` to scope an experiment to one boot. Scoped annotations retain their boot ID in exports and merges. Annotations created without a boot ID apply to all boots in their time window.
 
+Use `aad label end --boot BOOT_ID` or `aad label end --latest-boot` to close annotations scoped to that boot.
+
 ## Export a labelled dataset
 
 ```bash

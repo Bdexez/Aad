@@ -44,6 +44,20 @@ class LabelsTest(unittest.TestCase):
         self.assertFalse(self.storage.conn.in_transaction)
         self.assertEqual(self.storage.end_label(300), 2)
 
+    def test_cli_can_end_only_the_annotations_for_the_latest_boot(self):
+        self.storage.insert_samples([{"ts": 90, "boot_id": "older"}, {"ts": 150, "boot_id": "latest"}])
+        latest = self.storage.start_label(100, "normal", boot_id="latest")
+        older = self.storage.start_label(300, "fault", boot_id="older")
+        general = self.storage.start_label(100, "ambient")
+        with mock.patch.object(label_module, "now_ms", return_value=200):
+            output, _ = self.cli("end", "--latest-boot")
+        self.assertIn("1 label(s) fermé(s)", output)
+        rows = {row[0]: row for row in self.storage.list_labels(include_closed=True, include_boot=True)}
+        self.assertEqual(rows[latest][2], 200)
+        self.assertIsNone(rows[older][2])
+        self.assertIsNone(rows[general][2])
+        self.assertEqual(self.storage.end_label(400, older, boot_id="latest"), 0)
+
     def test_ending_a_selected_window_does_not_check_unrelated_windows(self):
         first = self.storage.start_label(100, "normal")
         second = self.storage.start_label(200, "gaming")

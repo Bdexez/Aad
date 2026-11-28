@@ -309,9 +309,10 @@ class Storage:
         )
         return int(cur.lastrowid)
 
-    def end_label(self, ts: int, label_id: int | None = None) -> int:
-        """Ferme un label ouvert (ou tous les labels ouverts si id absent)."""
+    def end_label(self, ts: int, label_id: int | None = None, *, boot_id: str | None = None) -> int:
+        """Ferme les labels ouverts du périmètre défini par l'identifiant et le boot."""
         validate_epoch_ms(ts, "ts_end")
+        boot_id = _label_boot_id(boot_id)
         if label_id is not None and label_id <= 0:
             raise ValueError("l'identifiant du label doit être > 0")
         where = "ts_end IS NULL"
@@ -319,6 +320,9 @@ class Storage:
         if label_id is not None:
             where += " AND id = ?"
             params = (label_id,)
+        if boot_id is not None:
+            where += " AND boot_id = ?"
+            params += (boot_id,)
         self.conn.execute("BEGIN IMMEDIATE")
         try:
             invalid = self.conn.execute(

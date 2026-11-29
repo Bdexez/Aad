@@ -272,6 +272,12 @@ class NeuralDetectorTest(unittest.TestCase):
             recalibrate_detector(self.db, self.model, calibration_since=599, calibration_until=910)
         with self.assertRaisesRegex(ValueError, "calibration complète"):
             recalibrate_detector(self.db, self.model, calibration_until=910, boot_id="boot")
+        highest, highest_summary = recalibrate_detector(
+            self.db, self.model, calibration_until=910, boot_id="other", normal_label="new-normal",
+            exclude_labels=["fault"], quantile=1.0,
+        )
+        self.assertGreater(highest.threshold, summary["threshold"])
+        self.assertEqual(highest_summary["calibration_alerts"], 0)
 
     def test_excludes_fault_annotations_from_both_normal_windows(self):
         with Storage(self.db, SCHEMA) as storage:

@@ -507,6 +507,9 @@ class BaselineDetectorTest(unittest.TestCase):
             self.db, **common, baseline_until=11000, threshold=calibrated["threshold"], min_samples=1,
         )
         self.assertEqual(result["target"]["anomalous_samples"], 1)
+        above_max = tune_threshold(self.db, **common, baseline_until=11000, calibration_quantile=1.0)
+        self.assertGreater(above_max["threshold"], calibrated["threshold"])
+        self.assertEqual(above_max["calibration_alerts"], 0)
 
         for start in (1000, 23000):
             self.storage.end_label(start + 1000, self.storage.start_label(start, "maintenance"))

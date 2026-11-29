@@ -141,7 +141,7 @@ def train_detector(
     excluded_labels = _excluded_labels(exclude_labels)
     if normal_label in excluded_labels:
         raise ValueError("le label normal ne peut pas faire partie de --exclude-label")
-    if not normal_label or not 0 < quantile < 1 or sample_limit < 2 or epochs < 1 or seed < 0:
+    if not normal_label or not 0 < quantile <= 1 or sample_limit < 2 or epochs < 1 or seed < 0:
         raise ValueError("label, quantile, limite de mesures, nombre d'époques ou graine invalide")
     if activation not in ACTIVATIONS:
         raise ValueError("activation de l'autoencodeur inconnue")
@@ -313,7 +313,7 @@ def recalibrate_detector(
     excluded_labels = _excluded_labels(exclude_labels)
     if normal_label in excluded_labels:
         raise ValueError("le label normal ne peut pas faire partie de --exclude-label")
-    if normal_label is None or not 0 < quantile < 1 or sample_limit < 1 or seed < 0:
+    if normal_label is None or not 0 < quantile <= 1 or sample_limit < 1 or seed < 0:
         raise ValueError("label, quantile, limite de mesures ou graine invalide")
 
     with read_snapshot(db) as conn:
@@ -699,7 +699,7 @@ def main(argv: Sequence[str] | None = None, *, prog: str | None = None) -> None:
         sub.add_argument("--normal-label", default="normal", help="label des mesures normales (défaut : normal)")
         sub.add_argument("--exclude-label", action="append", default=[], help="retirer un label, option répétable")
         sub.add_argument("--calibration-until", type=int, required=True, help="fin exclusive de la calibration en epoch ms")
-        sub.add_argument("--quantile", type=float, default=0.99, help="quantile de calibration (défaut : 0.99)")
+        sub.add_argument("--quantile", type=float, default=0.99, help="quantile de calibration dans ]0, 1] (défaut : 0.99)")
         sub.add_argument("--sample-limit", type=int, default=10_000, help="mesures conservées par fenêtre (défaut : 10000)")
         sub.add_argument("--seed", type=int, default=0, help="graine pour l'échantillonnage")
         sub.add_argument("--output", required=True, help="nouveau fichier modèle JSON, ou - pour stdout")

@@ -812,8 +812,8 @@ def tune_threshold(
         if load_model is not None and exclude_labels:
             raise ValueError("--exclude-label nécessite une nouvelle référence ou une calibration par quantile")
     else:
-        if not 0 < calibration_quantile < 1:
-            raise ValueError("--calibrate-quantile doit être compris strictement entre 0 et 1")
+        if not 0 < calibration_quantile <= 1:
+            raise ValueError("--calibrate-quantile doit être compris dans ]0, 1]")
         if eval_label is not None or thresholds is not None or export_curve is not None:
             raise ValueError("--calibrate-quantile exclut --eval-label, --thresholds et --export-curve")
         if target_label is None and (since is None or until is None):

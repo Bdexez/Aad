@@ -389,7 +389,8 @@ overlapping annotations that mark exceptions inside a normal window.
 The training window ends at `--train-until`. The calibration window starts
 there and ends at `--calibration-until`. `--quantile` selects the empirical
 threshold from the calibration scores using the nearest rank, with `0.99` by
-default. `--sample-limit` caps each window's in-memory sample, and `--seed`
+default. A quantile of `1` uses the highest calibration score. `--sample-limit`
+caps each window's in-memory sample, and `--seed`
 controls uniform reservoir sampling and initialization. The versioned JSON
 model stores the selected metrics, parameters, training metadata and threshold.
 The training summary includes the median reconstruction error in each window.

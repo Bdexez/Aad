@@ -23,7 +23,7 @@ from typing import TextIO
 from .analysis_core import _is_finite_number, _select_columns
 from .database import (
     has_label_boot_id, label_applies_sql, label_record, read_snapshot, resolve_boot_id,
-    resolve_last_minutes, sample_filter_sql, validate_time_range,
+    resolve_last_minutes, sample_filter_sql, starts_sample_segment, validate_time_range,
 )
 from .export import _output
 from .storage import column_affinity, quote_identifier
@@ -117,6 +117,7 @@ def export_features(
     exclude_columns: Sequence[str] | None = None,
     rolling: int | None = None,
     deltas: bool = False,
+    max_gap_ms: int | None = None,
     decode_throttle: bool = False,
     split_ratios: tuple[float, float, float] | None = None,
     split_by: str = "time",
@@ -128,6 +129,8 @@ def export_features(
         raise ValueError(f"format non supporté: {fmt!r}")
     if rolling is not None and rolling < 2:
         raise ValueError("--rolling doit être >= 2")
+    if max_gap_ms is not None and max_gap_ms < 1:
+        raise ValueError("--max-gap-ms doit être >= 1")
     if split_by not in ("time", "boot"):
         raise ValueError("--split-by doit valoir 'time' ou 'boot'")
     if split_by == "boot" and split_ratios is None:
@@ -239,21 +242,20 @@ def export_features(
         metric_offset = len(meta_cols)
 
         # État dans l'ordre d'acquisition, réinitialisé aux frontières temporelles.
-        current_boot: str | None = None
-        prev_ts: int | None = None
+        previous: tuple[str, int] | None = None
         prev_vals: dict[str, float | None] = {}
         windows: dict[str, _RollingStats] = {}
 
         def emit_sample(values: tuple, labels: list[dict]) -> None:
-            nonlocal current_boot, prev_ts, prev_vals, windows
+            nonlocal previous, prev_vals, windows
             boot = values[idx_boot]
             ts = values[idx_ts]
-            if boot != current_boot or (prev_ts is not None and ts < prev_ts):
-                current_boot = boot
-                prev_ts = None
+            if starts_sample_segment(previous, boot, ts, max_gap_ms):
+                previous = None
                 prev_vals = {}
                 windows = {col: _RollingStats(rolling) for col in selected_metrics} if rolling else {}
 
+            prev_ts = previous[1] if previous is not None else None
             dt_s = (ts - prev_ts) / 1000.0 if (prev_ts is not None and ts > prev_ts) else None
             row_out: list = list(values[:metric_offset])
             throttle_val = None
@@ -282,7 +284,7 @@ def export_features(
                 row_out.extend(decoded[name] for name, _ in THROTTLE_FLAGS)
             if split_ratios is not None:
                 row_out.append(boot_partitions[boot] if split_by == "boot" else _partition(ts, train_end, val_end))
-            prev_ts = ts
+            previous = boot, ts
 
             if writer is not None:
                 writer.writerow([*row_out, json.dumps(labels, ensure_ascii=False, separators=(",", ":"))])
@@ -329,6 +331,7 @@ def main(argv: Sequence[str] | None = None, *, prog: str | None = None) -> None:
     parser.add_argument("--exclude-columns", nargs="+", help="métriques numériques à exclure")
     parser.add_argument("--rolling", type=int, help="taille de fenêtre glissante (moyenne + écart-type)")
     parser.add_argument("--deltas", action="store_true", help="ajouter delta et vitesse par seconde")
+    parser.add_argument("--max-gap-ms", type=int, help="réinitialiser les features temporelles après un écart en ms")
     parser.add_argument("--decode-throttle", action="store_true",
                         help="décomposer gpu_throttle_mask en flags binaires NVML")
     parser.add_argument("--split-ratios", nargs=3, type=float, metavar=("TRAIN", "VAL", "TEST"),
@@ -344,7 +347,7 @@ def main(argv: Sequence[str] | None = None, *, prog: str | None = None) -> None:
                 args.db, target, fmt=args.format, boot_id=boot_id,
                 since=since, until=until, columns=args.columns,
                 exclude_columns=args.exclude_columns,
-                rolling=args.rolling, deltas=args.deltas,
+                rolling=args.rolling, deltas=args.deltas, max_gap_ms=args.max_gap_ms,
                 decode_throttle=args.decode_throttle,
                 split_ratios=tuple(args.split_ratios) if args.split_ratios else None,
                 split_by=args.split_by,

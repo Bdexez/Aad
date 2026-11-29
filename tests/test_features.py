@@ -73,6 +73,20 @@ class FeatureEngineeringTest(unittest.TestCase):
         self.assertEqual(rows[2]["temp_c_roll2_mean"], 70.0)
         self.assertEqual(rows[3]["temp_c_rate_s"], 2.5)
 
+    def test_feature_export_breaks_temporal_windows_after_a_sampling_gap(self):
+        readings = [(1000, 40.0), (3000, 50.0), (5501, 70.0), (6501, 75.0)]
+        self.storage.insert_samples([{"ts": ts, "boot_id": "a", "temp_c": value} for ts, value in readings])
+        with redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()):
+            features_module.main([
+                "--db", str(self.db), "--columns", "temp_c", "--format", "jsonl",
+                "--deltas", "--rolling", "2", "--max-gap-ms", "2000",
+            ])
+        rows = [json.loads(line) for line in out.getvalue().splitlines()]
+        self.assertEqual([row["temp_c_delta"] for row in rows], [None, 10.0, None, 5.0])
+        self.assertEqual([row["temp_c_roll2_mean"] for row in rows], [40.0, 45.0, 70.0, 72.5])
+        self.assertIsNone(rows[2]["temp_c_roll2_std"])
+        self.assertEqual(rows[3]["temp_c_rate_s"], 5.0)
+
     def test_cli_exports_csv_and_rejects_invalid_rolling_window(self):
         self.storage.insert_samples([
             {"ts": 1000, "boot_id": "a", "temp_c": 40.0},

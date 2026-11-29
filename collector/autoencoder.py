@@ -361,6 +361,16 @@ def _score_coverage(samples: int, scored: int, anomalous: int) -> dict:
     }
 
 
+def _sample_confusion(counts: Counter[tuple[int, int | None]]) -> dict:
+    tp, fp, fn, tn = counts[1, 1], counts[0, 1], counts[1, 0], counts[0, 0]
+    unscored_positives, unscored_negatives = counts[1, None], counts[0, None]
+    return {
+        "unscored_positives": unscored_positives,
+        **_f1_metrics(tp, fp, fn + unscored_positives, tn + unscored_negatives),
+        "scored_only": _f1_metrics(tp, fp, fn, tn),
+    }
+
+
 def score_detector(
     db: SnapshotSource,
     detector: NeuralDetector,
@@ -399,14 +409,15 @@ def score_detector(
             header.extend(f"residual_{column}" for column in detector.columns)
         writer.writerow(header)
 
-    total = complete = anomalous = unscored_positives = unscored_negatives = 0
+    total = complete = anomalous = 0
     min_rmse, max_rmse, mean_rmse = math.inf, 0.0, 0.0
     unlabelled = conflicting = 0
     numerical_errors = 0
     missing = [0] * len(detector.columns)
     scoring_mask = sha256()
     boot_counts: defaultdict[str, Counter[str]] = defaultdict(Counter)
-    tp = fp = fn = tn = 0
+    confusion: Counter[tuple[int, int | None]] = Counter()
+    boot_confusion: defaultdict[str, Counter[tuple[int, int | None]]] = defaultdict(Counter)
     eval_scores: list[tuple[float, bool]] = []
     episodes: list[dict] = []
     episode: dict | None = None
@@ -484,20 +495,15 @@ def score_detector(
                     mean_rmse += (score - mean_rmse) / complete
                     if classification is not None:
                         eval_scores.append((score, bool(classification)))
-                        if classification:
-                            tp += prediction
-                            fn += 1 - prediction
-                        else:
-                            fp += prediction
-                            tn += 1 - prediction
                 else:
                     if valid:
                         numerical_errors += 1
                     else:
                         _count_missing(row[5:], missing)
-                    if classification is not None:
-                        unscored_positives += classification
-                        unscored_negatives += 1 - classification
+                if classification is not None:
+                    confusion[classification, prediction] += 1
+                    if by_boot:
+                        boot_confusion[boot][classification, prediction] += 1
                 batch_mask.append(prediction is not None)
                 if by_boot:
                     counts = boot_counts[boot]
@@ -559,10 +565,12 @@ def score_detector(
         },
     }
     if by_boot:
-        result["boots"] = [
-            {"boot_id": boot, **_score_coverage(counts["samples"], counts["scored"], counts["anomalous"])}
-            for boot, counts in sorted(boot_counts.items(), key=lambda item: str(item[0]))
-        ]
+        result["boots"] = []
+        for boot, counts in sorted(boot_counts.items(), key=lambda item: str(item[0])):
+            details = {"boot_id": boot, **_score_coverage(counts["samples"], counts["scored"], counts["anomalous"])}
+            if eval_label is not None:
+                details["evaluation"] = _sample_confusion(boot_confusion[boot])
+            result["boots"].append(details)
     if min_samples is not None:
         result.update(
             min_samples=min_samples,
@@ -577,11 +585,9 @@ def score_detector(
         result["evaluation"] = {
             "label": eval_label,
             "negative_label": negative_label,
-            "unscored_positives": unscored_positives,
             "unlabelled_samples": unlabelled,
             "conflicting_samples": conflicting,
-            **_f1_metrics(tp, fp, fn + unscored_positives, tn + unscored_negatives),
-            "scored_only": _f1_metrics(tp, fp, fn, tn),
+            **_sample_confusion(confusion),
             "roc_auc": roc_auc,
             "pr_auc": pr_auc,
             **episode_eval,

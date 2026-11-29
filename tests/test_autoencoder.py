@@ -127,15 +127,21 @@ class NeuralDetectorTest(unittest.TestCase):
                 (920, 922, "verified", "boot"),
                 (930, 931, "fault", "boot"),
                 (940, 942, "fault", "boot"),
+                (941, 942, "verified", "other"),
             ]:
                 storage.end_label(end, storage.start_label(ts, label, boot_id=boot))
-        evaluation = score_detector(
+        report = score_detector(
             self.db, model, min_samples=2, max_gap_ms=1, eval_label="fault", negative_label="verified",
-        )["evaluation"]
+            by_boot=True,
+        )
+        evaluation = report["evaluation"]
         self.assertEqual((evaluation["gt_windows"], evaluation["matched_gt_windows"]), (2, 1))
         self.assertEqual((evaluation["detected_episodes"], evaluation["evaluated_episodes"]), (3, 2))
         self.assertEqual(evaluation["episode_f1"], 0.5)
         self.assertEqual(evaluation["conflicting_samples"], 2)
+        first_boot, second_boot = [boot["evaluation"] for boot in report["boots"]]
+        self.assertEqual((first_boot["tp"], first_boot["fp"], first_boot["fn"]), (1, 1, 1))
+        self.assertEqual((second_boot["tp"], second_boot["fp"], second_boot["fn"]), (0, 1, 0))
 
     @staticmethod
     def sample(ts, load, *, temp_shift=0):

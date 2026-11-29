@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from collections import Counter, defaultdict
 from collections.abc import Sequence
 from contextlib import nullcontext
 import csv
@@ -350,6 +351,16 @@ def recalibrate_detector(
     return replace(detector, threshold=threshold, calibration_until=calibration_until), metadata
 
 
+def _score_coverage(samples: int, scored: int, anomalous: int) -> dict:
+    return {
+        "samples": samples,
+        "scored_samples": scored,
+        "unscored_samples": samples - scored,
+        "anomalous_samples": anomalous,
+        "alert_rate": anomalous / scored if scored else None,
+    }
+
+
 def score_detector(
     db: SnapshotSource,
     detector: NeuralDetector,
@@ -364,6 +375,7 @@ def score_detector(
     min_samples: int | None = None,
     max_gap_ms: int | None = None,
     event_margin_ms: int | None = None,
+    by_boot: bool = False,
 ) -> dict:
     """Score les mesures complètes et compte séparément celles qui sont incomplètes."""
     if since is None:
@@ -393,6 +405,7 @@ def score_detector(
     numerical_errors = 0
     missing = [0] * len(detector.columns)
     scoring_mask = sha256()
+    boot_counts: defaultdict[str, Counter[str]] = defaultdict(Counter)
     tp = fp = fn = tn = 0
     eval_scores: list[tuple[float, bool]] = []
     episodes: list[dict] = []
@@ -486,6 +499,11 @@ def score_detector(
                         unscored_positives += classification
                         unscored_negatives += 1 - classification
                 batch_mask.append(prediction is not None)
+                if by_boot:
+                    counts = boot_counts[boot]
+                    counts["samples"] += 1
+                    counts["scored"] += int(prediction is not None)
+                    counts["anomalous"] += prediction or 0
                 if min_samples is not None:
                     if not prediction or starts_sample_segment(previous, boot, ts, max_gap_ms):
                         finish_episode()
@@ -524,27 +542,27 @@ def score_detector(
                     positive_runs=positive_runs, detected_episodes=len(episodes), evaluated_episodes=evaluated_episodes,
                 )
 
-    unscored = total - complete
     result = {
         "columns": list(detector.columns),
         "activation": detector.network.activation,
         "decoder_width": detector.network.decoder_width,
         "threshold": detector.threshold,
         "target": {"boot_id": boot_id, "since": since, "until": until},
-        "samples": total,
-        "scored_samples": complete,
-        "unscored_samples": unscored,
+        **_score_coverage(total, complete, anomalous),
         "scored_mask_sha256": scoring_mask.hexdigest(),
         "numerical_errors": numerical_errors,
         "missing_by_metric": dict(zip(detector.columns, missing)),
-        "anomalous_samples": anomalous,
-        "alert_rate": anomalous / complete if complete else None,
         "score_rmse": {
             "min": min_rmse if complete else None,
             "mean": mean_rmse if complete else None,
             "max": max_rmse if complete else None,
         },
     }
+    if by_boot:
+        result["boots"] = [
+            {"boot_id": boot, **_score_coverage(counts["samples"], counts["scored"], counts["anomalous"])}
+            for boot, counts in sorted(boot_counts.items(), key=lambda item: str(item[0]))
+        ]
     if min_samples is not None:
         result.update(
             min_samples=min_samples,
@@ -601,6 +619,7 @@ def compare_models(
     until: int | None = None,
     min_samples: int | None = None,
     max_gap_ms: int | None = None,
+    by_boot: bool = False,
 ) -> dict:
     """Évalue plusieurs modèles sur la même fenêtre et le même snapshot."""
     if len(models) < 2:
@@ -625,6 +644,7 @@ def compare_models(
             run = score_detector(
                 conn, detector, boot_id=boot_id, since=since, until=until,
                 eval_label=eval_label, negative_label=negative_label, min_samples=min_samples, max_gap_ms=max_gap_ms,
+                by_boot=by_boot,
             )
             runs.append({
                 "model": path, "calibration_until": detector.calibration_until,
@@ -687,6 +707,7 @@ def main(argv: Sequence[str] | None = None, *, prog: str | None = None) -> None:
         sub.add_argument("--negative-label", help="limiter l'évaluation aux mesures portant un des deux labels")
         sub.add_argument("--min-samples", type=int, help="nombre de mesures anormales consécutives par épisode")
         sub.add_argument("--max-gap-ms", type=int, help="écart maximal en ms entre deux mesures d'un épisode")
+        sub.add_argument("--by-boot", action="store_true", help="détailler la couverture et le taux d'alertes par boot")
     score.add_argument("--export-scores", help="nouveau fichier CSV, ou - pour stdout")
     score.add_argument("--include-residuals", action="store_true", help="ajouter les erreurs signées par capteur au CSV")
     score.add_argument("--export-labels", type=pathlib.Path,
@@ -742,6 +763,7 @@ def main(argv: Sequence[str] | None = None, *, prog: str | None = None) -> None:
             result = compare_models(
                 args.db, args.models, eval_label=args.eval_label, boot_id=boot_id, since=args.since, until=args.until,
                 negative_label=args.negative_label, min_samples=args.min_samples, max_gap_ms=args.max_gap_ms,
+                by_boot=args.by_boot,
             )
             stream = sys.stdout
         else:
@@ -759,6 +781,7 @@ def main(argv: Sequence[str] | None = None, *, prog: str | None = None) -> None:
                     eval_label=args.eval_label, negative_label=args.negative_label, csv_target=target,
                     include_residuals=args.include_residuals,
                     min_samples=min_samples, max_gap_ms=args.max_gap_ms, event_margin_ms=args.event_margin_ms,
+                    by_boot=args.by_boot,
                 )
                 if args.export_labels is not None:
                     _export_episode_labels(args.export_labels, result["episodes"], label_name)

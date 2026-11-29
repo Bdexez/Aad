@@ -60,7 +60,7 @@ class NeuralDetectorTest(unittest.TestCase):
         with redirect_stdout(io.StringIO()) as out:
             main([
                 "autoencoder", "score", "--db", str(self.db), "--model", str(self.model),
-                "--min-samples", "2", "--max-gap-ms", "1", "--event-margin-ms", "2",
+                "--min-samples", "2", "--max-gap-ms", "1", "--event-margin-ms", "2", "--by-boot",
             ])
         report = json.loads(out.getvalue())
         self.assertEqual((report["anomalous_samples"], report["episode_samples"]), (520, 517))
@@ -75,6 +75,12 @@ class NeuralDetectorTest(unittest.TestCase):
         self.assertEqual(report["event_margin_ms"], 2)
         self.assertEqual([event["kind"] for event in first["events"]], ["thermal_trip", "fan_warning"])
         self.assertEqual(second["events"], [])
+        self.assertEqual(report["boots"], [
+            {"boot_id": "boot", "samples": 520, "scored_samples": 519, "unscored_samples": 1,
+             "anomalous_samples": 519, "alert_rate": 1.0},
+            {"boot_id": "other", "samples": 1, "scored_samples": 1, "unscored_samples": 0,
+             "anomalous_samples": 1, "alert_rate": 1.0},
+        ])
         self.assertEqual(score_detector(self.db, model)["anomalous_samples"], report["anomalous_samples"])
         with self.assertRaisesRegex(ValueError, "--max-gap-ms"):
             score_detector(self.db, model, max_gap_ms=1)
@@ -330,7 +336,7 @@ class NeuralDetectorTest(unittest.TestCase):
             with patch.object(autoencoder_module, "score_detector", write_after_scoring), redirect_stdout(io.StringIO()) as out:
                 main([
                     "autoencoder", "compare", "--db", str(self.db), "--models", str(pca_path), str(self.model),
-                    "--eval-label", "cooling_failure", "--min-samples", "1", "--max-gap-ms", "5",
+                    "--eval-label", "cooling_failure", "--min-samples", "1", "--max-gap-ms", "5", "--by-boot",
                 ])
         self.assertTrue(mutated)
         result = json.loads(out.getvalue())
@@ -341,6 +347,7 @@ class NeuralDetectorTest(unittest.TestCase):
         self.assertEqual(result["matching_samples"], {"training": True, "calibration": True})
         self.assertEqual([run["calibration_until"] for run in result["runs"]], [900, 910])
         self.assertEqual([run["evaluation"]["episode_f1"] for run in result["runs"]], [1.0, 1.0])
+        self.assertEqual([run["boots"][0]["samples"] for run in result["runs"]], [2, 2])
         with redirect_stdout(io.StringIO()) as out:
             main(["autoencoder", "inspect", "--model", str(self.model)])
         self.assertEqual(json.loads(out.getvalue())["decoder_width"], 5)

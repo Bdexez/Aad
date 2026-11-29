@@ -405,6 +405,8 @@ The summary counts incomplete inputs, including how many carry the evaluation la
 It also counts rows whose finite inputs produce a nonfinite reconstruction error.
 For scored rows it reports the alert rate and the minimum, mean and maximum
 reconstruction error.
+Pass `--by-boot` to `score` or `compare` for coverage and alert rates for
+each boot.
 `--include-residuals` adds one column per sensor to `--export-scores`. These
 columns contain the standardized reading minus its reconstruction.
 Use `--negative-label normal` with `--eval-label` to evaluate confirmed

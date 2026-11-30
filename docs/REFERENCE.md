@@ -397,6 +397,8 @@ The training summary includes the median reconstruction error in each window.
 It also reports the observed alert rate at the chosen calibration threshold.
 The training summary records SHA-256 digests of the sampled matrices in row order as
 little-endian float64, so repeated runs can verify their inputs.
+Separate digests record which observations were sampled using timestamp, boot
+and sample key.
 Training and scoring summaries report missing or invalid readings per input metric.
 
 `score` defaults to measurements at or after the model's calibration cutoff.
@@ -428,7 +430,7 @@ measurement, and matching uses the samples that make up each episode.
 three measurements per episode. `--label-name` sets the annotation label.
 `compare` scores multiple models on one database snapshot. It uses the most
 recent calibration cutoff as the default start and reports whether the models
-used the same input sensors and sampled data. It also checks whether they
+used the same input sensors, values and observation keys. It also checks whether they
 scored the same rows within the target, using a fingerprint of the ordered
 scoring mask. To compare episode metrics, pass the same grouping options to
 `compare`.

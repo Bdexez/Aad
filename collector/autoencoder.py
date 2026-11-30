@@ -65,23 +65,24 @@ def _normal_sample(
     until: int,
     limit: int,
     rng: random.Random,
-) -> tuple[list[tuple], dict[str, int], list[int]]:
+) -> tuple[list[tuple], dict[str, int], list[int], str]:
     scoped_labels = has_label_boot_id(conn)
     where, params = _scoped_where(
         boot_id=boot_id, since=since, until=until, label=label, boot_scoped=scoped_labels,
         exclude_labels=excluded_labels,
     )
+    key = f"s.{quote_identifier(order_column)}"
     cursor = conn.execute(
-        f"SELECT {projection} FROM samples AS s{where} ORDER BY s.ts, s.{quote_identifier(order_column)}",
-        params,
+        f"SELECT s.ts, s.boot_id, {key}, {projection} FROM samples AS s{where} ORDER BY s.ts, {key}", params,
     )
     selected: list[tuple] = []
     complete = incomplete = 0
-    missing = [0] * len(cursor.description)
+    missing = [0] * (len(cursor.description) - 3)
     for row in cursor:
-        if not _is_complete(row):
+        values = row[3:]
+        if not _is_complete(values):
             incomplete += 1
-            _count_missing(row, missing)
+            _count_missing(values, missing)
             continue
         complete += 1
         if len(selected) < limit:
@@ -91,7 +92,11 @@ def _normal_sample(
             position = rng.randrange(complete)
             if position < limit:
                 selected[position] = row
-    return selected, {"complete": complete, "incomplete": incomplete, "used": len(selected)}, missing
+    keys = json.dumps([row[:3] for row in selected], separators=(",", ":")).encode("ascii")
+    return (
+        [row[3:] for row in selected], {"complete": complete, "incomplete": incomplete, "used": len(selected)},
+        missing, sha256(keys).hexdigest(),
+    )
 
 
 def _root_mean_square(residuals):
@@ -158,11 +163,11 @@ def train_detector(
         metrics, order_column = _numeric_metrics(conn)
         selected = _select_columns([name for name, _ in metrics], columns, None)
         projection = ", ".join(f"s.{quote_identifier(column)}" for column in selected)
-        training, training_stats, training_missing = _normal_sample(
+        training, training_stats, training_missing, training_keys = _normal_sample(
             conn, projection, order_column, label=normal_label, excluded_labels=excluded_labels, boot_id=boot_id,
             since=train_since, until=train_until, limit=sample_limit, rng=rng,
         )
-        calibration, calibration_stats, calibration_missing = _normal_sample(
+        calibration, calibration_stats, calibration_missing, calibration_keys = _normal_sample(
             conn, projection, order_column, label=normal_label, excluded_labels=excluded_labels, boot_id=boot_id,
             since=train_until, until=calibration_until, limit=sample_limit, rng=rng,
         )
@@ -204,6 +209,8 @@ def train_detector(
             "training": _sample_sha256(train_values),
             "calibration": _sample_sha256(calibration_values),
         },
+        "sample_keys_sha256": {"training": training_keys, "calibration": calibration_keys},
+        "sample_limit": sample_limit,
         "hidden_size": hidden_size,
         "activation": activation,
         "decoder_width": decoder_width,
@@ -335,7 +342,7 @@ def recalibrate_detector(
         metrics, order_column = _numeric_metrics(conn)
         selected = _select_columns([name for name, _ in metrics], detector.columns, None)
         projection = ", ".join(f"s.{quote_identifier(column)}" for column in selected)
-        calibration, stats, missing = _normal_sample(
+        calibration, stats, missing, calibration_keys = _normal_sample(
             conn, projection, order_column, label=normal_label, excluded_labels=excluded_labels, boot_id=boot_id,
             since=calibration_since, until=calibration_until, limit=sample_limit, rng=random.Random(seed),
         )
@@ -360,6 +367,7 @@ def recalibrate_detector(
         ("missing_by_metric", dict(zip(selected, missing))),
         ("median_rmse", median),
         ("sample_sha256", _sample_sha256(values)),
+        ("sample_keys_sha256", calibration_keys),
     ):
         existing = original.get(field)
         metadata[field] = {**existing, "calibration": value} if isinstance(existing, dict) else {"calibration": value}
@@ -654,14 +662,17 @@ def compare_models(
     validate_time_range(since, until)
 
     runs = []
+    fingerprint_fields = ("sample_sha256", "sample_keys_sha256")
+    splits = ("training", "calibration")
     with read_snapshot(db) as conn:
         for path, detector, training in loaded:
-            digests = training.get("sample_sha256")
-            digests = digests if isinstance(digests, dict) else {}
-            sample_sha256 = {}
-            for split in ("training", "calibration"):
-                digest = digests.get(split)
-                sample_sha256[split] = digest if isinstance(digest, str) else None
+            fingerprints = {}
+            for field in fingerprint_fields:
+                digests = training.get(field)
+                digests = digests if isinstance(digests, dict) else {}
+                fingerprints[field] = {
+                    split: digests[split] if isinstance(digests.get(split), str) else None for split in splits
+                }
             run = score_detector(
                 conn, detector, boot_id=boot_id, since=since, until=until,
                 eval_label=eval_label, negative_label=negative_label, min_samples=min_samples, max_gap_ms=max_gap_ms,
@@ -669,20 +680,23 @@ def compare_models(
             )
             runs.append({
                 "model": path, "calibration_until": detector.calibration_until,
-                "sample_sha256": sample_sha256,
+                **fingerprints,
                 **run,
             })
-    sample_matches = {}
-    for split in ("training", "calibration"):
-        fingerprints = {run["sample_sha256"][split] for run in runs}
-        sample_matches[split] = None if None in fingerprints else len(fingerprints) == 1
+    matches = {}
+    for field in fingerprint_fields:
+        matches[field] = {}
+        for split in splits:
+            digests = {run[field][split] for run in runs}
+            matches[field][split] = None if None in digests else len(digests) == 1
     return {
         "target": {"boot_id": boot_id, "since": since, "until": until},
         "eval_label": eval_label,
         "negative_label": negative_label,
         "same_columns": all(run["columns"] == runs[0]["columns"] for run in runs),
         "same_scored_rows": len({run["scored_mask_sha256"] for run in runs}) == 1,
-        "matching_samples": sample_matches,
+        "matching_samples": matches["sample_sha256"],
+        "matching_sample_keys": matches["sample_keys_sha256"],
         "runs": runs,
     }
 

@@ -374,6 +374,7 @@ class NeuralDetectorTest(unittest.TestCase):
         self.assertTrue(result["same_columns"])
         self.assertTrue(result["same_scored_rows"])
         self.assertEqual(result["matching_samples"], {"training": True, "calibration": True})
+        self.assertEqual(result["matching_sample_keys"], {"training": True, "calibration": True})
         self.assertEqual([run["calibration_until"] for run in result["runs"]], [900, 910])
         self.assertEqual([run["evaluation"]["episode_f1"] for run in result["runs"]], [1.0, 1.0])
         self.assertEqual([run["boots"][0]["samples"] for run in result["runs"]], [2, 2])
@@ -395,6 +396,22 @@ class NeuralDetectorTest(unittest.TestCase):
         comparison = compare_models(self.db, [self.model, alternative], eval_label="fault")
         self.assertEqual([run["scored_samples"] for run in comparison["runs"]], [1, 1])
         self.assertFalse(comparison["same_scored_rows"])
+
+    def test_comparison_distinguishes_identical_values_from_different_boots(self):
+        boot_ids = ("runs-a", "runs-b")
+        with Storage(self.db, SCHEMA) as storage:
+            for boot in boot_ids:
+                storage.insert_samples([self.sample(ts, ts / 4) | {"boot_id": boot} for ts in range(1, 5)])
+                storage.end_label(5, storage.start_label(1, "normal", boot_id=boot))
+        paths = []
+        for boot in boot_ids:
+            path = self.model.with_name(f"{boot}.json")
+            model, metadata = self.train(activation="linear", boot_id=boot, train_until=3, calibration_until=5)
+            save_model(path, model, metadata)
+            paths.append(path)
+        report = compare_models(self.db, paths, eval_label="fault", boot_id=boot_ids[0])
+        self.assertEqual(report["matching_samples"], {"training": True, "calibration": True})
+        self.assertEqual(report["matching_sample_keys"], {"training": False, "calibration": False})
 
     def test_cli_trains_and_persists_the_linear_reference(self):
         with Storage(self.db, SCHEMA) as storage:

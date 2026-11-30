@@ -121,6 +121,7 @@ def export_features(
     decode_throttle: bool = False,
     split_ratios: tuple[float, float, float] | None = None,
     split_by: str = "time",
+    reset_on_split: bool = False,
 ) -> int:
     """Exporte mesures + features dérivées + labels en flux depuis un snapshot lecture seule."""
     if columns is not None and exclude_columns is not None:
@@ -135,6 +136,8 @@ def export_features(
         raise ValueError("--split-by doit valoir 'time' ou 'boot'")
     if split_by == "boot" and split_ratios is None:
         raise ValueError("--split-by boot nécessite --split-ratios")
+    if reset_on_split and split_ratios is None:
+        raise ValueError("--reset-on-split nécessite --split-ratios")
     if split_ratios is not None:
         if len(split_ratios) != 3 or any(not math.isfinite(r) or r < 0 for r in split_ratios):
             raise ValueError("--split-ratios attend 3 nombres finis >= 0 (train val test)")
@@ -243,14 +246,20 @@ def export_features(
 
         # État dans l'ordre d'acquisition, réinitialisé aux frontières temporelles.
         previous: tuple[str, int] | None = None
+        previous_partition: str | None = None
         prev_vals: dict[str, float | None] = {}
         windows: dict[str, _RollingStats] = {}
 
         def emit_sample(values: tuple, labels: list[dict]) -> None:
-            nonlocal previous, prev_vals, windows
+            nonlocal previous, previous_partition, prev_vals, windows
             boot = values[idx_boot]
             ts = values[idx_ts]
-            if starts_sample_segment(previous, boot, ts, max_gap_ms):
+            partition = None
+            if split_ratios is not None:
+                partition = boot_partitions[boot] if split_by == "boot" else _partition(ts, train_end, val_end)
+            if starts_sample_segment(previous, boot, ts, max_gap_ms) or (
+                reset_on_split and partition != previous_partition
+            ):
                 previous = None
                 prev_vals = {}
                 windows = {col: _RollingStats(rolling) for col in selected_metrics} if rolling else {}
@@ -282,9 +291,10 @@ def export_features(
             if has_throttle:
                 decoded = decode_throttle_mask(throttle_val)
                 row_out.extend(decoded[name] for name, _ in THROTTLE_FLAGS)
-            if split_ratios is not None:
-                row_out.append(boot_partitions[boot] if split_by == "boot" else _partition(ts, train_end, val_end))
+            if partition is not None:
+                row_out.append(partition)
             previous = boot, ts
+            previous_partition = partition
 
             if writer is not None:
                 writer.writerow([*row_out, json.dumps(labels, ensure_ascii=False, separators=(",", ":"))])
@@ -338,6 +348,8 @@ def main(argv: Sequence[str] | None = None, *, prog: str | None = None) -> None:
                         help="ajouter une partition train/val/test")
     parser.add_argument("--split-by", choices=("time", "boot"), default="time",
                         help="répartir par horodatage ou par boot complet (défaut : time)")
+    parser.add_argument("--reset-on-split", action="store_true",
+                        help="réinitialiser les features temporelles à chaque changement de partition")
     args = parser.parse_args(argv)
     try:
         boot_id = resolve_boot_id(args.db, boot_id=args.boot_id, latest_boot=args.latest_boot)
@@ -350,7 +362,7 @@ def main(argv: Sequence[str] | None = None, *, prog: str | None = None) -> None:
                 rolling=args.rolling, deltas=args.deltas, max_gap_ms=args.max_gap_ms,
                 decode_throttle=args.decode_throttle,
                 split_ratios=tuple(args.split_ratios) if args.split_ratios else None,
-                split_by=args.split_by,
+                split_by=args.split_by, reset_on_split=args.reset_on_split,
             )
             target.flush()
     except (ValueError, OSError, sqlite3.Error) as exc:

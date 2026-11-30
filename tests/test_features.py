@@ -132,6 +132,18 @@ class FeatureEngineeringTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             export_features(self.db, io.StringIO(), split_ratios=(0.0, 0.0, 0.0))
 
+        isolated = io.StringIO()
+        export_features(
+            self.db, isolated, fmt="jsonl", columns=["temp_c"], deltas=True, rolling=2,
+            split_ratios=(0.6, 0.2, 0.2), reset_on_split=True,
+        )
+        rows = [json.loads(line) for line in isolated.getvalue().splitlines()]
+        self.assertEqual([row["split"] for row in rows], splits)
+        self.assertEqual([index for index, row in enumerate(rows) if row["temp_c_delta"] is None], [0, 6, 8])
+        self.assertEqual([rows[index]["temp_c_roll2_mean"] for index in (0, 6, 8)], [40.0, 46.0, 48.0])
+        with self.assertRaisesRegex(ValueError, "--reset-on-split nécessite --split-ratios"):
+            export_features(self.db, io.StringIO(), reset_on_split=True)
+
     def test_exclude_columns_drops_selected_metrics_and_rejects_columns_conflict(self):
         self.storage.insert_samples([{"ts": 1000, "boot_id": "a", "temp_c": 42.0, "gpu_throttle_mask": 0.0}])
         out = io.StringIO()

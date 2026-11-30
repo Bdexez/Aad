@@ -279,6 +279,23 @@ class NeuralDetectorTest(unittest.TestCase):
         self.assertGreater(highest.threshold, summary["threshold"])
         self.assertEqual(highest_summary["calibration_alerts"], 0)
 
+        repeat = [
+            "autoencoder", "calibrate", "--db", str(self.db), "--model", str(recalibrated_path),
+            "--boot", "other", "--calibration-since", "900", "--calibration-until", "910",
+        ]
+        for expected_exclusions, options, count in [
+            (["fault"], [], 2),
+            ([], ["--clear-excluded-labels"], 3),
+        ]:
+            with self.subTest(options=options), redirect_stdout(io.StringIO()) as out:
+                target = self.model.with_name(f"repeat-{count}.json")
+                main([*repeat, *options, "--output", str(target)])
+                repeated = json.loads(out.getvalue())
+                self.assertEqual(repeated["quantile"], 0.5)
+                self.assertEqual(repeated["calibration_scope"]["label"], "new-normal")
+                self.assertEqual(repeated["calibration_scope"]["excluded_labels"], expected_exclusions)
+                self.assertEqual(repeated["calibration"]["used"], count)
+
     def test_excludes_fault_annotations_from_both_normal_windows(self):
         with Storage(self.db, SCHEMA) as storage:
             for ts, boot in [(100, "boot"), (101, "other"), (600, "boot")]:

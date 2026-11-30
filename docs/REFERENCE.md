@@ -439,6 +439,9 @@ cutoff through the new `--calibration-until` value, exclusive. Pass
 `--calibration-since` to choose another start at or beyond the end of training.
 The new artifact records the calibration window and label scope, the sampled
 data fingerprint, and the observed alert rate.
+By default, recalibration uses the model's recorded normal label, exclusions
+and quantile. Pass `--normal-label`, `--exclude-label` or `--quantile` to
+override those settings. `--clear-excluded-labels` clears the recorded list.
 
 See the [README command examples](../README.md#neural-anomaly-detection).
 

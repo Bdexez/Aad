@@ -294,10 +294,10 @@ def recalibrate_detector(
     *,
     calibration_until: int,
     calibration_since: int | None = None,
-    normal_label: str = "normal",
-    exclude_labels: Sequence[str] = (),
+    normal_label: str | None = None,
+    exclude_labels: Sequence[str] | None = None,
     boot_id: str | None = None,
-    quantile: float = 0.99,
+    quantile: float | None = None,
     sample_limit: int = 10_000,
     seed: int = 0,
 ) -> tuple[NeuralDetector, dict]:
@@ -309,6 +309,21 @@ def recalibrate_detector(
     train_until = original.get("train_until")
     if type(train_until) is int and calibration_since < train_until:
         raise ValueError("--calibration-since doit être postérieur ou égal à la fin de l'entraînement")
+    saved_scope = original.get("calibration_scope")
+    if not isinstance(saved_scope, dict):
+        saved_scope = original
+    if normal_label is None:
+        saved_label = saved_scope.get("label")
+        normal_label = saved_label if isinstance(saved_label, str) and saved_label.strip() else "normal"
+    if exclude_labels is None:
+        saved_exclusions = saved_scope.get("excluded_labels")
+        exclude_labels = (
+            saved_exclusions if isinstance(saved_exclusions, list)
+            and all(isinstance(name, str) and name.strip() for name in saved_exclusions) else ()
+        )
+    if quantile is None:
+        saved_quantile = original.get("quantile")
+        quantile = saved_quantile if type(saved_quantile) in (float, int) and 0 < saved_quantile <= 1 else 0.99
     normal_label = _normalize_label(normal_label, "--normal-label")
     excluded_labels = _excluded_labels(exclude_labels)
     if normal_label in excluded_labels:
@@ -695,14 +710,21 @@ def main(argv: Sequence[str] | None = None, *, prog: str | None = None) -> None:
     train.add_argument("--decoder-width", type=int, help="ajouter une couche tanh de cette largeur au décodeur")
     train.add_argument("--epochs", type=int, help=f"nombre d'époques tanh (défaut : {DEFAULT_EPOCHS})")
     calibrate.add_argument("--calibration-since", type=int, help="début inclusif (défaut : ancienne fin de calibration)")
+    train.add_argument("--exclude-label", action="append", default=[], help="retirer un label, option répétable")
+    exclusions = calibrate.add_mutually_exclusive_group()
+    exclusions.add_argument("--exclude-label", action="append", help="remplacer les labels exclus, option répétable")
+    exclusions.add_argument("--clear-excluded-labels", dest="exclude_label", action="store_const", const=(),
+                            help="effacer les exclusions du modèle au recalibrage")
     for sub in (train, calibrate):
-        sub.add_argument("--normal-label", default="normal", help="label des mesures normales (défaut : normal)")
-        sub.add_argument("--exclude-label", action="append", default=[], help="retirer un label, option répétable")
+        default = "celui du modèle" if sub is calibrate else "normal"
+        sub.add_argument("--normal-label", help=f"label des mesures normales (défaut : {default})")
         sub.add_argument("--calibration-until", type=int, required=True, help="fin exclusive de la calibration en epoch ms")
-        sub.add_argument("--quantile", type=float, default=0.99, help="quantile de calibration dans ]0, 1] (défaut : 0.99)")
+        default = "celui du modèle" if sub is calibrate else "0.99"
+        sub.add_argument("--quantile", type=float, help=f"quantile de calibration dans ]0, 1] (défaut : {default})")
         sub.add_argument("--sample-limit", type=int, default=10_000, help="mesures conservées par fenêtre (défaut : 10000)")
         sub.add_argument("--seed", type=int, default=0, help="graine pour l'échantillonnage")
         sub.add_argument("--output", required=True, help="nouveau fichier modèle JSON, ou - pour stdout")
+    train.set_defaults(normal_label="normal", quantile=0.99)
 
     for sub in (calibrate, score, inspect):
         sub.add_argument("--model", type=pathlib.Path, required=True, help="fichier modèle JSON")

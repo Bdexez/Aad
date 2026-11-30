@@ -441,26 +441,30 @@ def score_detector(
     boot_counts: defaultdict[str, Counter[str]] = defaultdict(Counter)
     confusion: Counter[tuple[int, int | None]] = Counter()
     boot_confusion: defaultdict[str, Counter[tuple[int, int | None]]] = defaultdict(Counter)
+    episode_confusion: Counter[tuple[int, int | None]] = Counter()
     eval_scores: list[tuple[float, bool]] = []
     episodes: list[dict] = []
     episode: dict | None = None
     episode_start_key = episode_end_key = 0
-    episode_has_truth = episode_has_positive = False
+    episode_labels: Counter[int] = Counter()
     evaluated_episodes = 0
     positive_runs: list[tuple[str, int, int]] = []
     previous: tuple[str, int] | None = None
 
     def finish_episode() -> None:
-        nonlocal episode, episode_has_truth, episode_has_positive, evaluated_episodes
+        nonlocal episode, evaluated_episodes
         if episode is None:
             return
-        if episode["sample_count"] >= min_samples:
+        accepted = episode["sample_count"] >= min_samples
+        if accepted:
             episodes.append(episode)
-            evaluated_episodes += int(episode_has_truth)
-            if episode_has_positive:
+            evaluated_episodes += int(bool(episode_labels))
+            if episode_labels[1]:
                 positive_runs.append((episode["boot_id"], episode_start_key, episode_end_key))
+        for classification, count in episode_labels.items():
+            episode_confusion[classification, int(accepted)] += count
         episode = None
-        episode_has_truth = episode_has_positive = False
+        episode_labels.clear()
 
     np = _numpy()
     episode_eval = {}
@@ -548,8 +552,10 @@ def score_detector(
                         episode["sample_count"] += 1
                         if score > episode["peak_rmse"]:
                             episode.update(peak_rmse=score, top_sensor=sensor)
-                        episode_has_truth |= classification is not None
-                        episode_has_positive |= bool(classification)
+                        if classification is not None:
+                            episode_labels[classification] += 1
+                    elif classification is not None:
+                        episode_confusion[classification, prediction] += 1
                     previous = boot, ts
                 if writer is not None:
                     record = [ts, boot, sample_id, score, sensor, prediction, classification]
@@ -615,6 +621,8 @@ def score_detector(
             "pr_auc": pr_auc,
             **episode_eval,
         }
+        if min_samples is not None:
+            result["evaluation"]["episode_gated_samples"] = _sample_confusion(episode_confusion)
     return result
 
 

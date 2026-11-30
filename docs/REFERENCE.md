@@ -423,6 +423,8 @@ steps end an episode. `--max-gap-ms` also splits episodes after a longer gap.
 An evaluated episode must contain at least one measurement with a known class.
 Episode recall counts annotated windows that contain at least one target
 measurement, and matching uses the samples that make up each episode.
+The evaluation also reports `episode_gated_samples`, a second set of sample
+metrics where a positive prediction must belong to a qualifying episode.
 
 `--event-margin-ms` includes hardware and kernel events near each episode.
 `--export-labels FILE` produces boot-scoped candidate annotations for

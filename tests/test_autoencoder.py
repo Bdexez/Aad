@@ -139,6 +139,9 @@ class NeuralDetectorTest(unittest.TestCase):
         self.assertEqual((evaluation["detected_episodes"], evaluation["evaluated_episodes"]), (3, 2))
         self.assertEqual(evaluation["episode_f1"], 0.5)
         self.assertEqual(evaluation["conflicting_samples"], 2)
+        self.assertEqual((evaluation["tp"], evaluation["fp"], evaluation["fn"]), (1, 2, 1))
+        gated = evaluation["episode_gated_samples"]
+        self.assertEqual((gated["tp"], gated["fp"], gated["fn"]), (1, 1, 1))
         first_boot, second_boot = [boot["evaluation"] for boot in report["boots"]]
         self.assertEqual((first_boot["tp"], first_boot["fp"], first_boot["fn"]), (1, 1, 1))
         self.assertEqual((second_boot["tp"], second_boot["fp"], second_boot["fn"]), (0, 1, 0))

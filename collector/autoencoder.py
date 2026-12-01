@@ -422,6 +422,7 @@ def score_detector(
     confusion: Counter[tuple[int, int | None]] = Counter()
     boot_confusion: defaultdict[str, Counter[tuple[int, int | None]]] = defaultdict(Counter)
     episode_confusion: Counter[tuple[int, int | None]] = Counter()
+    boot_episode_confusion: defaultdict[str, Counter[tuple[int, int | None]]] = defaultdict(Counter)
     eval_scores: list[tuple[float, bool]] = []
     episodes: list[dict] = []
     episode: dict | None = None
@@ -443,6 +444,8 @@ def score_detector(
                 positive_runs.append((episode["boot_id"], episode_start_key, episode_end_key))
         for classification, count in episode_labels.items():
             episode_confusion[classification, int(accepted)] += count
+            if by_boot:
+                boot_episode_confusion[episode["boot_id"]][classification, int(accepted)] += count
         episode = None
         episode_labels.clear()
 
@@ -536,6 +539,8 @@ def score_detector(
                             episode_labels[classification] += 1
                     elif classification is not None:
                         episode_confusion[classification, prediction] += 1
+                        if by_boot:
+                            boot_episode_confusion[boot][classification, prediction] += 1
                     previous = boot, ts
                 if writer is not None:
                     record = [ts, boot, sample_id, score, sensor, prediction, classification]
@@ -579,6 +584,8 @@ def score_detector(
             details = {"boot_id": boot, **_score_coverage(counts["samples"], counts["scored"], counts["anomalous"])}
             if eval_label is not None:
                 details["evaluation"] = _sample_confusion(boot_confusion[boot])
+                if min_samples is not None:
+                    details["evaluation"]["episode_gated_samples"] = _sample_confusion(boot_episode_confusion[boot])
             result["boots"].append(details)
     if min_samples is not None:
         result.update(

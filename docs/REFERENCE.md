@@ -369,6 +369,8 @@ Candidate annotations written by `--export-labels` retain the detected episode's
 `--include-residuals` adds signed per-sensor z-scores to that CSV, including
 measurements whose direction contributes zero to the aggregate score.
 `--check-model` reports schema compatibility and finite observation counts in the target window.
+Detection reports list the fitted sensors and fingerprint the scoring mask in
+acquisition order within each boot.
 
 ### Neural autoencoder
 

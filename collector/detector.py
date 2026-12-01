@@ -15,6 +15,7 @@ from collections.abc import Sequence
 from contextlib import nullcontext
 import csv
 from dataclasses import dataclass
+from hashlib import sha256
 import json
 import math
 import pathlib
@@ -390,6 +391,8 @@ def detect_anomalies(
     if load_model is not None and exclude_labels:
         raise ValueError("--exclude-label s'applique à l'ajustement d'une nouvelle référence")
 
+    scoring_mask = sha256()
+    mask_chunk = bytearray()
     with read_snapshot(db) as conn:
         scoped_labels = has_label_boot_id(conn)
         base_where, base_params = _scoped_where(
@@ -586,6 +589,10 @@ def detect_anomalies(
                     fitted, values, active_group=active_group, control_value=ctrl_val,
                     direction=direction, contributions=z_obs, signed_residuals=signed_residuals,
                 )
+                mask_chunk.append(sample is not None)
+                if len(mask_chunk) == 4096:
+                    scoring_mask.update(mask_chunk)
+                    mask_chunk.clear()
                 if sample is not None:
                     scored_samples += 1
                     max_abs, rms_z, top_sensor = sample
@@ -674,8 +681,11 @@ def detect_anomalies(
             json.dump(candidates, stream, ensure_ascii=False, indent=2)
             stream.write("\n")
 
+    scoring_mask.update(mask_chunk)
     result = {
         "baseline": baseline_meta,
+        "columns": [feature.column for feature in fitted],
+        "scored_mask_sha256": scoring_mask.hexdigest(),
         "target": {
             "label": target_label,
             "boot_id": boot_id,

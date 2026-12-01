@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from contextlib import redirect_stderr, redirect_stdout
+from hashlib import sha256
 import io
 import json
 import math
@@ -59,6 +60,8 @@ class BaselineDetectorTest(unittest.TestCase):
         self.assertEqual(res["baseline"]["samples"], 10)
         self.assertEqual(res["baseline"]["features_used"], 2)
         self.assertEqual(res["baseline"]["features_skipped"], ["stuck"])
+        self.assertEqual(res["columns"], ["temp_c", "fan_rpm"])
+        self.assertEqual(res["scored_mask_sha256"], sha256(bytes([1] * 7)).hexdigest())
         self.assertEqual(len(res["episodes"]), 1)
 
         ep = res["episodes"][0]

@@ -371,6 +371,8 @@ measurements whose direction contributes zero to the aggregate score.
 `--check-model` reports schema compatibility and finite observation counts in the target window.
 Detection reports list the fitted sensors and fingerprint the scoring mask in
 acquisition order within each boot.
+Use `--by-boot` for coverage and alert rates for each boot. JSON evaluation
+includes sample classification metrics for each boot.
 
 ### Neural autoencoder
 

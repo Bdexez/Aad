@@ -91,6 +91,26 @@ class BaselineDetectorTest(unittest.TestCase):
         events = res["episodes"][0]["events"]
         self.assertEqual([(e["ts"], e["kind"]) for e in events], [(15500, "thermal_trip"), (16000, "mce")])
 
+    def test_scoring_reports_coverage_and_episode_filtered_metrics_by_boot(self):
+        self.seed_experiment()
+        self.storage.insert_samples([
+            {"ts": 20000, "boot_id": "b", "temp_c": 90.0},
+            {"ts": 21000, "boot_id": "b"},
+        ])
+        args = [
+            "--db", str(self.db), "--baseline-label", "normal", "--since", "11000",
+            "--eval-label", "airflow_blocked", "--by-boot",
+        ]
+        with redirect_stdout(io.StringIO()) as out:
+            detector_module.main([*args, "--json"])
+        first, second = json.loads(out.getvalue())["boots"]
+        self.assertEqual((first["boot_id"], first["anomalous_samples"], first["evaluation"]["tp"]), ("a", 4, 4))
+        self.assertEqual((second["boot_id"], second["scored_samples"], second["anomalous_samples"]), ("b", 1, 0))
+        self.assertEqual((second["evaluation"]["tn"], second["evaluation"]["scored_only"]["tn"]), (2, 1))
+        with redirect_stdout(io.StringIO()) as out:
+            detector_module.main(args)
+        self.assertIn("boot=b couverture=1/2 alertes=0", out.getvalue())
+
     def test_event_margin_stays_within_sqlite_timestamp_bounds(self):
         self.seed_experiment()
         limit = (1 << 63) - 1

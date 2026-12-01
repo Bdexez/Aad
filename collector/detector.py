@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import argparse
 from bisect import bisect_right
-from collections import deque
+from collections import Counter, defaultdict, deque
 from collections.abc import Sequence
 from contextlib import nullcontext
 import csv
@@ -24,7 +24,7 @@ import statistics
 
 from .analysis_core import (
     _MAD_SCALE, _attach_episode_events, _episode_metrics, _f1_metrics, _finite_condition, _is_finite_number,
-    _numeric_metrics, _quantile, _roc_pr_auc, _select_columns,
+    _numeric_metrics, _quantile, _roc_pr_auc, _sample_confusion, _score_coverage, _select_columns,
 )
 from .database import (
     SnapshotSource, _evaluation_labels, _excluded_labels, _label_exists_clause, _normalize_label, _scoped_where,
@@ -355,6 +355,7 @@ def detect_anomalies(
     include_residuals: bool = False,
     export_labels: str | pathlib.Path | None = None,
     label_name: str = "candidate_anomaly",
+    by_boot: bool = False,
 ) -> dict:
     """Ajuste ou charge une référence robuste et détecte les épisodes anormaux."""
     if score_mode not in ("max", "rms"):
@@ -393,6 +394,8 @@ def detect_anomalies(
 
     scoring_mask = sha256()
     mask_chunk = bytearray()
+    boot_counts: defaultdict[str, Counter[str]] = defaultdict(Counter)
+    boot_confusion: defaultdict[str, Counter[tuple[int, int | None]]] = defaultdict(Counter)
     with read_snapshot(db) as conn:
         scoped_labels = has_label_boot_id(conn)
         base_where, base_params = _scoped_where(
@@ -503,8 +506,14 @@ def detect_anomalies(
             nonlocal run_eval_pos, run_eval_neg, run_contrib, anomalous_samples, evaluated_episodes, tp, fp, fn, tn
             if run_len == 0:
                 return
-            if run_len >= min_samples:
+            accepted = run_len >= min_samples
+            if by_boot and eval_label is not None:
+                boot_confusion[run_boot][1, int(accepted)] += run_eval_pos
+                boot_confusion[run_boot][0, int(accepted)] += run_eval_neg
+            if accepted:
                 anomalous_samples += run_len
+                if by_boot:
+                    boot_counts[run_boot]["anomalous"] += run_len
                 if eval_label is not None:
                     tp += run_eval_pos
                     fp += run_eval_neg
@@ -609,6 +618,12 @@ def detect_anomalies(
                     top_sensor = ""
 
                 exceeds = sample is not None and sample_score >= threshold
+                if by_boot:
+                    boot_counts[boot]["samples"] += 1
+                    boot_counts[boot]["scored"] += int(sample is not None)
+                    if not exceeds and truth is not None:
+                        prediction = None if sample is None else 0
+                        boot_confusion[boot][int(truth), prediction] += 1
                 if scores_writer is not None:
                     record = [
                         ts,
@@ -704,6 +719,13 @@ def detect_anomalies(
         "min_samples": min_samples,
         "episodes": episodes,
     }
+    if by_boot:
+        result["boots"] = []
+        for boot, counts in sorted(boot_counts.items(), key=lambda item: str(item[0])):
+            details = {"boot_id": boot, **_score_coverage(counts["samples"], counts["scored"], counts["anomalous"])}
+            if eval_label is not None:
+                details["evaluation"] = _sample_confusion(boot_confusion[boot])
+            result["boots"].append(details)
     if eval_label is not None:
         roc_auc, pr_auc = _roc_pr_auc(eval_scores)
         result["evaluation"] = {
@@ -1230,6 +1252,7 @@ def main(argv: Sequence[str] | None = None, *, prog: str | None = None) -> None:
     parser.add_argument("--target-label", help="limiter la cible à un label")
     parser.add_argument("--eval-label", help="évaluer précision/rappel/F1 face à un label terrain")
     parser.add_argument("--negative-label", help="limiter l'évaluation aux mesures portant un des deux labels")
+    parser.add_argument("--by-boot", action="store_true", help="détailler la couverture et le taux d'alertes par boot")
     parser.add_argument("--columns", nargs="+", help="sous-ensemble de métriques numériques")
     parser.add_argument("--exclude-columns", nargs="+", help="métriques numériques à exclure du scoring")
     parser.add_argument("--control-for", help="métrique de charge/contexte utilisée pour le scoring par résidus")
@@ -1306,8 +1329,8 @@ def main(argv: Sequence[str] | None = None, *, prog: str | None = None) -> None:
         args.tune_threshold, args.benchmark, args.calibrate_quantile is not None,
         args.check_model, args.inspect_model,
     ))
-    if alternate_mode and any(option is not None for option in score_only_options):
-        parser.error("--save-model, --export-scores et --export-labels s'appliquent au mode détection")
+    if alternate_mode and (args.by_boot or any(option is not None for option in score_only_options)):
+        parser.error("--by-boot, --save-model, --export-scores et --export-labels s'appliquent au mode détection")
 
     try:
         if args.output != "-":
@@ -1409,6 +1432,7 @@ def main(argv: Sequence[str] | None = None, *, prog: str | None = None) -> None:
                 include_residuals=args.include_residuals,
                 export_labels=args.export_labels,
                 label_name=args.label_name,
+                by_boot=args.by_boot,
             )
     except (ValueError, OSError, sqlite3.Error) as exc:
         parser.error(str(exc))
@@ -1496,6 +1520,13 @@ def main(argv: Sequence[str] | None = None, *, prog: str | None = None) -> None:
         print(f"Cible     : {tgt['samples']} mesures, {tgt['anomalous_samples']} anormale(s) ({pct})", file=stream)
         if tgt["unscored_samples"]:
             print(f"            {tgt['unscored_samples']} mesure(s) sans score", file=stream)
+        for boot in result.get("boots", []):
+            rate = "n/a" if boot["alert_rate"] is None else f"{boot['alert_rate']:.1%}"
+            print(
+                f"  boot={boot['boot_id']} couverture={boot['scored_samples']}/{boot['samples']} "
+                f"alertes={boot['anomalous_samples']} ({rate})",
+                file=stream,
+            )
         print(f"Épisodes  : {len(result['episodes'])} (seuil z >= {result['threshold']}, min {result['min_samples']} mesures)", file=stream)
         for idx, ep in enumerate(result["episodes"], 1):
             contribs = ", ".join(

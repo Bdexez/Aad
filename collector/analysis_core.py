@@ -6,6 +6,7 @@ modules d'analyse, de détection d'anomalies et de rapport HTML.
 
 from __future__ import annotations
 
+from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass
 import math
@@ -297,6 +298,26 @@ def _f1_metrics(tp: int, fp: int, fn: int, tn: int) -> dict:
         "tp": tp, "fp": fp, "fn": fn, "tn": tn,
         "precision": precision, "recall": recall, "f1": f1,
         "false_positive_rate": false_positive_rate,
+    }
+
+
+def _score_coverage(samples: int, scored: int, anomalous: int) -> dict:
+    return {
+        "samples": samples,
+        "scored_samples": scored,
+        "unscored_samples": samples - scored,
+        "anomalous_samples": anomalous,
+        "alert_rate": anomalous / scored if scored else None,
+    }
+
+
+def _sample_confusion(counts: Counter[tuple[int, int | None]]) -> dict:
+    tp, fp, fn, tn = counts[1, 1], counts[0, 1], counts[1, 0], counts[0, 0]
+    unscored_positives, unscored_negatives = counts[1, None], counts[0, None]
+    return {
+        "unscored_positives": unscored_positives,
+        **_f1_metrics(tp, fp, fn + unscored_positives, tn + unscored_negatives),
+        "scored_only": _f1_metrics(tp, fp, fn, tn),
     }
 
 

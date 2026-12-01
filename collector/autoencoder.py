@@ -18,8 +18,8 @@ import sys
 from typing import TextIO
 
 from .analysis_core import (
-    _attach_episode_events, _episode_metrics, _f1_metrics, _is_finite_number, _numeric_metrics, _quantile, _roc_pr_auc,
-    _select_columns,
+    _attach_episode_events, _episode_metrics, _is_finite_number, _numeric_metrics, _quantile, _roc_pr_auc,
+    _sample_confusion, _score_coverage, _select_columns,
 )
 from .database import (
     SnapshotSource, _evaluation_labels, _excluded_labels, _label_exists_clause, _normalize_label, _scoped_where,
@@ -372,26 +372,6 @@ def recalibrate_detector(
         existing = original.get(field)
         metadata[field] = {**existing, "calibration": value} if isinstance(existing, dict) else {"calibration": value}
     return replace(detector, threshold=threshold, calibration_until=calibration_until), metadata
-
-
-def _score_coverage(samples: int, scored: int, anomalous: int) -> dict:
-    return {
-        "samples": samples,
-        "scored_samples": scored,
-        "unscored_samples": samples - scored,
-        "anomalous_samples": anomalous,
-        "alert_rate": anomalous / scored if scored else None,
-    }
-
-
-def _sample_confusion(counts: Counter[tuple[int, int | None]]) -> dict:
-    tp, fp, fn, tn = counts[1, 1], counts[0, 1], counts[1, 0], counts[0, 0]
-    unscored_positives, unscored_negatives = counts[1, None], counts[0, None]
-    return {
-        "unscored_positives": unscored_positives,
-        **_f1_metrics(tp, fp, fn + unscored_positives, tn + unscored_negatives),
-        "scored_only": _f1_metrics(tp, fp, fn, tn),
-    }
 
 
 def score_detector(

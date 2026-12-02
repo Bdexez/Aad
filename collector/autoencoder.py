@@ -666,7 +666,8 @@ def compare_models(
     if eval_label is None:
         raise ValueError("renseignez --eval-label pour comparer les modèles")
     loaded = [(str(path), *_load_model_with_metadata(path)) for path in models]
-    if since is None:
+    default_since = since is None
+    if default_since:
         since = max(detector.calibration_until for _, detector, _ in loaded)
     validate_time_range(since, until)
 
@@ -677,7 +678,18 @@ def compare_models(
         "boot_id": boot_id, "since": since, "until": until, "eval_label": eval_label, "negative_label": negative_label,
         "min_samples": min_samples, "max_gap_ms": max_gap_ms, "by_boot": by_boot,
     }
+    baseline = None
     with read_snapshot(db) as conn:
+        if statistical_model is not None:
+            baseline = detect_anomalies(
+                conn, load_model=statistical_model, **scoring_options, respect_baseline_end=default_since,
+                threshold=4.0 if statistical_threshold is None else statistical_threshold,
+                score_mode="max" if statistical_score_mode is None else statistical_score_mode,
+                direction="both" if statistical_direction is None else statistical_direction,
+                smooth=1 if statistical_smooth is None else statistical_smooth,
+            )
+            since = baseline["target"]["window"]["since"]
+            scoring_options["since"] = since
         for path, detector, training in loaded:
             fingerprints = {}
             for field in fingerprint_fields:
@@ -692,25 +704,18 @@ def compare_models(
                 **fingerprints,
                 **run,
             })
-        if statistical_model is not None:
-            baseline = detect_anomalies(
-                conn, load_model=statistical_model, **scoring_options,
-                threshold=4.0 if statistical_threshold is None else statistical_threshold,
-                score_mode="max" if statistical_score_mode is None else statistical_score_mode,
-                direction="both" if statistical_direction is None else statistical_direction,
-                smooth=1 if statistical_smooth is None else statistical_smooth,
-            )
-            target = baseline.pop("target")
-            for entry in [baseline, *baseline.get("boots", [])]:
-                evaluation = entry["evaluation"]
-                evaluation["episode_gated_samples"] = {field: evaluation[field] for field in _SAMPLE_EVALUATION_FIELDS}
-            runs.append({
-                "model": str(statistical_model), "kind": "statistical", "calibration_until": None,
-                **{field: dict.fromkeys(splits) for field in fingerprint_fields},
-                **_score_coverage(target["samples"], target["scored_samples"], target["anomalous_samples"]),
-                "episode_samples": target["anomalous_samples"],
-                **baseline,
-            })
+    if baseline is not None:
+        target = baseline.pop("target")
+        for entry in [baseline, *baseline.get("boots", [])]:
+            evaluation = entry["evaluation"]
+            evaluation["episode_gated_samples"] = {field: evaluation[field] for field in _SAMPLE_EVALUATION_FIELDS}
+        runs.append({
+            "model": str(statistical_model), "kind": "statistical", "calibration_until": None,
+            **{field: dict.fromkeys(splits) for field in fingerprint_fields},
+            **_score_coverage(target["samples"], target["scored_samples"], target["anomalous_samples"]),
+            "episode_samples": target["anomalous_samples"],
+            **baseline,
+        })
     matches = {}
     for field in fingerprint_fields:
         matches[field] = {}

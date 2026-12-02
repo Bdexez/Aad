@@ -29,7 +29,7 @@ from .analysis_core import (
 from .database import (
     SnapshotSource, _evaluation_labels, _excluded_labels, _label_exists_clause, _normalize_label, _scoped_where,
     exclusive_timestamp_end, has_label_boot_id, read_snapshot, resolve_boot_id, resolve_last_minutes,
-    sample_filter_sql, starts_sample_segment, validate_time_range,
+    sample_filter_sql, starts_sample_segment, validate_epoch_ms, validate_time_range,
 )
 from .export import _output, _read_json, _validate_output_paths
 from .storage import quote_identifier
@@ -356,6 +356,7 @@ def detect_anomalies(
     export_labels: str | pathlib.Path | None = None,
     label_name: str = "candidate_anomaly",
     by_boot: bool = False,
+    respect_baseline_end: bool = False,
 ) -> dict:
     """Ajuste ou charge une référence robuste et détecte les épisodes anormaux."""
     if score_mode not in ("max", "rms"):
@@ -402,9 +403,6 @@ def detect_anomalies(
             boot_id=baseline_boot, since=baseline_since, until=baseline_until, label=baseline_label,
             boot_scoped=scoped_labels, exclude_labels=exclude_labels,
         )
-        target_where, target_params = _scoped_where(
-            boot_id=boot_id, since=since, until=until, label=target_label, boot_scoped=scoped_labels,
-        )
         metrics, order_col = _numeric_metrics(conn)
         numeric_names = [name for name, _ in metrics]
         all_cols = {f[1] for f in conn.execute("PRAGMA table_info(samples)").fetchall()}
@@ -413,6 +411,19 @@ def detect_anomalies(
         grouped_fitted: dict[str, dict[str, FeatureBaseline]] = {}
         if load_model is not None:
             loaded_meta, loaded_features, loaded_grouped = load_baseline_model(load_model)
+            if respect_baseline_end:
+                window = loaded_meta.get("window")
+                fitting_end = window.get("until") if isinstance(window, dict) else None
+                last_sample_ts = loaded_meta.get("last_sample_ts")
+                limits = [value for value in (since, fitting_end) if type(value) is int]
+                if type(last_sample_ts) is int:
+                    validate_epoch_ms(last_sample_ts, "dernier horodatage de la référence")
+                    next_ts = exclusive_timestamp_end(last_sample_ts)
+                    if next_ts is None:
+                        raise ValueError("aucune fenêtre d'évaluation après le dernier échantillon de référence")
+                    limits.append(next_ts)
+                since = max(limits, default=None)
+                validate_time_range(since, until)
             control_for = loaded_meta.get("control_for")
             group_by = loaded_meta.get("group_by")
             if control_for is not None and control_for not in numeric_names:
@@ -459,6 +470,9 @@ def detect_anomalies(
                 ).fetchone()
                 save_baseline_model(save_model, baseline_meta, fitted, grouped_lists or None)
 
+        target_where, target_params = _scoped_where(
+            boot_id=boot_id, since=since, until=until, label=target_label, boot_scoped=scoped_labels,
+        )
         projection = ", ".join(f"s.{quote_identifier(fb.column)}" for fb in fitted)
         control_select = f", s.{quote_identifier(control_for)}" if control_for is not None else ""
         group_select = f", s.{quote_identifier(group_by)}" if group_by is not None else ""

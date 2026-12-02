@@ -422,25 +422,26 @@ class NeuralDetectorTest(unittest.TestCase):
     def test_comparison_scores_statistical_and_neural_models_on_one_snapshot(self):
         baseline_path = self.model.with_name("baseline.json")
         detect_anomalies(
-            self.db, baseline_label="normal", baseline_until=600, columns=self.columns,
+            self.db, baseline_label="normal", baseline_until=905, columns=self.columns,
             since=900, save_model=baseline_path,
         )
-        self.assertEqual(json.loads(baseline_path.read_text())["baseline"]["last_sample_ts"], 512)
+        self.assertEqual(json.loads(baseline_path.read_text())["baseline"]["last_sample_ts"], 665)
         neural, training = self.train(activation="linear")
         save_model(self.model, neural, training)
         with Storage(self.db, SCHEMA) as active:
             active.insert_samples([
-                self.sample(900, 0), self.sample(901, 0, temp_shift=100), self.sample(902, 0, temp_shift=100),
-                {"ts": 903, "boot_id": "boot", "temp_c": 50},
+                self.sample(900, 0), self.sample(905, 0),
+                self.sample(906, 0, temp_shift=100), self.sample(907, 0, temp_shift=100),
+                {"ts": 908, "boot_id": "boot", "temp_c": 50},
             ])
-            active.end_label(903, active.start_label(901, "fault", boot_id="boot"))
+            active.end_label(908, active.start_label(906, "fault", boot_id="boot"))
 
-            def insert_after_neural_score(db, detector, **scope):
-                result = score_detector(db, detector, **scope)
-                active.insert_samples([self.sample(904, 0)])
+            def insert_after_statistical_score(db, **scope):
+                result = detect_anomalies(db, **scope)
+                active.insert_samples([self.sample(909, 0)])
                 return result
 
-            with patch.object(autoencoder_module, "score_detector", insert_after_neural_score), \
+            with patch.object(autoencoder_module, "detect_anomalies", insert_after_statistical_score), \
                  redirect_stdout(io.StringIO()) as out:
                 main([
                     "autoencoder", "compare", "--db", str(self.db), "--models", str(self.model),
@@ -448,7 +449,7 @@ class NeuralDetectorTest(unittest.TestCase):
                     "--statistical-score-mode", "rms", "--eval-label", "fault", "--min-samples", "2", "--by-boot",
                 ])
         report = json.loads(out.getvalue())
-        self.assertEqual(report["target"]["since"], 900)
+        self.assertEqual(report["target"]["since"], 905)
         self.assertTrue(report["same_columns"])
         self.assertFalse(report["same_scored_rows"])
         first, second = report["runs"]
@@ -460,6 +461,11 @@ class NeuralDetectorTest(unittest.TestCase):
             self.assertEqual(run["evaluation"]["episode_f1"], 1.0)
             self.assertEqual(run["evaluation"]["episode_gated_samples"]["f1"], 1.0)
             self.assertEqual(run["boots"][0]["evaluation"]["episode_gated_samples"]["f1"], 1.0)
+        explicit = compare_models(
+            self.db, [self.model], statistical_model=baseline_path, eval_label="fault", since=900, until=905,
+        )
+        self.assertEqual(explicit["target"]["since"], 900)
+        self.assertEqual([run["samples"] for run in explicit["runs"]], [1, 1])
 
     def test_cli_trains_and_persists_the_linear_reference(self):
         with Storage(self.db, SCHEMA) as storage:

@@ -164,7 +164,7 @@ aad autoencoder compare --db data/metrics.db --models data/pca.json data/autoenc
 
 The comparison uses a single SQLite snapshot and starts at the latest calibration cutoff by default. It reports whether the sensor lists and sampled training and calibration inputs match. Pass `--min-samples` and optionally `--max-gap-ms` to compare models with the same episode grouping rules.
 
-Add `--statistical-model data/baseline.json` to evaluate a saved statistical baseline alongside one or more autoencoders. Set `--statistical-threshold` to the baseline's operating threshold and use `--since` to choose a holdout window after both fitting periods.
+Add `--statistical-model data/baseline.json` to evaluate a saved statistical baseline alongside one or more autoencoders. Set `--statistical-threshold` to the baseline's operating threshold. The default comparison window also respects the statistical model's recorded fitting dates. Use `--since` to select an explicit start.
 
 Use `aad autoencoder calibrate` to update a saved model's threshold on new normal-labelled measurements while keeping its learned weights.
 

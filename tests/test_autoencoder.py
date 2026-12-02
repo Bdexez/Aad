@@ -425,6 +425,7 @@ class NeuralDetectorTest(unittest.TestCase):
             self.db, baseline_label="normal", baseline_until=600, columns=self.columns,
             since=900, save_model=baseline_path,
         )
+        self.assertEqual(json.loads(baseline_path.read_text())["baseline"]["last_sample_ts"], 512)
         neural, training = self.train(activation="linear")
         save_model(self.model, neural, training)
         with Storage(self.db, SCHEMA) as active:

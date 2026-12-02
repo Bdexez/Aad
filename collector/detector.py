@@ -454,6 +454,9 @@ def detect_anomalies(
                 "features_skipped": skipped,
             }
             if save_model is not None:
+                (baseline_meta["last_sample_ts"],) = conn.execute(
+                    "SELECT MAX(s.ts) FROM samples AS s" + base_where, base_params,
+                ).fetchone()
                 save_baseline_model(save_model, baseline_meta, fitted, grouped_lists or None)
 
         projection = ", ".join(f"s.{quote_identifier(fb.column)}" for fb in fitted)

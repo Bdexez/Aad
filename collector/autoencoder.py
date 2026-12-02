@@ -26,6 +26,7 @@ from .database import (
     exclusive_timestamp_end, has_label_boot_id, read_snapshot, resolve_boot_id, sample_filter_sql, starts_sample_segment,
     validate_epoch_ms, validate_time_range,
 )
+from .detector import detect_anomalies
 from .export import _output, _read_json, _validate_output_paths
 from .neural import ACTIVATIONS, DEFAULT_EPOCHS, Autoencoder, _numpy, fit_autoencoder
 from .storage import quote_identifier
@@ -33,6 +34,9 @@ from .storage import quote_identifier
 
 _MODEL_ARRAY_FIELDS = ("center", "scale", "encoder", "hidden_bias", "decoder", "output_bias")
 _DECODER_ARRAY_FIELDS = ("decoder_bias", "output_weights")
+_SAMPLE_EVALUATION_FIELDS = (
+    "tp", "fp", "fn", "tn", "precision", "recall", "f1", "false_positive_rate", "unscored_positives", "scored_only",
+)
 
 
 @dataclass(frozen=True)
@@ -644,10 +648,20 @@ def compare_models(
     min_samples: int | None = None,
     max_gap_ms: int | None = None,
     by_boot: bool = False,
+    statistical_model: str | pathlib.Path | None = None,
+    statistical_threshold: float | None = None,
+    statistical_score_mode: str | None = None,
+    statistical_direction: str | None = None,
+    statistical_smooth: int | None = None,
 ) -> dict:
     """Évalue plusieurs modèles sur la même fenêtre et le même snapshot."""
-    if len(models) < 2:
+    if not models or len(models) + int(statistical_model is not None) < 2:
         raise ValueError("fournissez au moins deux modèles à comparer")
+    statistical_options = statistical_threshold, statistical_score_mode, statistical_direction, statistical_smooth
+    if statistical_model is None and any(option is not None for option in statistical_options):
+        raise ValueError("les options statistiques nécessitent --statistical-model")
+    if statistical_model is not None and min_samples is None:
+        min_samples = 1
     eval_label, negative_label = _evaluation_labels(eval_label, negative_label)
     if eval_label is None:
         raise ValueError("renseignez --eval-label pour comparer les modèles")
@@ -659,6 +673,10 @@ def compare_models(
     runs = []
     fingerprint_fields = ("sample_sha256", "sample_keys_sha256")
     splits = ("training", "calibration")
+    scoring_options = {
+        "boot_id": boot_id, "since": since, "until": until, "eval_label": eval_label, "negative_label": negative_label,
+        "min_samples": min_samples, "max_gap_ms": max_gap_ms, "by_boot": by_boot,
+    }
     with read_snapshot(db) as conn:
         for path, detector, training in loaded:
             fingerprints = {}
@@ -668,15 +686,30 @@ def compare_models(
                 fingerprints[field] = {
                     split: digests[split] if isinstance(digests.get(split), str) else None for split in splits
                 }
-            run = score_detector(
-                conn, detector, boot_id=boot_id, since=since, until=until,
-                eval_label=eval_label, negative_label=negative_label, min_samples=min_samples, max_gap_ms=max_gap_ms,
-                by_boot=by_boot,
-            )
+            run = score_detector(conn, detector, **scoring_options)
             runs.append({
-                "model": path, "calibration_until": detector.calibration_until,
+                "model": path, "kind": "autoencoder", "calibration_until": detector.calibration_until,
                 **fingerprints,
                 **run,
+            })
+        if statistical_model is not None:
+            baseline = detect_anomalies(
+                conn, load_model=statistical_model, **scoring_options,
+                threshold=4.0 if statistical_threshold is None else statistical_threshold,
+                score_mode="max" if statistical_score_mode is None else statistical_score_mode,
+                direction="both" if statistical_direction is None else statistical_direction,
+                smooth=1 if statistical_smooth is None else statistical_smooth,
+            )
+            target = baseline.pop("target")
+            for entry in [baseline, *baseline.get("boots", [])]:
+                evaluation = entry["evaluation"]
+                evaluation["episode_gated_samples"] = {field: evaluation[field] for field in _SAMPLE_EVALUATION_FIELDS}
+            runs.append({
+                "model": str(statistical_model), "kind": "statistical", "calibration_until": None,
+                **{field: dict.fromkeys(splits) for field in fingerprint_fields},
+                **_score_coverage(target["samples"], target["scored_samples"], target["anomalous_samples"]),
+                "episode_samples": target["anomalous_samples"],
+                **baseline,
             })
     matches = {}
     for field in fingerprint_fields:
@@ -752,6 +785,11 @@ def main(argv: Sequence[str] | None = None, *, prog: str | None = None) -> None:
     score.add_argument("--label-name", help="nom de label pour --export-labels (défaut : candidate_anomaly)")
     score.add_argument("--event-margin-ms", type=int, help="joindre les événements autour des épisodes dans cette marge")
     compare.add_argument("--models", nargs="+", type=pathlib.Path, required=True, help="fichiers modèles JSON à comparer")
+    compare.add_argument("--statistical-model", type=pathlib.Path, help="ajouter un modèle statistique sauvegardé")
+    compare.add_argument("--statistical-threshold", type=float, help="seuil du modèle statistique (défaut : 4)")
+    compare.add_argument("--statistical-score-mode", choices=("max", "rms"), help="agrégation du score statistique")
+    compare.add_argument("--statistical-direction", choices=("both", "high", "low"), help="direction du score statistique")
+    compare.add_argument("--statistical-smooth", type=int, help="largeur du lissage pour le score statistique")
 
     args = parser.parse_args(argv)
     try:
@@ -801,6 +839,9 @@ def main(argv: Sequence[str] | None = None, *, prog: str | None = None) -> None:
                 args.db, args.models, eval_label=args.eval_label, boot_id=boot_id, since=args.since, until=args.until,
                 negative_label=args.negative_label, min_samples=args.min_samples, max_gap_ms=args.max_gap_ms,
                 by_boot=args.by_boot,
+                statistical_model=args.statistical_model, statistical_threshold=args.statistical_threshold,
+                statistical_score_mode=args.statistical_score_mode, statistical_direction=args.statistical_direction,
+                statistical_smooth=args.statistical_smooth,
             )
             stream = sys.stdout
         else:

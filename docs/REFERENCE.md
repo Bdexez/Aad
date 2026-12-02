@@ -441,6 +441,15 @@ scored the same rows within the target, using a fingerprint of the ordered
 scoring mask. To compare episode metrics, pass the same grouping options to
 `compare`.
 
+Use `--statistical-model` with a baseline saved by `aad detect --save-model`
+to include it in the same comparison. Mixed comparisons default to one
+measurement per episode and report sample metrics after grouping under
+`evaluation.episode_gated_samples` for every model. The saved statistical
+profile defines its sensors and any workload or regime conditioning.
+Set its score aggregation, direction, smoothing and threshold with the
+`--statistical-*` options. Choose a shared test period with `--since` and
+`--until` when the saved models used different fitting windows.
+
 `calibrate` takes a saved model and writes a new model with the same weights
 and an updated threshold. Its calibration window defaults to the previous
 cutoff through the new `--calibration-until` value, exclusive. Pass

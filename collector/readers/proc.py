@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import pathlib
 import re
 
@@ -17,6 +18,11 @@ _CPU_LINE_RE = re.compile(r"cpu(\d*)$")
 #: La vraie fréquence effective générale demanderait de lire les MSR
 #: (APERF/MPERF) — hors périmètre, mais c'est la limite honnête à connaître.
 FREQ_FILES = ("cpuinfo_avg_freq", "scaling_cur_freq")
+MEMORY_COUNTERS = {
+    "mem_used_mb": ("MemTotal", "MemAvailable"),
+    "swap_used_mb": ("SwapTotal", "SwapFree"),
+}
+_MEMORY_KEYS = frozenset(key for keys in MEMORY_COUNTERS.values() for key in keys)
 
 
 class ProcReader(Reader):
@@ -101,9 +107,17 @@ class ProcReader(Reader):
         out: dict[str, int] = {}
         for line in content.splitlines():
             key, _, rest = line.partition(":")
+            if key not in _MEMORY_KEYS:
+                continue
             value = rest.split()
-            if value and value[0].isdigit():
-                out[key] = int(value[0])  # kB
+            if not value:
+                continue
+            token = value[0]
+            if not token.isascii() or not token.isdecimal() or len(token) > 20:
+                continue
+            count = int(token)
+            if count < 1 << 64:
+                out[key] = count  # kB
         return out
 
     def _load1(self) -> float | None:
@@ -111,9 +125,10 @@ class ProcReader(Reader):
         if not text:
             return None
         try:
-            return float(text.split()[0])
+            value = float(text.split()[0])
         except (IndexError, ValueError):
             return None
+        return value if math.isfinite(value) and value >= 0 else None
 
     def read(self) -> dict[str, float | None]:
         out: dict[str, float | None] = {}
@@ -127,12 +142,12 @@ class ProcReader(Reader):
         out["load1"] = self._load1()
 
         mem = self._meminfo()
-        total, available = mem.get("MemTotal"), mem.get("MemAvailable")
-        out["mem_used_mb"] = None if total is None or available is None else (total - available) / 1024
-        swap_total, swap_free = mem.get("SwapTotal"), mem.get("SwapFree")
-        out["swap_used_mb"] = (
-            None if swap_total is None or swap_free is None else (swap_total - swap_free) / 1024
-        )
+        for field, (total_key, available_key) in MEMORY_COUNTERS.items():
+            total, available = mem.get(total_key), mem.get(available_key)
+            out[field] = (
+                (total - available) / 1024 if total is not None and available is not None and available <= total
+                else None
+            )
 
         if self._freq_paths:
             freqs = [f for p in self._freq_paths if (f := registry.read_int(p)) is not None]

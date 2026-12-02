@@ -82,8 +82,8 @@ class StorageTest(unittest.TestCase):
         # Rejouer le tampon noyau à chaque démarrage ne doit pas créer trois
         # fois la même MCE.
         self.assertTrue(self.storage.add_event(1, "kmsg", "mce", "error", "boum", "boot:42"))
-        self.assertFalse(self.storage.add_event(1, "kmsg", "mce", "error", "boum", "boot:42"))
-        self.assertEqual(self.storage.conn.execute("SELECT COUNT(*) FROM events").fetchone()[0], 1)
+        self.assertFalse(self.storage.add_event(1, "kmsg", "mce", "error", "boum", "boot:42", boot_id="boot"))
+        self.assertEqual(self.storage.conn.execute("SELECT dedup, boot_id FROM events").fetchall(), [("boot:42", "boot")])
 
     def test_events_without_dedup_key_are_never_merged(self):
         for _ in range(3):
@@ -117,6 +117,7 @@ class StorageTest(unittest.TestCase):
             )
             first.execute("ALTER TABLE samples ADD COLUMN temperature REAL")
             first.execute("INSERT INTO samples VALUES (1, 'boot', 42.5)")
+            first.execute("INSERT INTO labels (ts_start, label) VALUES (1, 'normal')")
         first.close()
 
         # Ouverte par la version courante : la colonne manquante est ajoutée
@@ -125,13 +126,65 @@ class StorageTest(unittest.TestCase):
         self.addCleanup(migrated.close)
         columns = {r[1] for r in migrated.conn.execute("PRAGMA table_info(events)")}
         self.assertIn("dedup", columns)
+        self.assertIn("boot_id", columns)
+        self.assertEqual(migrated.conn.execute("SELECT label, boot_id FROM labels").fetchall(), [("normal", None)])
         self.assertTrue(migrated.add_event(2, "kmsg", "mce", "error", "x", "k"))
         self.assertFalse(migrated.add_event(2, "kmsg", "mce", "error", "x", "k"))
         self.assertEqual(migrated.conn.execute("SELECT COUNT(*) FROM events").fetchone()[0], 2)
+        self.assertIsNone(migrated.conn.execute("SELECT boot_id FROM events WHERE ts = 1").fetchone()[0])
         self.assertEqual(
             migrated.conn.execute("SELECT ts, boot_id, temperature FROM samples").fetchall(),
             [(1, "boot", 42.5)],
         )
+
+    def test_competing_event_migration_reuses_the_dedup_column(self):
+        path = self.db.with_name("legacy-events.db")
+        connect = sqlite3.connect
+        with connect(path) as old:
+            old.execute(
+                "CREATE TABLE events (id INTEGER PRIMARY KEY, ts INTEGER NOT NULL,"
+                " source TEXT NOT NULL, kind TEXT NOT NULL, severity TEXT, message TEXT)"
+            )
+        old.close()
+
+        class RacingConnection(sqlite3.Connection):
+            raced = False
+
+            def execute(self, sql, *args, **kwargs):
+                if sql in ("BEGIN IMMEDIATE", "ALTER TABLE events ADD COLUMN dedup TEXT") and not self.raced:
+                    self.raced = True
+                    competing = connect(path, isolation_level=None)
+                    try:
+                        competing.execute("ALTER TABLE events ADD COLUMN dedup TEXT")
+                    finally:
+                        competing.close()
+                return super().execute(sql, *args, **kwargs)
+
+        connection = connect(path, factory=RacingConnection, isolation_level=None)
+        with mock.patch("collector.storage.sqlite3.connect", return_value=connection):
+            migrated = Storage(path, SCHEMA)
+        self.addCleanup(migrated.close)
+        self.assertTrue(connection.raced)
+        self.assertTrue(migrated.add_event(1, "kmsg", "mce", dedup="boot:1"))
+        self.assertFalse(migrated.add_event(1, "kmsg", "mce", dedup="boot:1"))
+
+    def test_legacy_sensor_keeps_its_type_default_expression_and_quoted_name(self):
+        path = self.db.with_name("legacy-sensor.db")
+        with sqlite3.connect(path) as old:
+            old.execute(
+                'CREATE TABLE samples (ts INTEGER PRIMARY KEY, boot_id TEXT NOT NULL,'
+                ' "board""temp" "DOUBLE PRECISION" DEFAULT (40 + 2))'
+            )
+            old.execute("INSERT INTO samples (ts, boot_id) VALUES (1, 'a')")
+        old.close()
+
+        with Storage(path, SCHEMA) as migrated:
+            migrated.insert_samples([{"ts": 2, "boot_id": "a", 'board"temp': 50.0}])
+            migrated.insert_samples([{"ts": 3, "boot_id": "a"}])
+            self.assertEqual(migrated.conn.execute('SELECT "board""temp" FROM samples ORDER BY ts').fetchall(),
+                             [(42.0,), (50.0,), (42.0,)])
+            columns = {row[1]: row[2] for row in migrated.conn.execute("PRAGMA table_info(samples)")}
+            self.assertEqual(columns['board"temp'], "DOUBLE PRECISION")
 
     def test_same_timestamp_keeps_all_samples_in_and_across_boots(self):
         self.storage.ensure_columns(["value"])
@@ -301,6 +354,13 @@ class StorageTest(unittest.TestCase):
             self.assertEqual(storage.count_samples(), 1)
         with self.assertRaises(sqlite3.ProgrammingError):
             storage.conn.execute("SELECT 1")
+
+    def test_existing_connections_accept_columns_added_by_another_writer(self):
+        with Storage(self.db, SCHEMA) as competing:
+            competing.ensure_columns(["shared_sensor"])
+            self.storage.ensure_columns(["shared_sensor"])
+            self.storage.insert_samples([{"ts": 2, "boot_id": "a", "shared_sensor": 45.0}])
+            self.assertEqual(competing.conn.execute("SELECT shared_sensor FROM samples").fetchall(), [(45.0,)])
 
 
 if __name__ == "__main__":

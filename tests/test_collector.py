@@ -171,7 +171,7 @@ class CollectorTest(unittest.TestCase):
             timer.join()
         """)
         result = subprocess.run(
-            [sys.executable, "-c", code, str(self.db)], cwd=SCHEMA.parent,
+            [sys.executable, "-c", code, str(self.db)], cwd=SCHEMA.parent.parent,
             capture_output=True, text=True, timeout=5,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -271,7 +271,7 @@ class CollectorTest(unittest.TestCase):
         self.assertEqual(len(collector._event_buffer), 0)
         self.assertEqual(collector._event_dedup, set())
         self.assertEqual(
-            self.query("SELECT ts, dedup FROM events WHERE kind = 'mce'"), [(0, "boot:1")]
+            self.query("SELECT ts, dedup, boot_id FROM events WHERE kind = 'mce'"), [(0, "boot:1", collector.boot)]
         )
 
     def test_event_queue_is_bounded_and_deduplicated(self):
@@ -290,6 +290,29 @@ class CollectorTest(unittest.TestCase):
             [("b", 4000), ("c", 1)],
         )
         self.assertTrue(collector._store_event("test", "fault", "warning", "retry", 1, "a"))
+
+    def test_event_replay_commits_complete_batches_before_retrying(self):
+        collector = self.collector([])
+        for ts, dedup in enumerate(("a", "b", "c", "d")):
+            collector._queue_event((ts, "test", "fault", "warning", "", dedup))
+        add_event = collector.storage.add_event
+
+        def fail_on_last_event(ts, *args, **kwargs):
+            if ts == 3:
+                raise sqlite3.OperationalError("disque plein")
+            return add_event(ts, *args, **kwargs)
+
+        with mock.patch.object(main_module, "EVENT_BATCH_SIZE", 2), \
+             mock.patch.object(collector.storage, "add_event", side_effect=fail_on_last_event):
+            collector.flush([])
+        query = "SELECT dedup, boot_id FROM events WHERE source = 'test' ORDER BY id"
+        self.assertEqual(self.query(query), [(key, collector.boot) for key in ("a", "b")])
+        self.assertEqual(collector._event_dedup, {"c", "d"})
+        self.assertEqual(len(collector._event_buffer), 2)
+        collector.flush([])
+        self.assertEqual(self.query(query), [(key, collector.boot) for key in ("a", "b", "c", "d")])
+        self.assertEqual(len(collector._event_buffer), 0)
+        self.assertEqual(collector._event_dedup, set())
 
     def test_shutdown_closes_resources_even_when_database_is_unavailable(self):
         reader = CountingReader()

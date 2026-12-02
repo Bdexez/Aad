@@ -9,11 +9,11 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass
 import json
-import math
 import pathlib
 
-from .analysis_core import _numeric_metrics
+from .analysis_core import _f1_metrics, _finite_condition, _is_finite_number, _numeric_metrics, _roc_pr_auc
 from .database import read_snapshot, sample_filter_sql, validate_time_range
+from .export import _output, _read_json
 from .storage import quote_identifier
 
 
@@ -52,12 +52,12 @@ def _deserialize_feature(item: object) -> FeatureBaseline:
     slope = item.get("slope", 0.0)
     if (
         not isinstance(col, str)
-        or not isinstance(center, (int, float)) or not math.isfinite(center)
-        or not isinstance(scale, (int, float)) or not math.isfinite(scale) or scale <= 0
+        or not _is_finite_number(center)
+        or not _is_finite_number(scale) or scale <= 0
         or method not in ("mad", "std")
         or not isinstance(present, int) or present < 0
-        or (intercept is not None and (not isinstance(intercept, (int, float)) or not math.isfinite(intercept)))
-        or not isinstance(slope, (int, float)) or not math.isfinite(slope)
+        or (intercept is not None and not _is_finite_number(intercept))
+        or not _is_finite_number(slope)
     ):
         raise ValueError(f"paramètres invalides pour la métrique {col!r}")
     return FeatureBaseline(
@@ -83,14 +83,9 @@ def save_baseline_model(
         payload["grouped_features"] = {
             k: [_serialize_feature(f) for f in v] for k, v in grouped_features.items()
         }
-    stream = target.open("x", encoding="utf-8")
-    try:
-        with stream:
-            json.dump(payload, stream, ensure_ascii=False, indent=2)
-            stream.write("\n")
-    except BaseException:
-        target.unlink(missing_ok=True)
-        raise
+    with _output(target) as stream:
+        json.dump(payload, stream, ensure_ascii=False, allow_nan=False, indent=2)
+        stream.write("\n")
     return target
 
 
@@ -98,21 +93,31 @@ def load_baseline_model(
     path: str | pathlib.Path,
 ) -> tuple[dict, list[FeatureBaseline], dict[str, list[FeatureBaseline]]]:
     """Charge et valide un modèle de référence JSON."""
-    raw = json.loads(pathlib.Path(path).read_text(encoding="utf-8"))
-    if not isinstance(raw, dict) or raw.get("version") != 1:
+    raw = _read_json(path)
+    if not isinstance(raw, dict) or type(raw.get("version")) is not int or raw["version"] != 1:
         raise ValueError("modèle de référence invalide ou version non supportée")
     items = raw.get("features")
     if not isinstance(items, list) or not items:
         raise ValueError("le modèle ne contient aucune métrique")
     features = [_deserialize_feature(item) for item in items]
+    if len({feature.column for feature in features}) != len(features):
+        raise ValueError("métriques dupliquées dans le modèle de référence")
     grouped: dict[str, list[FeatureBaseline]] = {}
     raw_grouped = raw.get("grouped_features")
-    if isinstance(raw_grouped, dict):
-        for k, v in raw_grouped.items():
-            if not isinstance(k, str) or not isinstance(v, list):
-                raise ValueError("grouped_features invalide dans le modèle")
-            grouped[k] = [_deserialize_feature(item) for item in v]
+    if raw_grouped is not None and not isinstance(raw_grouped, dict):
+        raise ValueError("grouped_features invalide dans le modèle")
+    for key, items in (raw_grouped or {}).items():
+        if not isinstance(items, list):
+            raise ValueError("grouped_features invalide dans le modèle")
+        group_features = [_deserialize_feature(item) for item in items]
+        if len({feature.column for feature in group_features}) != len(group_features):
+            raise ValueError(f"métriques dupliquées dans le régime {key!r}")
+        grouped[key] = group_features
     meta = raw.get("baseline") if isinstance(raw.get("baseline"), dict) else {}
+    for key in ("control_for", "group_by"):
+        value = meta.get(key)
+        if value is not None and (not isinstance(value, str) or not value):
+            raise ValueError(f"champ {key} invalide dans le modèle de référence")
     return meta, features, grouped
 
 
@@ -139,6 +144,17 @@ def check_model_compatibility(
 
         control_for = meta.get("control_for")
         control_ok = control_for is None or control_for in numeric_set
+        checked = list(matched)
+        if control_for is not None and control_ok and control_for not in checked:
+            checked.append(control_for)
+        aggregates = ["COUNT(*)"]
+        for column in checked:
+            condition = _finite_condition(f"s.{quote_identifier(column)}")
+            aggregates.append(f"COUNT(CASE WHEN {condition} THEN 1 END)")
+        target_count, *observations = conn.execute(
+            f"SELECT {', '.join(aggregates)} FROM samples AS s{where}", params,
+        ).fetchone()
+        counts = dict(zip(checked, observations))
 
         group_by = meta.get("group_by")
         group_ok = group_by is None or group_by in all_cols
@@ -164,8 +180,12 @@ def check_model_compatibility(
         "compatible": compatible,
         "matched_features": matched,
         "missing_features": missing,
+        "target_samples": target_count,
+        "feature_observations": {column: counts[column] for column in matched},
+        "features_without_observations": [column for column in matched if not counts[column]],
         "control_for": control_for,
         "control_for_present": control_ok,
+        "control_observations": counts.get(control_for),
         "group_by": group_by,
         "group_by_present": group_ok,
         "seen_groups": seen_groups,
@@ -239,97 +259,49 @@ def _directional_mag(z: float, direction: str) -> float:
     return abs(z)
 
 
-def _f1_metrics(tp: int, fp: int, fn: int, tn: int) -> dict:
-    precision = tp / (tp + fp) if (tp + fp) else None
-    recall = tp / (tp + fn) if (tp + fn) else None
-    if precision is not None and recall is not None and (precision + recall) > 0:
-        f1 = 2 * precision * recall / (precision + recall)
-    else:
-        f1 = None
-    return {
-        "tp": tp, "fp": fp, "fn": fn, "tn": tn,
-        "precision": precision, "recall": recall, "f1": f1,
-    }
-
-
-def _roc_pr_auc(scored: Sequence[tuple[float, bool]]) -> tuple[float | None, float | None]:
-    """Calcule ROC-AUC (avec rangs moyens sur ex-aequo) et PR-AUC (Average Precision)."""
-    n_pos = sum(1 for _, pos in scored if pos)
-    n_neg = len(scored) - n_pos
-    if n_pos == 0 or n_neg == 0:
-        return None, None
-
-    asc = sorted(scored, key=lambda item: item[0])
-    rank_sum_pos = 0.0
-    i = 0
-    n = len(asc)
-    while i < n:
-        j = i + 1
-        while j < n and asc[j][0] == asc[i][0]:
-            j += 1
-        avg_rank = (i + 1 + j) / 2.0
-        pos_in_tie = sum(1 for k in range(i, j) if asc[k][1])
-        rank_sum_pos += pos_in_tie * avg_rank
-        i = j
-    roc_auc = (rank_sum_pos - n_pos * (n_pos + 1) / 2.0) / (n_pos * n_neg)
-
-    desc = sorted(scored, key=lambda item: -item[0])
-    tp_cum = 0
-    ap_sum = 0.0
-    i = 0
-    while i < n:
-        j = i + 1
-        while j < n and desc[j][0] == desc[i][0]:
-            j += 1
-        pos_in_tie = sum(1 for k in range(i, j) if desc[k][1])
-        if pos_in_tie:
-            tp_cum += pos_in_tie
-            precision_at_j = tp_cum / j
-            ap_sum += precision_at_j * pos_in_tie
-        i = j
-    pr_auc = ap_sum / n_pos
-    return max(0.0, min(1.0, roc_auc)), max(0.0, min(1.0, pr_auc))
-
-
 def _evaluate_scores_at_threshold(
-    scored: Sequence[tuple[str, float | None, bool]],
+    scored: Sequence[tuple[bool, float | None, bool | None]],
     threshold: float,
     min_samples: int,
 ) -> dict:
     tp = fp = fn = tn = 0
-    episodes = 0
-    run_boot: str | None = None
+    episodes = evaluated_episodes = 0
     run_len = 0
-    run_pos = 0
+    run_pos = run_neg = 0
 
     def flush() -> None:
-        nonlocal tp, fp, fn, tn, episodes, run_boot, run_len, run_pos
+        nonlocal tp, fp, fn, tn, episodes, evaluated_episodes, run_len, run_pos, run_neg
         if run_len == 0:
             return
         if run_len >= min_samples:
             episodes += 1
+            evaluated_episodes += int(bool(run_pos or run_neg))
             tp += run_pos
-            fp += run_len - run_pos
+            fp += run_neg
         else:
             fn += run_pos
-            tn += run_len - run_pos
-        run_boot = None
+            tn += run_neg
         run_len = 0
         run_pos = 0
+        run_neg = 0
 
-    for boot, max_abs, is_pos in scored:
-        if run_len > 0 and boot != run_boot:
+    for starts_segment, score, is_pos in scored:
+        if starts_segment:
             flush()
-        if max_abs is not None and max_abs >= threshold:
-            run_boot = boot
+        if score is not None and score >= threshold:
             run_len += 1
-            if is_pos:
+            if is_pos is True:
                 run_pos += 1
+            elif is_pos is False:
+                run_neg += 1
         else:
             flush()
-            if is_pos:
+            if is_pos is True:
                 fn += 1
-            else:
+            elif is_pos is False:
                 tn += 1
     flush()
-    return {"threshold": threshold, "episodes": episodes, **_f1_metrics(tp, fp, fn, tn)}
+    return {
+        "threshold": threshold, "episodes": episodes, "evaluated_episodes": evaluated_episodes,
+        **_f1_metrics(tp, fp, fn, tn),
+    }

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import errno
 import pathlib
 import sqlite3
 import tempfile
@@ -74,6 +75,29 @@ class BackupTest(unittest.TestCase):
         backup_database(self.db, self.destination)
         self.assertTrue(self.destination.is_file())
 
+    def test_backup_keeps_a_destination_created_concurrently_during_copy(self):
+        callbacks = 0
+
+        def monotonic():
+            nonlocal callbacks
+            callbacks += 1
+            if callbacks == 2:
+                self.assertFalse(self.destination.exists())
+                self.destination.write_bytes(b"other writer")
+            return 0.0
+
+        with mock.patch("collector.backup.time.monotonic", side_effect=monotonic):
+            with self.assertRaises(FileExistsError):
+                backup_database(self.db, self.destination)
+        self.assertEqual(self.destination.read_bytes(), b"other writer")
+        self.assertEqual(list(self.destination.parent.glob(".aad-*")), [])
+
+    def test_backup_can_publish_on_a_filesystem_without_hard_links(self):
+        error = OSError(errno.EOPNOTSUPP, "hard links unavailable")
+        with mock.patch.object(pathlib.Path, "hardlink_to", side_effect=error):
+            backup_database(self.db, self.destination)
+        self.assertEqual(verify_database(self.destination)["counts"]["samples"], 2)
+
     def test_invalid_timeout_is_rejected_before_creating_files(self):
         for timeout in (0, -1, float("nan"), float("inf"), -float("inf")):
             with self.subTest(timeout=timeout), self.assertRaises(ValueError):
@@ -128,6 +152,19 @@ class BackupTest(unittest.TestCase):
         self.assertTrue(res_missing["ok"])
         self.assertIn("idx_samples_boot", res_missing["missing_indexes"])
         self.assertIn("idx_events_dedup", res_missing["missing_indexes"])
+
+    def test_verify_reports_indexes_with_wrong_columns_or_uniqueness(self):
+        self.storage.conn.executescript(
+            "DROP INDEX idx_events_dedup;"
+            "CREATE INDEX idx_events_dedup ON events(dedup) WHERE dedup IS NOT NULL;"
+            "DROP INDEX idx_samples_boot;"
+            "CREATE INDEX idx_samples_boot ON samples(ts, boot_id);"
+        )
+        result = verify_database(self.db)
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["missing_indexes"], [])
+        self.assertEqual(result["invalid_indexes"], ["idx_samples_boot", "idx_events_dedup"])
+
 
     def test_verify_database_detects_out_of_range_event_timestamps(self):
         self.assertEqual(verify_database(self.db)["out_of_range_events"], 0)

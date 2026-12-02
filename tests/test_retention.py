@@ -59,6 +59,19 @@ class RetentionTest(unittest.TestCase):
             retention_module.main(["--db", str(self.db), "--before-ts", "300", "--vacuum"])
         self.assertEqual(exc.exception.code, 2)
 
+    def test_retention_preserves_recent_boots_and_boots_with_retained_events(self):
+        with Storage(self.db, SCHEMA) as storage:
+            storage.register_boot("waiting-first-flush", 600, "6.12")
+            storage.register_boot("critical-evidence", 150, "6.12")
+            storage.add_event(300, "kmsg", "mce", "critical", boot_id="critical-evidence")
+
+        dry = prune_database(self.db, before_ts=300)
+        applied = prune_database(self.db, before_ts=300, dry_run=False)
+        self.assertEqual((dry["boots"], applied["boots"]), (1, 1))
+        with Storage(self.db, SCHEMA) as storage:
+            boots = {r[0] for r in storage.conn.execute("SELECT boot_id FROM boots")}
+        self.assertEqual(boots, {"new-boot", "waiting-first-flush", "critical-evidence"})
+
     def test_prune_boot_removes_only_selected_boot_and_respects_dry_run(self):
         dry = prune_boot(self.db, boot_id="old-boot", dry_run=True)
         self.assertEqual((dry["samples"], dry["boots"]), (2, 1))
@@ -67,6 +80,18 @@ class RetentionTest(unittest.TestCase):
         with Storage(self.db, SCHEMA) as storage:
             self.assertEqual(storage.count_samples(), 1)
             self.assertEqual(storage.conn.execute("SELECT boot_id FROM boots").fetchall(), [("new-boot",)])
+
+    def test_pruning_boot_annotations_keeps_global_and_other_boot_labels(self):
+        with Storage(self.db, SCHEMA) as storage:
+            storage.start_label(250, "scoped_old", boot_id="old-boot")
+            storage.start_label(250, "scoped_new", boot_id="new-boot")
+        dry = prune_boot(self.db, boot_id="old-boot", prune_labels=True)
+        self.assertEqual(dry["labels"], 1)
+        applied = prune_boot(self.db, boot_id="old-boot", dry_run=False, prune_labels=True)
+        self.assertEqual(applied["labels"], 1)
+        with Storage(self.db, SCHEMA) as storage:
+            self.assertEqual({row[3] for row in storage.list_labels(include_closed=True)},
+                             {"old_exp", "current_exp", "scoped_new"})
 
 
 if __name__ == "__main__":

@@ -10,7 +10,7 @@ AAD collects Linux hardware telemetry, workload context and fault events into a 
 
 [Start collecting](#quick-start) · [Design](#design) · [Readers](#data-sources) · [Full reference](docs/REFERENCE.md)
 
-> **Current scope:** telemetry collection, fault classification and experiment labels are implemented. Training a learned anomaly detector is a later stage; this repository prepares the data for it.
+AAD supports a robust statistical detector and an experimental neural autoencoder for scoring labelled telemetry campaigns.
 
 ## What makes the data useful
 
@@ -50,6 +50,11 @@ For unattended collection, see the [systemd unit](systemd/aad-collector.service)
 
 `label list --all` includes completed experiments, their boundaries and notes. Empty labels and end times before the start are rejected. Ending several windows validates them together, so an invalid time closes none of them.
 
+Use `aad label start airflow_blocked --latest-boot` or pass `--boot BOOT_ID` to scope an experiment to one boot. Scoped annotations retain their boot ID in exports and merges. Annotations created without a boot ID apply to all boots in their time window.
+
+Use `aad label end --boot BOOT_ID` or `aad label end --latest-boot` to close annotations scoped to that boot.
+The same boot filters work with `aad label list` and `aad label export`. Add `--label NAME` to select an annotation name.
+
 ## Export a labelled dataset
 
 ```bash
@@ -58,6 +63,7 @@ python -m collector.export --db data/metrics.db --format jsonl --output data/dat
 python -m collector.export --db data/metrics.db --bucket-ms 60000 --output data/minute_avg.csv
 python -m collector.export --db data/metrics.db --boot BOOT_ID --columns ts cpu_util mem_used_mb
 python -m collector.export --db data/metrics.db --events --severity critical --format jsonl
+python -m collector.export --db data/metrics.db --events --latest-boot --format jsonl
 ```
 
 The export reads a consistent snapshot while collection continues, without modifying or migrating the database. In CSV mode it writes one row per sample and a `labels_json` column containing every matching experiment, its notes and time boundaries; in `--format jsonl` mode it preserves native numeric types and writes matching experiments under `labels`. Use `--bucket-ms` to downsample numeric columns into fixed time-bucket averages inside SQLite, or `--events` (with optional `--source`, `--kind`, `--severity`) to export the discrete fault log. An empty array means no annotation; no label is guessed. Missing measurements become empty CSV cells or JSON `null`.
@@ -121,9 +127,53 @@ python -m collector.detector --db data/metrics.db --load-model baseline.json --e
 python -m collector.detector --db data/metrics.db --baseline-label normal --group-by is_gaming --eval-label airflow_blocked --tune-threshold
 python -m collector.detector --db data/metrics.db --baseline-label normal --control-for cpu_util --group-by is_gaming --eval-label airflow_blocked --benchmark
 python -m collector.detector --load-model baseline.json --inspect-model
+python -m collector.detector --db data/metrics.db --baseline-label normal --baseline-until 1794300000000 --target-label normal --since 1794300000000 --until 1794386400000 --calibrate-quantile 0.99 --json
 ```
 
 The detector fits a robust per-metric baseline (median/MAD with sample-std fallback, skipping constant sensors), optionally conditioned on a workload/context metric (`--control-for`) via linear-regression residuals so high temperatures under heavy load remain normal while elevated temperatures at idle are flagged. It streams target samples from a read-only snapshot, groups consecutive excursions (`--threshold`, `--min-samples`) into episodes annotated with top contributing sensors and nearby kernel/hardware events (`--event-margin-ms`), supports JSON model persistence (`--save-model`/`--load-model`), reports precision/recall/F1 against `--eval-label`, and calibrates optimal thresholds via `--tune-threshold`.
+
+`--calibrate-quantile` estimates a threshold from scores on a separate normal window. Use the returned `threshold` with the same model and scoring options on a held-out test window.
+
+## Neural anomaly detection
+
+Install the optional NumPy extra and select at least two numeric sensors that vary during normal operation. Use epoch millisecond boundaries from your campaign.
+
+```bash
+python -m pip install '.[ml]'
+aad autoencoder train --db data/metrics.db --normal-label normal \
+  --columns k10temp_tctl cpu_util cpu_freq_avg \
+  --train-until 1794300000000 --calibration-until 1794386400000 --output data/autoencoder.json
+aad autoencoder score --db data/metrics.db --model data/autoencoder.json \
+  --eval-label airflow_blocked --export-scores data/autoencoder-scores.csv
+aad autoencoder inspect --model data/autoencoder.json
+```
+
+Training learns sensor relationships from complete, normal-labelled readings before `--train-until`. Calibration sets the threshold at the 99th percentile of the reconstruction errors on subsequent normal-labelled readings. Scoring starts at `--calibration-until` by default. The JSON summary reports scoring coverage, and the CSV lists each score and the sensor with the largest standardized reconstruction error. Incomplete readings have blank scores.
+
+Add `--min-samples 3 --max-gap-ms 5000` to group consecutive threshold breaches into episodes. Episode mode processes measurements in acquisition order within each boot and closes a run at a normal or unscored measurement, a clock regression, or a gap larger than the configured maximum. With `--eval-label`, the report includes episode precision and recall alongside evaluation by individual measurement.
+
+Use `--event-margin-ms 5000` with episode scoring to include nearby hardware and kernel events. Use `--export-labels data/candidates.json` to save the detected episodes as boot-scoped candidate annotations for review and `aad label import`. The export defaults to three consecutive anomalous measurements per episode and uses `candidate_anomaly` as the label by default. Within each boot, imported labels apply to all measurements in the exported time interval.
+
+For a comparison with the statistical detector, use the same test window, sensors and annotation. Check scoring coverage alongside F1 and precision-recall AUC. The autoencoder currently has synthetic validation, so detection quality on real campaigns remains to be measured.
+
+Train with `--activation linear` for a PCA reconstruction reference. Use `--decoder-width 8` to add a nonlinear reconstruction layer to the `tanh` model. Compare them on the same sensors, normal windows and calibration quantile.
+
+```bash
+aad autoencoder compare --db data/metrics.db --models data/pca.json data/autoencoder.json --eval-label airflow_blocked
+```
+
+The comparison uses a single SQLite snapshot and starts at the latest calibration cutoff by default. It reports whether the sensor lists and sampled training and calibration inputs match. Pass `--min-samples` and optionally `--max-gap-ms` to compare models with the same episode grouping rules.
+
+Add `--statistical-model data/baseline.json` to evaluate a saved statistical baseline alongside one or more autoencoders. Set `--statistical-threshold` to the baseline's operating threshold. The default comparison window also respects the statistical model's recorded fitting dates. Use `--since` to select an explicit start.
+
+Use `aad autoencoder calibrate` to update a saved model's threshold on new normal-labelled measurements while keeping its learned weights.
+
+```bash
+aad autoencoder calibrate --db data/metrics.db --model data/autoencoder.json \
+  --calibration-until 1794472800000 --output data/recalibrated.json
+```
+
+By default the new window starts at the previous calibration cutoff. The new model stores the updated cutoff, sample coverage and alert rate.
 
 ## Feature engineering export
 
@@ -132,6 +182,12 @@ Export ML-ready CSV/JSONL with per-boot streaming deltas, rates per second (`dX/
 ```bash
 python -m collector.features --db data/metrics.db --deltas --rolling 30 --decode-throttle --split-ratios 0.7 0.15 0.15 --output data/features.csv
 ```
+
+`--split-ratios` assigns train, validation and test by timestamp across all selected boots. Samples with the same timestamp stay in the same partition. The export writes rows in acquisition order within each boot and resets temporal features when the clock moves backwards.
+Use `--max-gap-ms` to reset deltas and rolling windows after a longer sampling gap.
+Use `--reset-on-split` to give each partition independent temporal history.
+
+Use `--split-by boot --split-ratios 0.7 0.15 0.15` to hold out entire boots. Ratios apply to the number of boots, ordered by the earliest selected measurement in each boot. When enough boots qualify, each partition with a positive ratio receives at least one boot.
 
 ## Back up an active collection
 
@@ -143,6 +199,8 @@ python -m collector.merge --output merged.db part1.db part2.db
 ```
 
 The SQLite backup includes committed WAL transactions while collection continues, checks the copy and produces a standalone database file. It refuses to overwrite existing files. `--timeout` limits copying (30 seconds by default); pending samples still buffered in RAM are included only after the collector flushes them.
+
+Merge reads each source from one snapshot and publishes the completed database to a new file.
 
 ## Design
 
@@ -176,7 +234,7 @@ CPU utilization is missing for an interval when a contributing counter moves bac
 | Error evidence | `kmsg`, `errcounters` |
 | Workload context | `context` |
 
-The schema separates **samples**, **boots**, **events** and **labels**. Columns evolve with discovered readers; unavailable readings remain missing rather than invented values. See [schema.sql](schema.sql) and the [reader catalogue](docs/REFERENCE.md#-what-each-reader-collects).
+The schema separates **samples**, **boots**, **events** and **labels**. Columns evolve with discovered readers; unavailable readings remain missing rather than invented values. Each newly collected event records its boot. An event export filtered by boot includes events with that recorded ID. See [schema.sql](schema.sql) and the [reader catalogue](docs/REFERENCE.md#-what-each-reader-collects).
 
 Each sample has its own `sample_id`; its `ts` remains the original epoch timestamp in milliseconds. Equal timestamps and clock corrections retain every measurement. Older databases receive an atomic, one-time table migration on first use.
 
@@ -207,6 +265,7 @@ The suite exercises fake `/proc` and `/sys` trees, sensor discovery, counter wra
 | [`collector/html_report.py`](collector/html_report.py) | Standalone offline HTML campaign report with SVG sparklines |
 | [`collector/analyze.py`](collector/analyze.py) | Exploratory statistics, cadence, drift, outliers and label audits |
 | [`collector/detector.py`](collector/detector.py) | Zero-dependency explainable baseline anomaly detector |
+| [`collector/autoencoder.py`](collector/autoencoder.py) | Chronological model training, calibration and scoring with optional NumPy |
 | [`collector/backup.py`](collector/backup.py) | Consistent backup and read-only verification |
 | [`collector/retention.py`](collector/retention.py) | Safe database pruning with dry-run default |
 | [`collector/merge.py`](collector/merge.py) | Safe multi-database consolidation with schema union |

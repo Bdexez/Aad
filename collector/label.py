@@ -16,12 +16,14 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Sequence
+from contextlib import nullcontext
 import datetime as dt
 import json
 import pathlib
 import sqlite3
 
-from .export import _output
+from .database import label_record, label_rows, read_snapshot, resolve_boot_id, stage_database
+from .export import _output, _read_json
 from .main import SCHEMA, now_ms
 from .storage import Storage
 
@@ -41,11 +43,14 @@ KNOWN_LABELS = (
 def human(ts_ms: int | None) -> str:
     if ts_ms is None:
         return "en cours"
-    return dt.datetime.fromtimestamp(ts_ms / 1000).strftime("%Y-%m-%d %H:%M:%S")
+    try:
+        return dt.datetime.fromtimestamp(ts_ms / 1000).strftime("%Y-%m-%d %H:%M:%S")
+    except (OSError, OverflowError, ValueError):
+        return f"{ts_ms} ms"
 
 
-def main(argv: Sequence[str] | None = None) -> None:
-    ap = argparse.ArgumentParser(description="Annotation des expériences (table labels)")
+def main(argv: Sequence[str] | None = None, *, prog: str | None = None) -> None:
+    ap = argparse.ArgumentParser(prog=prog, description="Annotation des expériences (table labels)")
     ap.add_argument("--db", default="data/metrics.db")
     ap.add_argument("--schema", type=pathlib.Path, default=SCHEMA)
     sub = ap.add_subparsers(dest="command", required=True)
@@ -59,7 +64,6 @@ def main(argv: Sequence[str] | None = None) -> None:
 
     listing = sub.add_parser("list", help="lister les fenêtres ouvertes")
     listing.add_argument("--all", action="store_true", help="inclure les fenêtres terminées")
-    listing.add_argument("--label", help="filtrer sur un nom de label exact")
     listing.add_argument("--json", action="store_true", help="sortie JSON pour les scripts")
 
     note = sub.add_parser("note", help="mettre à jour les notes d'une fenêtre existante")
@@ -71,11 +75,23 @@ def main(argv: Sequence[str] | None = None) -> None:
 
     exp = sub.add_parser("export", help="exporter toutes les fenêtres en JSON portable")
     exp.add_argument("--output", default="-", help="nouveau fichier JSON, ou - pour stdout")
+    for read_command in (listing, exp):
+        read_command.add_argument("--label", help="filtrer sur un nom de label exact")
+
+    for scoped_command in (start, end, listing, exp):
+        scope = scoped_command.add_mutually_exclusive_group()
+        scope.add_argument("--boot", dest="boot_id", help="limiter aux annotations propres à ce boot")
+        scope.add_argument("--latest-boot", action="store_true", help="utiliser le boot le plus récent")
 
     imp = sub.add_parser("import", help="importer des fenêtres depuis un fichier JSON (idempotent)")
     imp.add_argument("path", type=pathlib.Path)
 
     args = ap.parse_args(argv)
+    scoped = args.command in ("start", "end", "list", "export")
+    if scoped and args.boot_id is not None:
+        args.boot_id = args.boot_id.strip()
+        if not args.boot_id:
+            ap.error("--boot ne peut pas être vide")
     if args.command == "start":
         args.label = args.label.strip()
         if not args.label:
@@ -86,14 +102,51 @@ def main(argv: Sequence[str] | None = None) -> None:
         if args.command in ("end", "note", "delete") and args.id is not None and args.id <= 0:
             ap.error("l'identifiant du label doit être > 0")
     try:
+        if args.command == "import":
+            entries = _read_json(args.path)
+            if not isinstance(entries, list):
+                raise ValueError("le fichier JSON doit contenir un tableau de fenêtres")
+            destination = pathlib.Path(args.db)
+            exists = destination.exists()
+            if not exists:
+                destination.parent.mkdir(parents=True, exist_ok=True)
+            target = nullcontext(destination) if exists else stage_database(destination)
+            with target as path, Storage(path, args.schema) as storage:
+                inserted, skipped = storage.import_labels(entries)
+            print(f"{inserted} label(s) importé(s), {skipped} doublon(s) ignoré(s)")
+            return
+
+        if args.command in ("list", "export"):
+            exporting = args.command == "export"
+            with read_snapshot(args.db) as conn:
+                boot = resolve_boot_id(conn, boot_id=args.boot_id, latest_boot=args.latest_boot)
+                rows = label_rows(
+                    conn, include_closed=exporting or args.all, label=args.label, include_boot=True, boot_id=boot,
+                )
+            if exporting:
+                payload = [label_record(row, include_id=False) for row in rows]
+                with _output(args.output) as stream:
+                    stream.write(json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
+                    stream.flush()
+            elif args.json:
+                print(json.dumps([label_record(row) for row in rows], ensure_ascii=False, indent=2))
+            else:
+                if not rows:
+                    print("aucun label" if args.all else "aucun label ouvert")
+                for label_id, start_ts, end_ts, label, notes, boot_id in rows:
+                    scope_text = f"  boot={boot_id}" if boot_id is not None else ""
+                    print(f"#{label_id}  {human(start_ts)} → {human(end_ts)}  {label}  {notes}{scope_text}")
+            return
+
+        boot = resolve_boot_id(args.db, boot_id=args.boot_id, latest_boot=args.latest_boot) if scoped else None
         with Storage(args.db, args.schema) as storage:
             if args.command == "start":
                 if args.label not in KNOWN_LABELS:
                     print(f"note: '{args.label}' hors liste ({', '.join(KNOWN_LABELS)})")
-                label_id = storage.start_label(now_ms(), args.label, args.notes)
+                label_id = storage.start_label(now_ms(), args.label, args.notes, boot_id=boot)
                 print(f"label {label_id} ouvert: {args.label}")
             elif args.command == "end":
-                closed = storage.end_label(now_ms(), args.id)
+                closed = storage.end_label(now_ms(), args.id, boot_id=boot)
                 print(f"{closed} label(s) fermé(s)")
             elif args.command == "note":
                 if not storage.update_label_notes(args.id, args.notes):
@@ -103,34 +156,6 @@ def main(argv: Sequence[str] | None = None) -> None:
                 if not storage.delete_label(args.id):
                     raise ValueError(f"label #{args.id} introuvable")
                 print(f"label #{args.id} supprimé")
-            elif args.command == "export":
-                rows = storage.list_labels(include_closed=True)
-                payload = [
-                    {"ts_start": r[1], "ts_end": r[2], "label": r[3], "notes": r[4]}
-                    for r in rows
-                ]
-                with _output(args.output) as stream:
-                    stream.write(json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
-                    stream.flush()
-            elif args.command == "import":
-                entries = json.loads(args.path.read_text(encoding="utf-8"))
-                if not isinstance(entries, list):
-                    raise ValueError("le fichier JSON doit contenir un tableau de fenêtres")
-                inserted, skipped = storage.import_labels(entries)
-                print(f"{inserted} label(s) importé(s), {skipped} doublon(s) ignoré(s)")
-            else:
-                rows = storage.list_labels(include_closed=args.all, label=args.label)
-                if args.json:
-                    payload = [
-                        {"id": r[0], "ts_start": r[1], "ts_end": r[2], "label": r[3], "notes": r[4]}
-                        for r in rows
-                    ]
-                    print(json.dumps(payload, ensure_ascii=False, indent=2))
-                else:
-                    if not rows:
-                        print("aucun label" if args.all else "aucun label ouvert")
-                    for row in rows:
-                        print(f"#{row[0]}  {human(row[1])} → {human(row[2])}  {row[3]}  {row[4]}")
     except (ValueError, OSError, sqlite3.Error) as exc:
         ap.error(str(exc))
 

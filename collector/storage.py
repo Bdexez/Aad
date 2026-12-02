@@ -8,10 +8,13 @@ gratuite — et savoir le justifier vaut mieux que de l'utiliser par réflexe.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 import logging
 import pathlib
 import re
 import sqlite3
+
+from .database import label_rows, validate_epoch_ms
 
 log = logging.getLogger(__name__)
 
@@ -23,6 +26,9 @@ log = logging.getLogger(__name__)
 IDENTIFIER_RE = re.compile(r"[a-z_][a-z0-9_]{0,62}")
 
 COLUMN_TYPES = frozenset({"REAL", "INTEGER", "TEXT"})
+_EVENT_DEDUP_INDEX = "CREATE UNIQUE INDEX IF NOT EXISTS idx_events_dedup ON events(dedup) WHERE dedup IS NOT NULL"
+_EVENT_BOOT_INDEX = "CREATE INDEX IF NOT EXISTS idx_events_boot ON events(boot_id, ts)"
+_LABEL_BOOT_INDEX = "CREATE INDEX IF NOT EXISTS idx_labels_boot ON labels(boot_id, ts_start, ts_end)"
 
 
 def check_identifier(name: str) -> str:
@@ -34,6 +40,28 @@ def check_identifier(name: str) -> str:
 def quote_identifier(name: str) -> str:
     """Échappe aussi les identifiants d'une base existante, sans les renommer."""
     return '"' + name.replace('"', '""') + '"'
+
+
+def column_affinity(declaration: str | None) -> str:
+    """Retourne l'affinité SQLite d'un type déclaré, y compris les types historiques."""
+    name = (declaration or "").upper()
+    if "INT" in name:
+        return "INTEGER"
+    if any(fragment in name for fragment in ("CHAR", "CLOB", "TEXT")):
+        return "TEXT"
+    if not name or "BLOB" in name:
+        return "BLOB"
+    if any(fragment in name for fragment in ("REAL", "FLOA", "DOUB")):
+        return "REAL"
+    return "NUMERIC"
+
+
+def _label_boot_id(value: object) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError("boot_id doit être un identifiant non vide ou None")
+    return value.strip()
 
 
 class Storage:
@@ -62,16 +90,35 @@ class Storage:
         déduplication des events sans le dire.
         """
         self._migrate_samples()
-        columns = {r[1] for r in self.conn.execute("PRAGMA table_info(events)")}
+        self._migrate_metadata("events", ("dedup", "boot_id"), (_EVENT_DEDUP_INDEX, _EVENT_BOOT_INDEX))
+        self._migrate_metadata("labels", ("boot_id",), (_LABEL_BOOT_INDEX,))
+
+    def _migrate_metadata(self, table: str, names: tuple[str, ...], indexes: tuple[str, ...]) -> None:
+        quoted_table = quote_identifier(table)
+        inspect = f"PRAGMA table_info({quoted_table})"
+        columns = {r[1] for r in self.conn.execute(inspect)}
         if not columns:
             return
-        if "dedup" not in columns:
-            self.conn.execute("ALTER TABLE events ADD COLUMN dedup TEXT")
-            log.info("migration: events.dedup ajoutée")
-        self.conn.execute(
-            "CREATE UNIQUE INDEX IF NOT EXISTS idx_events_dedup"
-            " ON events(dedup) WHERE dedup IS NOT NULL"
-        )
+        if all(name in columns for name in names):
+            for index in indexes:
+                self.conn.execute(index)
+            return
+
+        self.conn.execute("BEGIN IMMEDIATE")
+        try:
+            columns = {r[1] for r in self.conn.execute(inspect)}
+            added = [name for name in names if name not in columns]
+            for name in added:
+                self.conn.execute(f"ALTER TABLE {quoted_table} ADD COLUMN {quote_identifier(name)} TEXT")
+            for index in indexes:
+                self.conn.execute(index)
+            self.conn.execute("COMMIT")
+        except BaseException:
+            if self.conn.in_transaction:
+                self.conn.execute("ROLLBACK")
+            raise
+        for name in added:
+            log.info("migration: %s.%s ajoutée", table, name)
 
     def _migrate_samples(self) -> None:
         """Sépare l'identité d'un sample de l'horloge murale, atomiquement.
@@ -95,11 +142,13 @@ class Storage:
                 raise ValueError("migration impossible: sample_id existe déjà comme métrique")
             definitions = ["sample_id INTEGER PRIMARY KEY"]
             for _, name, coltype, required, default, _ in columns:
-                definition = f"{quote_identifier(name)} {coltype}"
+                definition = quote_identifier(name)
+                if coltype:
+                    definition += f" {quote_identifier(coltype)}"
                 if required or name == "ts":
                     definition += " NOT NULL"
                 if default is not None:
-                    definition += f" DEFAULT {default}"
+                    definition += f" DEFAULT ({default})"
                 definitions.append(definition)
             names = ", ".join(quote_identifier(col[1]) for col in columns)
             objects = self.conn.execute(
@@ -139,9 +188,16 @@ class Storage:
             coltype = types.get(field, "REAL")
             if coltype not in COLUMN_TYPES:
                 raise ValueError(f"type de colonne invalide: {coltype!r}")
-            self.conn.execute(f'ALTER TABLE samples ADD COLUMN "{field}" {coltype}')
-            self._columns.add(field)
-            log.info("colonne ajoutée: %s %s", field, coltype)
+            try:
+                self.conn.execute(f'ALTER TABLE samples ADD COLUMN "{field}" {coltype}')
+            except sqlite3.OperationalError:
+                # Une autre connexion peut avoir ajouté le capteur depuis l'ouverture.
+                self._columns = self._existing_columns()
+                if field not in self._columns:
+                    raise
+            else:
+                self._columns.add(field)
+                log.info("colonne ajoutée: %s %s", field, coltype)
 
     def register_boot(self, boot_id: str, ts: int, kernel: str) -> None:
         self.conn.execute(
@@ -165,12 +221,16 @@ class Storage:
         if dropped:
             log.warning("colonnes inconnues ignorées: %s", ", ".join(sorted(dropped)))
 
-        quoted = ",".join(f'"{c}"' for c in cols)
-        placeholders = ",".join("?" * len(cols))
+        return self._insert_sample_rows(cols, [[row.get(c) for c in cols] for row in rows])
+
+    def _insert_sample_rows(self, columns: Sequence[str], rows: Sequence[Sequence[object]]) -> int:
+        """Écrit des lignes déjà alignées avec les colonnes de destination."""
+        quoted = ",".join(quote_identifier(c) for c in columns)
+        placeholders = ",".join("?" * len(columns))
         sql = f"INSERT INTO samples ({quoted}) VALUES ({placeholders})"
         self.conn.execute("BEGIN")
         try:
-            self.conn.executemany(sql, [[row.get(c) for c in cols] for row in rows])
+            self.conn.executemany(sql, rows)
             self.conn.execute("COMMIT")
         except BaseException:
             # Ctrl+C doit aussi libérer la transaction : l'arrêt du collector
@@ -190,6 +250,8 @@ class Storage:
         severity: str = "",
         message: str = "",
         dedup: str | None = None,
+        *,
+        boot_id: str | None = None,
     ) -> bool:
         """Enregistre un événement discret. Retourne False si c'est un doublon.
 
@@ -198,11 +260,28 @@ class Storage:
         redémarrer le collector trois fois ne crée pas trois fois la même MCE.
         """
         cur = self.conn.execute(
-            "INSERT OR IGNORE INTO events (ts, source, kind, severity, message, dedup)"
-            " VALUES (?,?,?,?,?,?)",
-            (ts, source, kind, severity, message[:4000], dedup),
+            "INSERT OR IGNORE INTO events (ts, source, kind, severity, message, dedup, boot_id)"
+            " VALUES (?,?,?,?,?,?,?)",
+            (ts, source, kind, severity, message[:4000], dedup, boot_id),
         )
+        if cur.rowcount == 0 and dedup is not None and boot_id is not None:
+            self.conn.execute(
+                "UPDATE events SET boot_id = ? WHERE dedup = ? AND boot_id IS NULL",
+                (boot_id, dedup),
+            )
         return cur.rowcount > 0
+
+    def add_events(self, rows: Sequence[tuple], *, boot_id: str | None = None) -> None:
+        """Rejoue un lot d'événements dans une seule transaction."""
+        self.conn.execute("BEGIN")
+        try:
+            for row in rows:
+                self.add_event(*row, boot_id=boot_id)
+            self.conn.execute("COMMIT")
+        except BaseException:
+            if self.conn.in_transaction:
+                self.conn.execute("ROLLBACK")
+            raise
 
     def recent_events(self, limit: int = 20) -> list[tuple]:
         return self.conn.execute(
@@ -219,18 +298,21 @@ class Storage:
 
     # -- labels : l'annotation manuelle des expériences ---------------------
 
-    def start_label(self, ts: int, label: str, notes: str = "") -> int:
+    def start_label(self, ts: int, label: str, notes: str = "", *, boot_id: str | None = None) -> int:
+        validate_epoch_ms(ts, "ts_start")
         label = label.strip()
         if not label:
             raise ValueError("le label ne peut pas être vide")
         cur = self.conn.execute(
-            "INSERT INTO labels (ts_start, label, notes) VALUES (?, ?, ?)",
-            (ts, label, notes),
+            "INSERT INTO labels (ts_start, label, notes, boot_id) VALUES (?, ?, ?, ?)",
+            (ts, label, notes, _label_boot_id(boot_id)),
         )
         return int(cur.lastrowid)
 
-    def end_label(self, ts: int, label_id: int | None = None) -> int:
-        """Ferme un label ouvert (ou tous les labels ouverts si id absent)."""
+    def end_label(self, ts: int, label_id: int | None = None, *, boot_id: str | None = None) -> int:
+        """Ferme les labels ouverts du périmètre défini par l'identifiant et le boot."""
+        validate_epoch_ms(ts, "ts_end")
+        boot_id = _label_boot_id(boot_id)
         if label_id is not None and label_id <= 0:
             raise ValueError("l'identifiant du label doit être > 0")
         where = "ts_end IS NULL"
@@ -238,6 +320,9 @@ class Storage:
         if label_id is not None:
             where += " AND id = ?"
             params = (label_id,)
+        if boot_id is not None:
+            where += " AND boot_id = ?"
+            params += (boot_id,)
         self.conn.execute("BEGIN IMMEDIATE")
         try:
             invalid = self.conn.execute(
@@ -256,20 +341,10 @@ class Storage:
                 self.conn.execute("ROLLBACK")
             raise
 
-    def list_labels(self, include_closed: bool = False, *, label: str | None = None) -> list[tuple]:
-        filters: list[str] = []
-        params: list[str] = []
-        if not include_closed:
-            filters.append("ts_end IS NULL")
-        if label is not None:
-            filters.append("label = ?")
-            params.append(label)
-        where = " WHERE " + " AND ".join(filters) if filters else ""
-        return self.conn.execute(
-            "SELECT id, ts_start, ts_end, label, notes FROM labels" + where
-            + " ORDER BY ts_start, id",
-            params,
-        ).fetchall()
+    def list_labels(
+        self, include_closed: bool = False, *, label: str | None = None, include_boot: bool = False,
+    ) -> list[tuple]:
+        return label_rows(self.conn, include_closed=include_closed, label=label, include_boot=include_boot)
 
     def open_labels(self) -> list[sqlite3.Row]:
         cur = self.conn.execute(
@@ -296,10 +371,10 @@ class Storage:
     def import_labels(self, entries: list[dict]) -> tuple[int, int]:
         """Importe une liste de fenêtres de labels de façon atomique et idempotente.
 
-        Ignore les doublons exacts sur `(ts_start, ts_end, label)`. Retourne
+        Ignore les doublons exacts sur `(ts_start, ts_end, label, boot_id)`. Retourne
         `(insérés, ignorés)`.
         """
-        validated: list[tuple[int, int | None, str, str]] = []
+        validated: list[tuple[int, int | None, str, str, str | None]] = []
         for idx, item in enumerate(entries):
             if not isinstance(item, dict):
                 raise ValueError(f"entrée #{idx} invalide: objet JSON attendu")
@@ -311,30 +386,33 @@ class Storage:
                 raise ValueError(f"entrée #{idx}: ts_start entier requis")
             if ts_end is not None and (type(ts_end) is not int or ts_end < ts_start):
                 raise ValueError(f"entrée #{idx}: ts_end doit être None ou entier >= ts_start")
+            validate_epoch_ms(ts_start, f"entrée #{idx}: ts_start")
+            validate_epoch_ms(ts_end, f"entrée #{idx}: ts_end")
             if not isinstance(raw_label, str) or not raw_label.strip():
                 raise ValueError(f"entrée #{idx}: label vide ou invalide")
             if notes is None:
                 notes = ""
             if not isinstance(notes, str):
                 raise ValueError(f"entrée #{idx}: notes doit être une chaîne")
-            validated.append((ts_start, ts_end, raw_label.strip(), notes))
+            try:
+                boot_id = _label_boot_id(item.get("boot_id"))
+            except ValueError as exc:
+                raise ValueError(f"entrée #{idx}: {exc}") from exc
+            validated.append((ts_start, ts_end, raw_label.strip(), notes, boot_id))
 
         inserted = 0
         skipped = 0
         self.conn.execute("BEGIN IMMEDIATE")
         try:
-            existing = {
-                (r[0], r[1], r[2])
-                for r in self.conn.execute("SELECT ts_start, ts_end, label FROM labels")
-            }
-            for ts_start, ts_end, label, notes in validated:
-                key = (ts_start, ts_end, label)
+            existing = set(self.conn.execute("SELECT ts_start, ts_end, label, boot_id FROM labels"))
+            for ts_start, ts_end, label, notes, boot_id in validated:
+                key = (ts_start, ts_end, label, boot_id)
                 if key in existing:
                     skipped += 1
                     continue
                 self.conn.execute(
-                    "INSERT INTO labels (ts_start, ts_end, label, notes) VALUES (?, ?, ?, ?)",
-                    (ts_start, ts_end, label, notes),
+                    "INSERT INTO labels (ts_start, ts_end, label, notes, boot_id) VALUES (?, ?, ?, ?, ?)",
+                    (ts_start, ts_end, label, notes, boot_id),
                 )
                 existing.add(key)
                 inserted += 1

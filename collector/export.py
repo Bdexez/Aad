@@ -7,13 +7,40 @@ from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 import csv
 import json
+import math
 import pathlib
 import sqlite3
 import sys
 from typing import TextIO
 
-from .database import read_snapshot, resolve_boot_id, resolve_last_minutes, sample_filter_sql, validate_time_range
+from .analysis_core import _finite_sql, _numeric_metrics
+from .database import (
+    has_label_boot_id, label_applies_sql, label_record, read_snapshot, resolve_boot_id, resolve_last_minutes, sample_filter_sql,
+    validate_epoch_ms, validate_time_range,
+)
 from .storage import quote_identifier
+
+
+def _json_row(columns: Sequence[str], row: tuple) -> dict:
+    return {
+        column: None if isinstance(value, float) and not math.isfinite(value) else value
+        for column, value in zip(columns, row)
+    }
+
+
+def _read_json(path: str | pathlib.Path) -> object:
+    def reject_constant(token: str) -> None:
+        raise ValueError(f"constante JSON invalide: {token}")
+
+    def finite_float(token: str) -> float:
+        value = float(token)
+        if not math.isfinite(value):
+            raise ValueError("nombre JSON hors de la plage flottante")
+        return value
+
+    return json.loads(
+        pathlib.Path(path).read_text(encoding="utf-8"), parse_constant=reject_constant, parse_float=finite_float,
+    )
 
 
 def _iter_samples(
@@ -48,10 +75,12 @@ def _iter_samples(
     key = f"s.{quote_identifier(primary[0])}"
     projection = ", ".join(f"s.{quote_identifier(field)}" for field in selected)
     where, params = sample_filter_sql(boot_id=boot_id, since=since, until=until, alias="s")
+    scoped_labels = has_label_boot_id(conn)
+    label_boot = "l.boot_id" if scoped_labels else "NULL"
     cursor = conn.execute(
-        f"SELECT {key}, {projection}, l.id, l.ts_start, l.ts_end, l.label, l.notes"
+        f"SELECT {key}, {projection}, l.id, l.ts_start, l.ts_end, l.label, l.notes, {label_boot}"
         " FROM samples AS s LEFT JOIN labels AS l"
-        " ON l.ts_start <= s.ts AND (l.ts_end IS NULL OR s.ts < l.ts_end)"
+        f" ON {label_applies_sql(boot_scoped=scoped_labels)}"
         + where + f" ORDER BY s.ts, {key}, l.id",
         params,
     )
@@ -68,12 +97,8 @@ def _iter_samples(
                 previous = row[0]
                 values = row[1:width]
                 labels = []
-            label_id, start, end, label, notes = row[width:]
-            if label_id is not None:
-                labels.append({
-                    "id": label_id, "label": label, "notes": notes,
-                    "ts_start": start, "ts_end": end,
-                })
+            if row[width] is not None:
+                labels.append(label_record(row[width:]))
         if previous is not None:
             yield values, labels
 
@@ -130,9 +155,9 @@ def export_jsonl(
         )
         count = 0
         for values, labels in rows:
-            record = dict(zip(selected, values))
+            record = _json_row(selected, values)
             record["labels"] = labels
-            target.write(json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n")
+            target.write(json.dumps(record, ensure_ascii=False, allow_nan=False, separators=(",", ":")) + "\n")
             count += 1
         return count
 
@@ -156,19 +181,16 @@ def export_downsampled(
     """
     if columns is not None and exclude_columns is not None:
         raise ValueError("--columns et --exclude-columns sont mutuellement exclusifs")
-    if bucket_ms <= 0:
+    if type(bucket_ms) is not int or bucket_ms <= 0:
         raise ValueError("--bucket-ms doit être un entier > 0")
+    validate_epoch_ms(bucket_ms, "--bucket-ms")
     if fmt not in ("csv", "jsonl"):
         raise ValueError(f"format non supporté: {fmt!r}")
     validate_time_range(since, until)
     where, params = sample_filter_sql(boot_id=boot_id, since=since, until=until, alias="s")
     with read_snapshot(db) as conn:
-        fields = conn.execute("PRAGMA table_info(samples)").fetchall()
-        numeric = [
-            field[1]
-            for field in fields
-            if field[1] not in ("sample_id", "ts", "boot_id") and (field[2] or "").upper() != "TEXT"
-        ]
+        metrics, _ = _numeric_metrics(conn)
+        numeric = [name for name, _ in metrics]
         if columns is None:
             excluded = set(exclude_columns or ())
             selected = [c for c in numeric if c not in excluded]
@@ -181,35 +203,35 @@ def export_downsampled(
                 raise ValueError(f"colonnes numériques inconnues: {', '.join(sorted(unknown))}")
             if len(set(selected)) != len(selected):
                 raise ValueError("colonnes dupliquées")
+        collisions = {"bucket_ts", "sample_count"} & set(selected)
+        if collisions:
+            raise ValueError(f"noms réservés à l'agrégation: {', '.join(sorted(collisions))}")
         header = ["bucket_ts", "boot_id", "sample_count", *selected]
-        aggs = ", ".join(f"AVG(s.{quote_identifier(col)})" for col in selected)
+        aggs = ", ".join(f"AVG({_finite_sql('s.' + quote_identifier(col))})" for col in selected)
         select_aggs = f", {aggs}" if aggs else ""
-        # Division entière SQLite (tronque vers 0) ; ajustement pour ts négatifs.
-        bucket_expr = (
-            "CASE WHEN s.ts >= 0 THEN (s.ts / ?) * ?"
-            " ELSE ((s.ts - ? + 1) / ?) * ? END"
-        )
+        # L'indice est toujours représentable dans SQLite, même si sa borne basse ne l'est pas.
+        bucket_expr = "(s.ts / ?) - (s.ts < 0 AND s.ts % ? != 0)"
         sql = (
-            f"SELECT {bucket_expr} AS bucket_ts, s.boot_id, COUNT(*){select_aggs}"
+            f"SELECT {bucket_expr}, s.boot_id, COUNT(*){select_aggs}"
             f" FROM samples AS s{where}"
-            " GROUP BY s.boot_id, bucket_ts"
-            " ORDER BY bucket_ts, s.boot_id"
+            " GROUP BY s.boot_id, 1"
+            " ORDER BY 1, s.boot_id"
         )
-        cursor = conn.execute(sql, [bucket_ms, bucket_ms, bucket_ms, bucket_ms, bucket_ms, *params])
+        cursor = conn.execute(sql, [bucket_ms, bucket_ms, *params])
         count = 0
-        if fmt == "csv":
-            writer = csv.writer(target, lineterminator="\n")
+        writer = csv.writer(target, lineterminator="\n") if fmt == "csv" else None
+        if writer is not None:
             writer.writerow(header)
-            for row in cursor:
+        for index, *values in cursor:
+            row = (index * bucket_ms, *values)
+            if writer is not None:
                 writer.writerow(row)
-                count += 1
-        else:
-            for row in cursor:
+            else:
                 target.write(
-                    json.dumps(dict(zip(header, row)), ensure_ascii=False, separators=(",", ":"))
+                    json.dumps(_json_row(header, row), ensure_ascii=False, allow_nan=False, separators=(",", ":"))
                     + "\n"
                 )
-                count += 1
+            count += 1
         return count
 
 
@@ -218,6 +240,7 @@ def export_events(
     target: TextIO,
     *,
     fmt: str = "csv",
+    boot_id: str | None = None,
     since: int | None = None,
     until: int | None = None,
     source: str | None = None,
@@ -232,9 +255,12 @@ def export_events(
         fields = [field[1] for field in conn.execute("PRAGMA table_info(events)").fetchall()]
         if not {"ts", "source", "kind"} <= set(fields):
             raise ValueError("la base ne contient pas de table events compatible")
+        if boot_id is not None and "boot_id" not in fields:
+            raise ValueError("cette base ne contient pas de provenance de boot pour les événements")
         filters = []
         params: list[str | int] = []
         for value, condition in (
+            (boot_id, "boot_id = ?"),
             (since, "ts >= ?"),
             (until, "ts < ?"),
             (source, "source = ?"),
@@ -258,15 +284,29 @@ def export_events(
         else:
             for row in cursor:
                 target.write(
-                    json.dumps(dict(zip(fields, row)), ensure_ascii=False, separators=(",", ":"))
+                    json.dumps(_json_row(fields, row), ensure_ascii=False, allow_nan=False, separators=(",", ":"))
                     + "\n"
                 )
                 count += 1
         return count
 
 
+def _validate_output_paths(*paths: str | pathlib.Path | None) -> None:
+    seen: set[pathlib.Path] = set()
+    for path in paths:
+        if path is None:
+            continue
+        destination = pathlib.Path(path)
+        if destination.exists() or destination.is_symlink():
+            raise FileExistsError(f"la destination existe déjà: {destination}")
+        resolved = destination.resolve()
+        if resolved in seen:
+            raise ValueError(f"plusieurs sorties désignent le même fichier: {destination}")
+        seen.add(resolved)
+
+
 @contextmanager
-def _output(destination: str):
+def _output(destination: str | pathlib.Path):
     if destination == "-":
         yield sys.stdout
         return
@@ -282,13 +322,13 @@ def _output(destination: str):
         raise
 
 
-def main(argv: Sequence[str] | None = None) -> None:
-    parser = argparse.ArgumentParser(description="Exporter les mesures, labels ou événements")
+def main(argv: Sequence[str] | None = None, *, prog: str | None = None) -> None:
+    parser = argparse.ArgumentParser(prog=prog, description="Exporter les mesures, labels ou événements")
     parser.add_argument("--db", default="data/metrics.db", help="base SQLite existante, ouverte en lecture seule")
     parser.add_argument("--output", default="-", help="nouveau fichier de sortie, ou - pour stdout (défaut)")
     parser.add_argument("--format", choices=("csv", "jsonl"), default="csv", help="format de sortie (défaut : csv)")
     parser.add_argument("--events", action="store_true", help="exporter la table events au lieu de samples")
-    parser.add_argument("--boot", dest="boot_id", help="limiter les mesures à un boot_id")
+    parser.add_argument("--boot", dest="boot_id", help="limiter les mesures ou événements à un boot_id")
     parser.add_argument("--latest-boot", action="store_true", help="limiter au boot le plus récent")
     parser.add_argument("--since", type=int, help="epoch ms inclusif")
     parser.add_argument("--until", type=int, help="epoch ms exclusif")
@@ -300,20 +340,17 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser.add_argument("--kind", help="filtrer les événements par genre (avec --events)")
     parser.add_argument("--severity", help="filtrer les événements par gravité (avec --events)")
     args = parser.parse_args(argv)
-    if args.events and (
-        args.boot_id is not None or args.latest_boot or args.columns is not None
-        or args.exclude_columns is not None or args.bucket_ms is not None
-    ):
-        parser.error("--boot, --latest-boot, --columns, --exclude-columns et --bucket-ms ne s'appliquent pas à --events")
+    if args.events and any(value is not None for value in (args.columns, args.exclude_columns, args.bucket_ms)):
+        parser.error("--columns, --exclude-columns et --bucket-ms ne s'appliquent pas à --events")
     if not args.events and any(v is not None for v in (args.source, args.kind, args.severity)):
         parser.error("--source, --kind et --severity nécessitent --events")
     try:
-        boot_id = None if args.events else resolve_boot_id(args.db, boot_id=args.boot_id, latest_boot=args.latest_boot)
+        boot_id = resolve_boot_id(args.db, boot_id=args.boot_id, latest_boot=args.latest_boot)
         since, until = resolve_last_minutes(args.last_minutes, args.since, args.until)
         with _output(args.output) as target:
             if args.events:
                 count = export_events(
-                    args.db, target, fmt=args.format, since=since, until=until,
+                    args.db, target, fmt=args.format, boot_id=boot_id, since=since, until=until,
                     source=args.source, kind=args.kind, severity=args.severity,
                 )
             elif args.bucket_ms is not None:

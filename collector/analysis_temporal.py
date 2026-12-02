@@ -6,6 +6,7 @@ toutes les fonctions publiques restent ré-exportées par `collector.analyze`.
 
 from __future__ import annotations
 
+from collections import deque
 from collections.abc import Sequence
 import math
 import pathlib
@@ -13,13 +14,13 @@ import re
 import sqlite3
 
 from .analysis_core import (
-    _compute_numeric_stats,
-    _numeric_metrics,
-    _pearson_lists,
-    _percentage,
-    _spearman_lists,
+    _OnlineCovariance, _compute_numeric_stats, _finite_condition, _is_finite_number,
+    _mean_shift, _numeric_metrics, _pearson_from_sums, _percentage, _spearman_lists,
 )
-from .database import read_snapshot, sample_filter_sql, validate_time_range
+from .database import (
+    _SQLITE_INT_MAX, _SQLITE_INT_MIN, exclusive_timestamp_end, has_event_boot_id,
+    read_snapshot, sample_filter_sql, starts_sample_segment, validate_epoch_ms, validate_time_range,
+)
 from .storage import quote_identifier
 
 _CORE_UTIL_RE = re.compile(r"^cpu(\d+)_util$")
@@ -37,7 +38,7 @@ def analyze_drift(
 
     Découpe l'étendue observée [min_ts, max_ts] en `slices` tranches de durée
     égale et compare les statistiques SQLite de la première et de la dernière
-    tranche (utile pour repérer un encrassement ou un échauffement progressif).
+    tranche (útil pour repérer un encrassement ou un échauffement progressif).
     """
     if slices < 2:
         raise ValueError("--slices doit être >= 2")
@@ -61,7 +62,7 @@ def analyze_drift(
         width = max(1, span // slices)
         first_until = min_ts + width
         last_since = max_ts + 1 - width
-        last_until = max_ts + 1
+        last_until = exclusive_timestamp_end(max_ts)
 
         f_where, f_params = sample_filter_sql(boot_id=boot_id, since=min_ts, until=first_until, alias="s")
         l_where, l_params = sample_filter_sql(boot_id=boot_id, since=last_since, until=last_until, alias="s")
@@ -74,8 +75,7 @@ def analyze_drift(
     for first, last in zip(first_stats, last_stats):
         f_mean, f_std = first["mean"], first["std"]
         l_mean, l_std = last["mean"], last["std"]
-        delta = None if f_mean is None or l_mean is None else l_mean - f_mean
-        z_drift = None if delta is None or f_std is None or f_std == 0.0 else delta / f_std
+        delta, z_drift = _mean_shift(f_mean, l_mean, f_std)
         drifts.append({
             "column": first["column"],
             "first_present": first["present"],
@@ -100,6 +100,54 @@ def analyze_drift(
     }
 
 
+def _welch_changepoints(series: list[tuple[int, float]], boot: str, window: int, threshold: float) -> list[dict]:
+    n = len(series)
+    if n < 2 * window:
+        return []
+    origin = series[0][1]
+    pref_sum = [0.0] * (n + 1)
+    pref_sq = [0.0] * (n + 1)
+    for idx, (_, value) in enumerate(series):
+        centered = value - origin
+        pref_sum[idx + 1] = pref_sum[idx] + centered
+        pref_sq[idx + 1] = pref_sq[idx] + centered * centered
+
+    candidates: list[tuple[int, float, float, float]] = []
+    for i in range(window, n - window + 1):
+        s1 = pref_sum[i] - pref_sum[i - window]
+        sq1 = pref_sq[i] - pref_sq[i - window]
+        s2 = pref_sum[i + window] - pref_sum[i]
+        sq2 = pref_sq[i + window] - pref_sq[i]
+        if not all(map(math.isfinite, (s1, sq1, s2, sq2))):
+            continue
+        m1, m2 = s1 / window, s2 / window
+        v1 = max(0.0, (sq1 - window * m1 * m1) / (window - 1))
+        v2 = max(0.0, (sq2 - window * m2 * m2) / (window - 1))
+        se = math.sqrt((v1 + v2) / window)
+        if se > 0.0:
+            score = (m2 - m1) / se
+        elif m2 != m1:
+            score = math.copysign(1e9, m2 - m1)
+        else:
+            score = 0.0
+        if abs(score) >= threshold:
+            candidates.append((i, m1, m2, score))
+
+    # Suppression des non-maxima dans un voisinage de +/- window.
+    candidates.sort(key=lambda item: -abs(item[3]))
+    kept = []
+    for cand in candidates:
+        if all(abs(cand[0] - prev[0]) >= window for prev in kept):
+            kept.append(cand)
+    return [
+        {
+            "boot_id": boot, "ts": series[i][0], "before_mean": origin + m1,
+            "after_mean": origin + m2, "delta": m2 - m1, "score": score,
+        }
+        for i, m1, m2, score in kept
+    ]
+
+
 def detect_changepoints(
     db: str | pathlib.Path,
     column: str,
@@ -112,7 +160,7 @@ def detect_changepoints(
 ) -> dict:
     """Détecte les ruptures de régime par fenêtre glissante bilatérale (score de Welch).
 
-    Compare [i - window : i] et [i : i + window] par `boot_id` en O(N), puis
+    Compare [i - window : i] et [i : i + window] sur chaque segment continu, puis
     applique une suppression des non-maxima sur une portée de `window` ticks.
     """
     if window < 3:
@@ -121,7 +169,7 @@ def detect_changepoints(
         raise ValueError("--cp-threshold doit être un nombre fini > 0")
     validate_time_range(since, until)
     where, params = sample_filter_sql(boot_id=boot_id, since=since, until=until, alias="s")
-    prefix = (where + " AND ") if where else " WHERE "
+    changepoints: list[dict] = []
     with read_snapshot(db) as conn:
         metrics, order_col = _numeric_metrics(conn)
         numeric_names = [name for name, _ in metrics]
@@ -129,60 +177,22 @@ def detect_changepoints(
             raise ValueError(f"métrique numérique introuvable: {column!r}")
         qc = quote_identifier(column)
         cursor = conn.execute(
-            f"SELECT s.boot_id, s.ts, s.{qc} FROM samples AS s{prefix}s.{qc} IS NOT NULL"
+            f"SELECT s.boot_id, s.ts, s.{qc} FROM samples AS s{where}"
             f" ORDER BY s.boot_id, s.{quote_identifier(order_col)}",
             params,
         )
-        per_boot: dict[str, list[tuple[int, float]]] = {}
-        for b, ts, val in cursor:
-            per_boot.setdefault(b, []).append((ts, float(val)))
-
-    changepoints: list[dict] = []
-    for b, series in per_boot.items():
-        n = len(series)
-        if n < 2 * window:
-            continue
-        vals = [v for _, v in series]
-        pref_sum = [0.0] * (n + 1)
-        pref_sq = [0.0] * (n + 1)
-        for idx, v in enumerate(vals):
-            pref_sum[idx + 1] = pref_sum[idx] + v
-            pref_sq[idx + 1] = pref_sq[idx] + v * v
-
-        candidates: list[tuple[int, float, float, float]] = []
-        for i in range(window, n - window + 1):
-            s1 = pref_sum[i] - pref_sum[i - window]
-            sq1 = pref_sq[i] - pref_sq[i - window]
-            s2 = pref_sum[i + window] - pref_sum[i]
-            sq2 = pref_sq[i + window] - pref_sq[i]
-            m1 = s1 / window
-            m2 = s2 / window
-            v1 = max(0.0, (sq1 - window * m1 * m1) / (window - 1))
-            v2 = max(0.0, (sq2 - window * m2 * m2) / (window - 1))
-            se = math.sqrt((v1 + v2) / window)
-            if se > 0.0:
-                score = (m2 - m1) / se
-            elif m2 != m1:
-                score = math.copysign(1e9, m2 - m1)
-            else:
-                score = 0.0
-            if abs(score) >= threshold:
-                candidates.append((i, m1, m2, score))
-
-        candidates.sort(key=lambda item: -abs(item[3]))
-        kept: list[tuple[int, float, float, float]] = []
-        for cand in candidates:
-            if all(abs(cand[0] - prev[0]) >= window for prev in kept):
-                kept.append(cand)
-        for i, m1, m2, score in sorted(kept, key=lambda item: item[0]):
-            changepoints.append({
-                "boot_id": b,
-                "ts": series[i][0],
-                "before_mean": m1,
-                "after_mean": m2,
-                "delta": m2 - m1,
-                "score": score,
-            })
+        series: list[tuple[int, float]] = []
+        previous: tuple[str, int] | None = None
+        for boot, ts, value in cursor:
+            usable = _is_finite_number(value)
+            if series and previous is not None and (not usable or starts_sample_segment(previous, boot, ts)):
+                changepoints.extend(_welch_changepoints(series, previous[0], window, threshold))
+                series.clear()
+            if usable:
+                series.append((ts, float(value)))
+            previous = boot, ts
+        if series and previous is not None:
+            changepoints.extend(_welch_changepoints(series, previous[0], window, threshold))
 
     changepoints.sort(key=lambda item: (-abs(item["score"]), item["ts"]))
     return {
@@ -210,15 +220,14 @@ def lag_correlate(
     """Corrélation croisée décalée entre `source[t - lag]` et `target[t]` par boot.
 
     Mesure le temps de réponse physique (ex. inertie thermique entre puissance
-    `rapl_pkg_watts` et température `k10temp_tctl`), sans jamais apparier entre
-    deux boots distincts. Supporte `pearson` et `spearman`.
+    `rapl_pkg_watts` et température `k10temp_tctl`) avec un tampon par segment.
     """
     if max_lag < 0:
         raise ValueError("--max-lag doit être >= 0")
     if min_pairs < 2:
         raise ValueError("--min-pairs doit être >= 2")
     if method not in {"pearson", "spearman"}:
-        raise ValueError("--method doit valoir 'pearson' ou 'spearman'")
+        raise ValueError("--method doit valoir pearson ou spearman")
     validate_time_range(since, until)
     where, params = sample_filter_sql(boot_id=boot_id, since=since, until=until, alias="s")
     with read_snapshot(db) as conn:
@@ -230,28 +239,50 @@ def lag_correlate(
         qt = quote_identifier(target_column)
         qs = quote_identifier(source_column)
         cursor = conn.execute(
-            f"SELECT s.boot_id, s.{qt}, s.{qs} FROM samples AS s{where}"
+            f"SELECT s.boot_id, s.ts, s.{qt}, s.{qs} FROM samples AS s{where}"
             f" ORDER BY s.boot_id, s.{quote_identifier(order_col)}",
             params,
         )
-        per_boot: dict[str, list[tuple[float | None, float | None]]] = {}
-        for b, t_val, s_val in cursor:
-            per_boot.setdefault(b, []).append((t_val, s_val))
+        previous: tuple[str, int] | None = None
+        if method == "pearson":
+            accumulated = [_OnlineCovariance() for _ in range(max_lag + 1)]
+            history: deque[float | None] = deque(maxlen=max_lag + 1)
+            for boot, ts, target_value, source_value in cursor:
+                if starts_sample_segment(previous, boot, ts):
+                    history.clear()
+                previous = boot, ts
+                history.appendleft(float(source_value) if _is_finite_number(source_value) else None)
+                if _is_finite_number(target_value):
+                    y = float(target_value)
+                    for stats, x in zip(accumulated, history):
+                        if x is not None:
+                            stats.add(x, y)
+            coefficients = [
+                (stats.pairs, stats.correlation() if stats.pairs >= min_pairs else None) for stats in accumulated
+            ]
+        else:
+            segments: list[list[tuple[float | None, float | None]]] = []
+            for boot, ts, target_value, source_value in cursor:
+                if starts_sample_segment(previous, boot, ts):
+                    segments.append([])
+                previous = boot, ts
+                x = float(source_value) if _is_finite_number(source_value) else None
+                y = float(target_value) if _is_finite_number(target_value) else None
+                segments[-1].append((x, y))
+            coefficients = []
+            for lag in range(max_lag + 1):
+                xs, ys = [], []
+                for segment in segments:
+                    for index in range(lag, len(segment)):
+                        x, y = segment[index - lag][0], segment[index][1]
+                        if x is not None and y is not None:
+                            xs.append(x)
+                            ys.append(y)
+                count = len(xs)
+                coefficients.append((count, _spearman_lists(xs, ys) if count >= min_pairs else None))
 
-    corr_fn = _spearman_lists if method == "spearman" else _pearson_lists
     lags: list[dict] = []
-    for lag in range(max_lag + 1):
-        xs: list[float] = []
-        ys: list[float] = []
-        for series in per_boot.values():
-            for i in range(lag, len(series)):
-                y = series[i][0]
-                x = series[i - lag][1]
-                if x is not None and y is not None:
-                    xs.append(float(x))
-                    ys.append(float(y))
-        n = len(xs)
-        r = corr_fn(xs, ys) if n >= min_pairs else None
+    for lag, (n, r) in enumerate(coefficients):
         lags.append({
             "lag": lag,
             "pairs": n,
@@ -284,7 +315,7 @@ def _fit_ols_sql(
 ) -> dict:
     qt = quote_identifier(temp_col)
     qp = quote_identifier(power_col)
-    cond = f"{qt} IS NOT NULL AND {qp} IS NOT NULL"
+    cond = f"{_finite_condition(qt)} AND {_finite_condition(qp)}"
     n, mt, mp, max_t, max_p = conn.execute(
         f"SELECT COUNT(CASE WHEN {cond} THEN 1 END),"
         f" AVG(CASE WHEN {cond} THEN {qt} END),"
@@ -297,6 +328,8 @@ def _fit_ols_sql(
     r_th = None
     t_idle = None
     r_sq = None
+    mt = mt if _is_finite_number(mt) else None
+    mp = mp if _is_finite_number(mp) else None
     if n >= min_pairs and mt is not None and mp is not None:
         sxy, sxx, syy = conn.execute(
             f"SELECT SUM(CASE WHEN {cond} THEN ({qp} - ?) * ({qt} - ?) END),"
@@ -305,12 +338,13 @@ def _fit_ols_sql(
             f" FROM samples AS s{where}",
             [mp, mt, mp, mp, mt, mt, *params],
         ).fetchone()
-        if sxy is not None and sxx is not None and sxx > 0.0:
-            r_th = sxy / sxx
-            t_idle = mt - r_th * mp
-            if syy is not None and syy > 0.0:
-                r = max(-1.0, min(1.0, sxy / math.sqrt(sxx * syy)))
-                r_sq = r * r
+        if _is_finite_number(sxy) and _is_finite_number(sxx) and sxx > 0.0:
+            slope = sxy / sxx
+            offset = mt - slope * mp
+            if _is_finite_number(slope) and _is_finite_number(offset):
+                r_th, t_idle = slope, offset
+            r = _pearson_from_sums(sxy, sxx, syy)
+            r_sq = r * r if r is not None else None
     return {
         "pairs": n,
         "r_th_c_per_w": r_th,
@@ -393,8 +427,7 @@ def compare_boots(
     for base, target in zip(b_stats, t_stats):
         b_mean, b_std = base["mean"], base["std"]
         t_mean, t_std = target["mean"], target["std"]
-        delta = None if b_mean is None or t_mean is None else t_mean - b_mean
-        z_shift = None if delta is None or b_std is None or b_std == 0.0 else delta / b_std
+        delta, z_shift = _mean_shift(b_mean, t_mean, b_std)
         comparisons.append({
             "column": base["column"],
             "baseline_present": base["present"],
@@ -432,6 +465,7 @@ def event_impact(
         raise ValueError("--event-impact ne peut pas être vide")
     if window_ms <= 0:
         raise ValueError("--impact-window-ms doit être > 0")
+    validate_epoch_ms(window_ms, "--impact-window-ms")
     validate_time_range(since, until)
     base_where, base_params = sample_filter_sql(boot_id=boot_id, since=since, until=until, alias="s")
     prefix = (base_where + " AND ") if base_where else " WHERE "
@@ -444,21 +478,22 @@ def event_impact(
     if until is not None:
         ev_filters.append("e.ts < ?")
         ev_params.append(until)
-    ev_cond = " AND ".join(ev_filters)
-
-    before_where = (
-        prefix + f"EXISTS (SELECT 1 FROM events AS e WHERE {ev_cond}"
-        " AND s.ts >= e.ts - ? AND s.ts < e.ts)"
-    )
-    after_where = (
-        prefix + f"EXISTS (SELECT 1 FROM events AS e WHERE {ev_cond}"
-        " AND s.ts >= e.ts AND s.ts < e.ts + ?)"
-    )
-    before_params = [*base_params, *ev_params, window_ms]
-    after_params = [*base_params, *ev_params, window_ms]
-
     with read_snapshot(db) as conn:
         metrics, _ = _numeric_metrics(conn)
+        association = ""
+        if has_event_boot_id(conn):
+            if boot_id is not None:
+                ev_filters.append("(e.boot_id = ? OR e.boot_id IS NULL)")
+                ev_params.append(boot_id)
+            association = " AND (e.boot_id = s.boot_id OR e.boot_id IS NULL)"
+        ev_cond = " AND ".join(ev_filters)
+        match = prefix + f"EXISTS (SELECT 1 FROM events AS e WHERE {ev_cond}{association}"
+        # Les bornes inclusives restent des contraintes d'index sur e.ts.
+        before_where = match + " AND e.ts > s.ts AND e.ts <= min(?, s.ts + ?))"
+        after_where = match + " AND e.ts <= s.ts AND e.ts >= max(?, s.ts - ?))"
+        before_params = [*base_params, *ev_params, _SQLITE_INT_MAX, window_ms]
+        after_params = [*base_params, *ev_params, _SQLITE_INT_MIN, window_ms - 1]
+
         events_found = conn.execute(
             f"SELECT COUNT(*) FROM events AS e WHERE {ev_cond}", ev_params
         ).fetchone()[0]
@@ -475,8 +510,7 @@ def event_impact(
     for before, after in zip(before_stats, after_stats):
         b_mean, b_std = before["mean"], before["std"]
         a_mean, a_std = after["mean"], after["std"]
-        delta = None if b_mean is None or a_mean is None else a_mean - b_mean
-        z_shift = None if delta is None or b_std is None or b_std == 0.0 else delta / b_std
+        delta, z_shift = _mean_shift(b_mean, a_mean, b_std)
         diffs.append({
             "column": before["column"],
             "before_present": before["present"],
@@ -597,6 +631,7 @@ def analyze_core_skew(
 def detect_event_bursts(
     db: str | pathlib.Path,
     *,
+    boot_id: str | None = None,
     since: int | None = None,
     until: int | None = None,
     gap_ms: int = 10_000,
@@ -619,41 +654,39 @@ def detect_event_bursts(
         params.append(until)
     if not include_collector:
         filters.append("NOT (source = 'collector' AND kind IN ('start', 'stop'))")
-    where = " WHERE " + " AND ".join(filters) if filters else ""
-    with read_snapshot(db) as conn:
-        rows = conn.execute(
-            f"SELECT ts, source, kind, severity FROM events{where} ORDER BY ts, id",
-            params,
-        ).fetchall()
-
     bursts: list[dict] = []
-    cur: list[tuple] = []
-
-    def flush() -> None:
-        if len(cur) >= min_events:
-            kinds: dict[str, int] = {}
-            sevs: dict[str, int] = {}
-            for _, _, k, s in cur:
-                kinds[k] = kinds.get(k, 0) + 1
-                sev = s or "unknown"
-                sevs[sev] = sevs.get(sev, 0) + 1
-            bursts.append({
-                "ts_start": cur[0][0],
-                "ts_end": cur[-1][0],
-                "duration_ms": cur[-1][0] - cur[0][0],
-                "count": len(cur),
-                "kinds": kinds,
-                "severities": sevs,
-            })
-
-    for row in rows:
-        if cur and (row[0] - cur[-1][0]) > gap_ms:
-            flush()
-            cur = []
-        cur.append(row)
-    flush()
+    current: dict | None = None
+    with read_snapshot(db) as conn:
+        boot_expr = "NULL"
+        if has_event_boot_id(conn):
+            boot_expr = "boot_id"
+            if boot_id is not None:
+                filters.append("(boot_id = ? OR boot_id IS NULL)")
+                params.append(boot_id)
+        where = " WHERE " + " AND ".join(filters) if filters else ""
+        cursor = conn.execute(
+            f"SELECT {boot_expr} AS event_boot, ts, kind, severity FROM events{where} ORDER BY event_boot, ts, id",
+            params,
+        )
+        for event_boot, ts, kind, severity in cursor:
+            if current is None or event_boot != current["boot_id"] or ts - current["ts_end"] > gap_ms:
+                if current is not None and current["count"] >= min_events:
+                    bursts.append(current)
+                current = {
+                    "boot_id": event_boot, "ts_start": ts, "ts_end": ts, "duration_ms": 0,
+                    "count": 0, "kinds": {}, "severities": {},
+                }
+            current["ts_end"] = ts
+            current["duration_ms"] = ts - current["ts_start"]
+            current["count"] += 1
+            current["kinds"][kind] = current["kinds"].get(kind, 0) + 1
+            sev = severity or "unknown"
+            current["severities"][sev] = current["severities"].get(sev, 0) + 1
+    if current is not None and current["count"] >= min_events:
+        bursts.append(current)
     bursts.sort(key=lambda b: (-b["count"], b["ts_start"]))
     return {
+        "boot_id": boot_id,
         "window": {"since": since, "until": until},
         "gap_ms": gap_ms,
         "min_events": min_events,
@@ -782,7 +815,7 @@ def analyze_trend(
         trends: list[dict] = []
         for col in selected:
             qc = quote_identifier(col)
-            cond = f"{qc} IS NOT NULL"
+            cond = _finite_condition(qc)
             n, t0, t1, mt, my = conn.execute(
                 f"SELECT COUNT(CASE WHEN {cond} THEN 1 END),"
                 f" MIN(CASE WHEN {cond} THEN s.ts END),"

@@ -7,6 +7,7 @@ import pathlib
 import sqlite3
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from collector import merge as merge_module
 from collector.backup import verify_database
@@ -37,8 +38,8 @@ class MergeDatabasesTest(unittest.TestCase):
             s2.ensure_columns(["temp_c", "fan_rpm"])
             s2.insert_samples([{"ts": 5000, "boot_id": "b2", "temp_c": 60.0, "fan_rpm": 1200.0}])
             # Même dedup -> ignoré ; nouvel événement -> inséré
-            s2.add_event(1000, "kmsg", "mce", "error", "err", "b1:1")
-            s2.add_event(5000, "kmsg", "thermal_trip", "critical", "hot", "b2:1")
+            s2.add_event(1000, "kmsg", "mce", "error", "err", "b1:1", boot_id="b1")
+            s2.add_event(5000, "kmsg", "thermal_trip", "critical", "hot", "b2:1", boot_id="b2")
             # Même label -> ignoré
             w = s2.start_label(1000, "normal", "ref")
             s2.end_label(2000, w)
@@ -54,6 +55,9 @@ class MergeDatabasesTest(unittest.TestCase):
         self.assertEqual(res["labels_skipped"], 1)
         self.assertEqual(res["columns"], ["fan_rpm", "note", "temp_c"])
         self.assertTrue(verify_database(dest)["ok"])
+        with sqlite3.connect(dest) as conn:
+            self.assertEqual(conn.execute("SELECT boot_id FROM events ORDER BY ts").fetchall(), [("b1",), ("b2",)])
+        conn.close()
 
     def test_rejects_type_conflicts_and_existing_destination(self):
         conflict = self.root / "conflict.db"
@@ -67,6 +71,65 @@ class MergeDatabasesTest(unittest.TestCase):
         dest.write_bytes(b"existing")
         with self.assertRaises(FileExistsError):
             merge_databases([self.db1, self.db2], dest)
+
+    def test_schema_and_rows_come_from_the_same_snapshot_when_source_changes(self):
+        ensure_columns = Storage.ensure_columns
+
+        def add_sensor_during_merge(target, fields, types):
+            ensure_columns(active, ["new_sensor"])
+            active.insert_samples([{"ts": 6000, "boot_id": "b2", "new_sensor": 70.0}])
+            ensure_columns(target, fields, types)
+
+        with Storage(self.db2, SCHEMA) as active, patch.object(Storage, "ensure_columns", add_sensor_during_merge):
+            result = merge_databases([self.db1, self.db2], self.root / "merged.db")
+        self.assertEqual(result["samples"], 2)
+        self.assertEqual(result["columns"], ["fan_rpm", "note", "temp_c"])
+        self.assertEqual(verify_database(self.db2)["counts"]["samples"], 2)
+
+    def test_refuses_the_same_source_under_multiple_paths(self):
+        alias = self.root / "alias.db"
+        alias.symlink_to(self.db1)
+        dest = self.root / "merged.db"
+        with self.assertRaisesRegex(ValueError, "plusieurs fois"):
+            merge_databases([self.db1, alias], dest)
+        self.assertFalse(dest.exists())
+
+    def test_merge_keeps_a_destination_created_before_publication(self):
+        dest = self.root / "merged.db"
+        insert = Storage._insert_sample_rows
+
+        def append_with_competing_output(target, columns, rows):
+            if not dest.exists():
+                dest.write_bytes(b"competing output")
+            return insert(target, columns, rows)
+
+        with patch.object(Storage, "_insert_sample_rows", append_with_competing_output):
+            with self.assertRaises(FileExistsError):
+                merge_databases([self.db1, self.db2], dest)
+        self.assertEqual(dest.read_bytes(), b"competing output")
+        self.assertEqual(list(self.root.glob(".aad-*")), [])
+
+    def test_keeps_the_earliest_boot_start_when_sources_are_supplied_out_of_order(self):
+        with Storage(self.db2, SCHEMA) as storage:
+            storage.conn.execute("UPDATE boots SET ts_first=3000 WHERE boot_id='b1'")
+        dest = self.root / "merged.db"
+        result = merge_databases([self.db2, self.db1], dest)
+        self.assertEqual(result["boots"], 2)
+        with sqlite3.connect(dest) as conn:
+            self.assertEqual(conn.execute("SELECT ts_first FROM boots WHERE boot_id='b1'").fetchone()[0], 1000)
+        conn.close()
+
+    def test_merge_preserves_distinct_label_scopes_at_the_same_timestamp(self):
+        for path, boot in [(self.db1, "b1"), (self.db2, "b2")]:
+            with Storage(path, SCHEMA) as storage:
+                storage.end_label(2000, storage.start_label(1000, "scoped", boot_id=boot))
+        dest = self.root / "merged.db"
+        result = merge_databases([self.db1, self.db2], dest)
+        self.assertEqual((result["labels_inserted"], result["labels_skipped"]), (3, 1))
+        with sqlite3.connect(dest) as conn:
+            self.assertEqual(conn.execute("SELECT boot_id FROM labels WHERE label='scoped' ORDER BY boot_id").fetchall(),
+                             [("b1",), ("b2",)])
+        conn.close()
 
     def test_cli_json_and_validation(self):
         dest = self.root / "cli_merged.db"
@@ -82,14 +145,15 @@ class MergeDatabasesTest(unittest.TestCase):
         legacy = self.root / "legacy.db"
         with sqlite3.connect(legacy) as conn:
             conn.executescript(
-                "CREATE TABLE samples (ts INTEGER PRIMARY KEY, boot_id TEXT NOT NULL, temp_c REAL);"
+                "CREATE TABLE samples (ts INTEGER PRIMARY KEY, boot_id TEXT NOT NULL,"
+                " temp_c DOUBLE PRECISION, note VARCHAR(30));"
                 "CREATE TABLE boots (boot_id TEXT PRIMARY KEY, ts_first INTEGER NOT NULL, kernel TEXT, notes TEXT);"
                 "CREATE TABLE events (id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL,"
                 " source TEXT NOT NULL, kind TEXT NOT NULL, severity TEXT, message TEXT);"
                 "CREATE TABLE labels (id INTEGER PRIMARY KEY AUTOINCREMENT, ts_start INTEGER NOT NULL,"
                 " ts_end INTEGER, label TEXT NOT NULL, notes TEXT);"
                 "INSERT INTO boots VALUES ('legacy-boot', 500, '6.6', NULL);"
-                "INSERT INTO samples VALUES (500, 'legacy-boot', 38.5);"
+                "INSERT INTO samples VALUES (500, 'legacy-boot', 38.5, 'legacy');"
                 "INSERT INTO events (ts, source, kind, severity, message) VALUES (500, 'kmsg', 'mce', 'error', 'old');"
             )
         conn.close()

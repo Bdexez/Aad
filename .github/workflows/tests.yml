@@ -27,6 +27,17 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python-version }}
+      - name: Install the package with neural detection support
+        if: matrix.python-version == '3.10' || matrix.python-version == '3.12'
+        run: python -m pip install '.[ml]'
+      - name: Verify the installed CLI can initialize a database
+        if: matrix.python-version == '3.10' || matrix.python-version == '3.12'
+        run: |
+          smoke_dir=$(mktemp -d)
+          cd "$smoke_dir"
+          aad label --db smoke.db start normal
+          aad autoencoder train --help
+          aad autoencoder calibrate --help
       - name: Verify bytecode compilation
         run: python -m compileall -q collector tests
       - name: Run the test suite

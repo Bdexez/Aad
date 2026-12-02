@@ -32,6 +32,18 @@ class ReadSnapshotTest(unittest.TestCase):
         with read_snapshot(self.db) as conn:
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM samples").fetchone()[0], 1)
 
+    def test_borrowing_a_snapshot_keeps_its_view_and_connection_open(self):
+        with read_snapshot(self.db) as conn:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM samples").fetchone()[0], 0)
+            self.storage.insert_samples([{"ts": 1, "boot_id": "a"}])
+            with read_snapshot(conn) as borrowed:
+                self.assertIs(borrowed, conn)
+                self.assertEqual(borrowed.execute("SELECT COUNT(*) FROM samples").fetchone()[0], 0)
+            self.assertTrue(conn.in_transaction)
+        with self.assertRaisesRegex(ValueError, "snapshot actif"):
+            with read_snapshot(self.storage.conn):
+                self.fail("borrowed a writing connection")
+
     def test_exception_closes_the_snapshot_connection(self):
         with self.assertRaisesRegex(ValueError, "consumer failed"):
             with read_snapshot(self.db) as conn:
@@ -62,12 +74,19 @@ class ReadSnapshotTest(unittest.TestCase):
             resolve_last_minutes(5.0, 100, None)
         with self.assertRaises(ValueError):
             resolve_last_minutes(0.0, None, None)
+        for since, until in ((-(1 << 63) - 1, None), (None, 1 << 63)):
+            with self.subTest(since=since, until=until), self.assertRaisesRegex(ValueError, "SQLite"):
+                validate_time_range(since, until)
+        for minutes in (1e20, 1e308):
+            with self.subTest(minutes=minutes), self.assertRaisesRegex(ValueError, "--last-minutes"):
+                resolve_last_minutes(minutes, None, None)
 
     def test_resolve_boot_id_picks_most_recent_boot_and_rejects_conflict(self):
         self.storage.insert_samples([
             {"ts": 100, "boot_id": "old"},
             {"ts": 500, "boot_id": "newest"},
             {"ts": 300, "boot_id": "mid"},
+            {"ts": 500, "boot_id": "another"},
         ])
         self.assertEqual(resolve_boot_id(self.db, latest_boot=True), "newest")
         with self.assertRaises(ValueError):

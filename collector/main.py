@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 from collections import deque
 from collections.abc import Sequence
+from itertools import islice
 import json
 import logging
 import math
@@ -40,8 +41,9 @@ FLUSH_INTERVAL = 30.0
 #: Garde-fou si la base devient inécrivable : on jette plutôt que d'OOM.
 MAX_BUFFER = 10_000
 MAX_EVENT_BUFFER = 10_000
+EVENT_BATCH_SIZE = 256
 
-SCHEMA = pathlib.Path(__file__).resolve().parent.parent / "schema.sql"
+SCHEMA = pathlib.Path(__file__).resolve().with_name("schema.sql")
 
 
 def validate_seconds(value: float, option: str) -> None:
@@ -173,7 +175,7 @@ class Collector:
             stored = self._queue_event(event)
         else:
             try:
-                stored = self.storage.add_event(*event)
+                stored = self.storage.add_event(*event, boot_id=self.boot)
             except (sqlite3.Error, OSError):
                 log.exception("écriture d'événement impossible, mise en attente")
                 stored = self._queue_event(event)
@@ -197,16 +199,17 @@ class Collector:
 
     def _flush_events(self) -> None:
         while self._event_buffer:
-            event = self._event_buffer[0]
+            batch = list(islice(self._event_buffer, EVENT_BATCH_SIZE))
             try:
-                self.storage.add_event(*event)
+                self.storage.add_events(batch, boot_id=self.boot)
             except (sqlite3.Error, OSError):
                 log.exception("écriture de %d événement(s) en attente impossible",
                               len(self._event_buffer))
                 break
-            self._event_buffer.popleft()
-            if event[-1] is not None:
-                self._event_dedup.discard(event[-1])
+            for _ in batch:
+                event = self._event_buffer.popleft()
+                if event[-1] is not None:
+                    self._event_dedup.discard(event[-1])
 
     def _record_failure(self, name: str, message: str) -> None:
         self._store_event("collector", "reader_fail", "warning", f"{name}: {message}")
@@ -522,8 +525,8 @@ def run_scan(top: int = 6, *, as_json: bool = False) -> None:
           + ("Rien de bloquant." if not result["criticals"] else "À examiner avant de collecter."))
 
 
-def main(argv: Sequence[str] | None = None) -> None:
-    ap = argparse.ArgumentParser(description="AAD — collecte de télémétrie matérielle")
+def main(argv: Sequence[str] | None = None, *, prog: str | None = None) -> None:
+    ap = argparse.ArgumentParser(prog=prog, description="AAD — collecte de télémétrie matérielle")
     ap.add_argument("--db", default="data/metrics.db")
     ap.add_argument("--period", type=float, default=1.0, help="secondes entre deux samples")
     ap.add_argument("--duration", type=float, help="arrêt automatique après N secondes")

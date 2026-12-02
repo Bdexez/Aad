@@ -10,13 +10,16 @@ from __future__ import annotations
 import argparse
 from collections.abc import Sequence
 import html
+import math
 import pathlib
 import sqlite3
 
-from .analyze import _numeric_metrics, analyze_dataset, audit_labels, check_physical_bounds
+from .analysis_core import _finite_sql, _is_finite_number, _numeric_metrics
+from .analyze import analyze_dataset, audit_labels, check_physical_bounds
 from .backup import verify_database
-from .database import read_snapshot, resolve_boot_id, resolve_last_minutes, sample_filter_sql, validate_time_range
+from .database import SnapshotSource, read_snapshot, resolve_boot_id, resolve_last_minutes, sample_filter_sql, validate_time_range
 from .detector import detect_anomalies
+from .export import _output
 from .report import dataset_report
 from .storage import quote_identifier
 
@@ -27,6 +30,11 @@ def _sparkline_svg(values: list[float], width: int = 160, height: int = 28) -> s
         return '<svg width="160" height="28" aria-label="courbe indisponible"></svg>'
     lo, hi = min(values), max(values)
     span = hi - lo
+    if not math.isfinite(span):
+        scale = max(abs(lo), abs(hi))
+        values = [value / scale for value in values]
+        lo, hi = lo / scale, hi / scale
+        span = hi - lo
     pad = 2.0
     usable_w = width - 2 * pad
     usable_h = height - 2 * pad
@@ -45,16 +53,18 @@ def _sparkline_svg(values: list[float], width: int = 160, height: int = 28) -> s
 
 
 def _fetch_sparklines(
-    db: str | pathlib.Path,
+    db: SnapshotSource,
     *,
     boot_id: str | None,
     since: int | None,
     until: int | None,
     max_points: int = 120,
 ) -> dict[str, list[float]]:
+    if max_points < 1:
+        raise ValueError("le nombre maximal de points doit être >= 1")
     where, params = sample_filter_sql(boot_id=boot_id, since=since, until=until, alias="s")
     with read_snapshot(db) as conn:
-        metrics, _ = _numeric_metrics(conn)
+        metrics, order_column = _numeric_metrics(conn)
         if not metrics:
             return {}
         total, min_ts, max_ts = conn.execute(
@@ -63,29 +73,30 @@ def _fetch_sparklines(
         if not total or min_ts is None or max_ts is None:
             return {name: [] for name, _ in metrics}
         names = [name for name, _ in metrics]
-        if total <= max_points or max_ts <= min_ts:
+        if total <= max_points:
             proj = ", ".join(f"s.{quote_identifier(n)}" for n in names)
             rows = conn.execute(
-                f"SELECT {proj} FROM samples AS s{where} ORDER BY s.ts", params
+                f"SELECT {proj} FROM samples AS s{where} ORDER BY s.ts, s.{quote_identifier(order_column)}", params,
             ).fetchall()
         else:
-            bucket = max(1, (max_ts - min_ts + 1) // max_points)
-            aggs = ", ".join(f"AVG(s.{quote_identifier(n)})" for n in names)
+            bucket = (max_ts - min_ts + max_points) // max_points
+            aggs = ", ".join(f"AVG({_finite_sql('s.' + quote_identifier(n))})" for n in names)
             rows = conn.execute(
                 f"SELECT {aggs} FROM samples AS s{where}"
-                " GROUP BY (s.ts / ?) ORDER BY (s.ts / ?)",
-                [*params, bucket, bucket],
+                " GROUP BY CAST((s.ts - ?) / ? AS INTEGER)"
+                " ORDER BY MIN(s.ts)",
+                [*params, min_ts, bucket],
             ).fetchall()
     series: dict[str, list[float]] = {n: [] for n in names}
     for row in rows:
         for name, val in zip(names, row):
-            if val is not None:
+            if _is_finite_number(val):
                 series[name].append(float(val))
     return series
 
 
 def _fmt(v: float | None, digits: int = 2) -> str:
-    return "n/a" if v is None else f"{v:.{digits}f}"
+    return f"{v:.{digits}f}" if _is_finite_number(v) else "n/a"
 
 
 def render_html_report(
@@ -102,24 +113,25 @@ def render_html_report(
 ) -> str:
     """Produit le document HTML complet depuis une base existante en lecture seule."""
     validate_time_range(since, until)
-    integrity = verify_database(db)
-    rep = dataset_report(db, boot_id=boot_id, since=since, until=until)
-    ana = analyze_dataset(db, boot_id=boot_id, since=since, until=until)
-    aud = audit_labels(db, boot_id=boot_id, since=since, until=until)
-    bounds = check_physical_bounds(db, boot_id=boot_id, since=since, until=until)
-    sparks = _fetch_sparklines(db, boot_id=boot_id, since=since, until=until)
     detection = None
-    if baseline_label is not None or load_model is not None:
-        detection = detect_anomalies(
-            db,
-            baseline_label=baseline_label,
-            load_model=load_model,
-            boot_id=boot_id,
-            since=since,
-            until=until,
-            threshold=threshold,
-            min_samples=min_samples,
-        )
+    with read_snapshot(db) as conn:
+        integrity = verify_database(db, snapshot=conn)
+        rep = dataset_report(conn, boot_id=boot_id, since=since, until=until)
+        ana = analyze_dataset(conn, boot_id=boot_id, since=since, until=until)
+        aud = audit_labels(conn, boot_id=boot_id, since=since, until=until)
+        bounds = check_physical_bounds(conn, boot_id=boot_id, since=since, until=until)
+        sparks = _fetch_sparklines(conn, boot_id=boot_id, since=since, until=until)
+        if baseline_label is not None or load_model is not None:
+            detection = detect_anomalies(
+                conn,
+                baseline_label=baseline_label,
+                load_model=load_model,
+                boot_id=boot_id,
+                since=since,
+                until=until,
+                threshold=threshold,
+                min_samples=min_samples,
+            )
 
     esc = html.escape
     samples = rep["samples"]
@@ -131,9 +143,11 @@ def render_html_report(
         f"<td>{b['gaps']}</td><td>{b['duplicate_timestamps']}</td><td>{b['clock_regressions']}</td></tr>"
         for b in ana["cadence"]
     )
+    constant_badge = ' <span class="tag">constante</span>'
     metric_rows = "".join(
-        f"<tr><td><code>{esc(m['column'])}</code>{' <span class=\"tag\">constante</span>' if m['is_constant'] else ''}</td>"
-        f"<td>{m['present']} / {samples['count']}</td>"
+        f"<tr><td><code>{esc(m['column'])}</code>{constant_badge if m['is_constant'] else ''}</td>"
+        f"<td>{m['present']} / {samples['count']}"
+        f"{' ({} invalide(s))'.format(m['invalid']) if m['invalid'] else ''}</td>"
         f"<td>{_fmt(m['min'])}</td><td>{_fmt(m['mean'])}</td><td>{_fmt(m['std'])}</td><td>{_fmt(m['max'])}</td>"
         f"<td>{_sparkline_svg(sparks.get(m['column'], []))}</td></tr>"
         for m in ana["metrics"]
@@ -264,18 +278,13 @@ def write_html_report(
         threshold=threshold, min_samples=min_samples,
     )
     dest = pathlib.Path(output)
-    stream = dest.open("x", encoding="utf-8")
-    try:
-        with stream:
-            stream.write(html_text)
-    except BaseException:
-        dest.unlink(missing_ok=True)
-        raise
+    with _output(dest) as stream:
+        stream.write(html_text)
     return dest
 
 
-def main(argv: Sequence[str] | None = None) -> None:
-    parser = argparse.ArgumentParser(description="Générer un rapport HTML autonome du dataset AAD")
+def main(argv: Sequence[str] | None = None, *, prog: str | None = None) -> None:
+    parser = argparse.ArgumentParser(prog=prog, description="Générer un rapport HTML autonome du dataset AAD")
     parser.add_argument("--db", default="data/metrics.db", help="base SQLite existante")
     parser.add_argument("--output", required=True, type=pathlib.Path, help="nouveau fichier HTML de sortie")
     parser.add_argument("--boot", dest="boot_id", help="limiter à un boot_id")

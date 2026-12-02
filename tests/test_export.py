@@ -155,6 +155,14 @@ class ExportTest(unittest.TestCase):
         self.assertIsNone(records[1]["temperature"])
         self.assertEqual(records[1]["labels"], [])
 
+    def test_jsonl_uses_null_for_nonfinite_measurements(self):
+        self.storage.insert_samples([{"ts": 100, "boot_id": "a", "temperature": float("inf"), "note": "legacy"}])
+        target = io.StringIO()
+        export_jsonl(self.db, target)
+        row = json.loads(target.getvalue())
+        self.assertIsNone(row["temperature"])
+        self.assertEqual(row["note"], "legacy")
+
     def test_export_events_supports_csv_jsonl_and_filters(self):
         self.storage.add_event(100, "kmsg", "gpu_reset", "critical", "hang", "b:1")
         self.storage.add_event(200, "collector", "start", "info", "period=1.0s")
@@ -194,6 +202,48 @@ class ExportTest(unittest.TestCase):
             export_downsampled(self.db, io.StringIO(), bucket_ms=0)
         with self.assertRaises(ValueError):
             export_downsampled(self.db, io.StringIO(), bucket_ms=1000, columns=["note"])
+
+    def test_downsample_uses_computed_buckets_when_source_has_a_reserved_name(self):
+        self.storage.ensure_columns(["bucket_ts"])
+        self.storage.insert_samples([
+            {"ts": 1100, "boot_id": "a", "bucket_ts": 9000, "temperature": 40.0},
+            {"ts": 1900, "boot_id": "a", "bucket_ts": 2000, "temperature": 50.0},
+        ])
+        target = io.StringIO()
+        with self.assertRaisesRegex(ValueError, "bucket_ts"):
+            export_downsampled(self.db, target, bucket_ms=1000)
+        self.assertEqual(target.getvalue(), "")
+        count = export_downsampled(self.db, target, bucket_ms=1000, fmt="jsonl", columns=["temperature"])
+        self.assertEqual(count, 1)
+        self.assertEqual(json.loads(target.getvalue()), {
+            "bucket_ts": 1000, "boot_id": "a", "sample_count": 2, "temperature": 45.0,
+        })
+
+    def test_downsample_keeps_exact_integer_buckets_near_sqlite_timestamp_limits(self):
+        earliest = -(1 << 63)
+        latest = (1 << 63) - 1
+        timestamps = [earliest, earliest + 1, earliest + 2, -3, -1, 0, latest]
+        self.storage.insert_samples([{"ts": ts, "boot_id": "a", "temperature": 42.0} for ts in timestamps])
+        target = io.StringIO()
+        export_downsampled(self.db, target, bucket_ms=3, fmt="jsonl")
+        rows = [json.loads(line) for line in target.getvalue().splitlines()]
+        expect = {}
+        for ts in timestamps:
+            bucket = ts // 3 * 3
+            expect[bucket] = expect.get(bucket, 0) + 1
+        self.assertEqual([(row["bucket_ts"], row["sample_count"]) for row in rows], sorted(expect.items()))
+        self.assertTrue(all(type(row["bucket_ts"]) is int for row in rows))
+
+    def test_downsample_averages_only_finite_numeric_measurements(self):
+        self.storage.insert_samples([
+            {"ts": 1100, "boot_id": "a", "temperature": 40.0},
+            {"ts": 1200, "boot_id": "a", "temperature": "broken"},
+            {"ts": 1300, "boot_id": "a", "temperature": float("inf")},
+        ])
+        target = io.StringIO()
+        export_downsampled(self.db, target, bucket_ms=1000, fmt="jsonl")
+        self.assertEqual(json.loads(target.getvalue())["temperature"], 40.0)
+        self.assertEqual(json.loads(target.getvalue())["sample_count"], 3)
 
     def test_exclude_columns_works_in_csv_and_jsonl_and_rejects_conflict(self):
         self.storage.insert_samples([{"ts": 100, "boot_id": "a", "temperature": 42.5, "note": "ok"}])

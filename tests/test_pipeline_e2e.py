@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import json
 import pathlib
+import sqlite3
 import tempfile
 import unittest
 
@@ -41,6 +42,48 @@ from collector.summary import campaign_summary
 
 
 class EndToEndPipelineTest(unittest.TestCase):
+    def test_readers_honor_time_based_labels_in_an_unmigrated_database(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = pathlib.Path(tmp) / "legacy.db"
+            with sqlite3.connect(db) as old:
+                old.executescript(
+                    "CREATE TABLE samples (ts INTEGER PRIMARY KEY, boot_id TEXT, temp_c REAL);"
+                    "CREATE TABLE events (id INTEGER PRIMARY KEY, ts INTEGER, source TEXT,"
+                    " kind TEXT, severity TEXT, message TEXT);"
+                    "CREATE TABLE labels (id INTEGER PRIMARY KEY, ts_start INTEGER, ts_end INTEGER, label TEXT, notes TEXT);"
+                    "INSERT INTO samples VALUES (1, 'a', 40.0), (2, 'a', 42.0), (3, 'b', 60.0);"
+                    "INSERT INTO labels VALUES (1, 1, 3, 'normal', ''), (2, 3, 4, 'fault', '');"
+                )
+            old.close()
+            before = db.read_bytes()
+            result = detect_anomalies(db, baseline_label="normal", since=3, eval_label="fault", min_samples=1)
+            self.assertEqual(result["evaluation"]["tp"], 1)
+            self.assertEqual(dataset_report(db)["samples"]["labelled"], 3)
+            output = io.StringIO()
+            self.assertEqual(export_features(db, output, fmt="jsonl"), 3)
+            self.assertEqual(json.loads(output.getvalue().splitlines()[-1])["labels"][0]["label"], "fault")
+            self.assertEqual(db.read_bytes(), before)
+
+    def test_scoped_annotation_is_exported_and_counted_only_for_its_boot(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = pathlib.Path(tmp) / "campaign.db"
+            with Storage(db, SCHEMA) as storage:
+                storage.ensure_columns(["temp_c"])
+                storage.insert_samples([
+                    {"ts": 100, "boot_id": "a", "temp_c": 40.0},
+                    {"ts": 100, "boot_id": "b", "temp_c": 50.0},
+                ])
+                storage.start_label(100, "normal", boot_id="a")
+                for export in (export_jsonl, export_features):
+                    output = io.StringIO()
+                    options = {"fmt": "jsonl"} if export is export_features else {}
+                    export(db, output, **options)
+                    records = {row["boot_id"]: row for row in map(json.loads, output.getvalue().splitlines())}
+                    self.assertEqual(records["a"]["labels"][0]["boot_id"], "a")
+                    self.assertEqual(records["b"]["labels"], [])
+                self.assertEqual(dataset_report(db)["samples"]["labelled"], 1)
+                self.assertEqual(dataset_report(db, boot_id="b")["labels"]["total"], 0)
+
     def test_full_multiboot_campaign_workflow(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)

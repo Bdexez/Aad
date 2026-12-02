@@ -12,9 +12,13 @@ dependencies = []
 
 [project.optional-dependencies]
 nvidia = ["nvidia-ml-py>=12.535 ; platform_system == 'Linux'"]
+ml = ["numpy"]
 
 [project.scripts]
 aad = "collector.__main__:main"
 
 [tool.setuptools]
 packages = ["collector", "collector.readers"]
+
+[tool.setuptools.package-data]
+collector = ["schema.sql"]

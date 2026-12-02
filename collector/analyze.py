@@ -9,6 +9,7 @@ Fournit trois diagnostics essentiels avant d'entraîner un modèle d'anomalies :
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 from collections.abc import Sequence
 import json
 import math
@@ -18,39 +19,48 @@ import sqlite3
 from .analysis_core import (
     _MAD_SCALE,
     _META_COLUMNS,
+    _STATS_BATCH_SIZE,
     _compute_numeric_stats,
+    _finite_condition,
     _fmt,
+    _is_finite_number,
+    _mean_shift,
     _numeric_metrics,
+    _pearson_from_sums,
     _percentage,
     _quantile,
     _spearman_lists,
 )
 from .analysis_quality import (
-    _PHYSICAL_BOUND_RULES,
-    _physical_bounds_for,
-    audit_labels,
-    check_physical_bounds,
-    describe_schema,
-    detect_clipping,
-    detect_missing_blocks,
-    detect_stuck_runs,
+    _PHYSICAL_BOUND_RULES, _physical_bounds_for, audit_labels, check_physical_bounds,
+    describe_schema, detect_clipping, detect_missing_blocks, detect_stuck_runs,
 )
 from .analysis_temporal import (
-    _CORE_UTIL_RE,
-    _fit_ols_sql,
-    analyze_boot_stability,
-    analyze_core_skew,
-    analyze_drift,
-    analyze_trend,
-    compare_boots,
-    detect_changepoints,
-    detect_event_bursts,
-    event_impact,
-    lag_correlate,
-    thermal_profile,
+    _CORE_UTIL_RE, _fit_ols_sql, analyze_boot_stability, analyze_core_skew,
+    analyze_drift, analyze_trend, compare_boots, detect_changepoints,
+    detect_event_bursts, event_impact, lag_correlate, thermal_profile,
 )
-from .database import read_snapshot, resolve_boot_id, resolve_last_minutes, sample_filter_sql, validate_time_range
+from .database import (
+    SnapshotSource, has_event_boot_id, has_label_boot_id, label_applies_sql, read_snapshot,
+    resolve_boot_id, resolve_last_minutes, sample_filter_sql, validate_time_range,
+)
 from .storage import quote_identifier
+
+
+def _interval_quantile(histogram: Sequence[tuple[int, int]], count: int, q: float) -> float | None:
+    if not count:
+        return None
+    position = (count - 1) * q
+    lower_rank, upper_rank = math.floor(position), math.ceil(position)
+    lower_value = None
+    seen = 0
+    for interval, frequency in histogram:
+        seen += frequency
+        if lower_value is None and seen > lower_rank:
+            lower_value = interval
+        if seen > upper_rank:
+            return lower_value + (interval - lower_value) * (position - lower_rank)
+    raise ValueError("histogramme de cadence incompatible avec le nombre d'intervalles")
 
 
 def _compute_cadence(
@@ -71,27 +81,28 @@ def _compute_cadence(
     samples = 0
     duplicates = 0
     regressions = 0
-    positive_dts: list[int] = []
+    positive_dts: Counter[int] = Counter()
 
     def finish_boot() -> None:
         if current_boot is None:
             return
-        positive_dts.sort()
-        median_dt = _quantile(positive_dts, 0.5)
-        p95_dt = _quantile(positive_dts, 0.95)
+        histogram = sorted(positive_dts.items())
+        interval_count = sum(positive_dts.values())
+        median_dt = _interval_quantile(histogram, interval_count, 0.5)
+        p95_dt = _interval_quantile(histogram, interval_count, 0.95)
         gaps = 0
         if median_dt is not None and median_dt > 0:
             threshold = gap_factor * median_dt
-            gaps = sum(1 for dt in positive_dts if dt > threshold)
+            gaps = sum(count for dt, count in histogram if dt > threshold)
         boots.append({
             "boot_id": current_boot,
             "samples": samples,
             "intervals": max(0, samples - 1),
-            "min_dt_ms": positive_dts[0] if positive_dts else None,
+            "min_dt_ms": histogram[0][0] if histogram else None,
             "median_dt_ms": median_dt,
             "p95_dt_ms": p95_dt,
-            "max_dt_ms": positive_dts[-1] if positive_dts else None,
-            "mean_dt_ms": sum(positive_dts) / len(positive_dts) if positive_dts else None,
+            "max_dt_ms": histogram[-1][0] if histogram else None,
+            "mean_dt_ms": sum(dt * n for dt, n in histogram) / interval_count if interval_count else None,
             "duplicate_timestamps": duplicates,
             "clock_regressions": regressions,
             "gaps": gaps,
@@ -105,7 +116,7 @@ def _compute_cadence(
             samples = 1
             duplicates = 0
             regressions = 0
-            positive_dts = []
+            positive_dts.clear()
             continue
         samples += 1
         dt = ts - prev_ts
@@ -114,7 +125,7 @@ def _compute_cadence(
         elif dt < 0:
             regressions += 1
         else:
-            positive_dts.append(dt)
+            positive_dts[dt] += 1
         prev_ts = ts
 
     finish_boot()
@@ -127,6 +138,7 @@ def _compute_label_summary(
     sample_params: Sequence[str | int],
     since: int | None,
     until: int | None,
+    boot_id: str | None,
 ) -> list[dict]:
     label_filters: list[str] = []
     time_params: list[int] = []
@@ -144,29 +156,39 @@ def _compute_label_summary(
         if label_filters
         else ""
     )
+    scoped_labels = has_label_boot_id(conn)
+    scoped_events = has_event_boot_id(conn)
+    labels_params: list[int | str] = list(time_params)
+    if boot_id is not None and scoped_labels:
+        label_where += (" AND " if label_where else " WHERE ") + "(boot_id = ? OR boot_id IS NULL)"
+        labels_params.append(boot_id)
     rows = conn.execute(
         "SELECT label, COUNT(*), COALESCE(SUM(ts_end IS NULL), 0),"
         " COALESCE(SUM(CASE WHEN ts_end IS NOT NULL THEN ts_end - ts_start ELSE 0 END), 0)"
         " FROM labels" + label_where + " GROUP BY label ORDER BY label",
-        time_params,
+        labels_params,
     ).fetchall()
 
     sample_and = (sample_where + " AND ") if sample_where else " WHERE "
+    event_params: list[int | str] = list(time_params)
+    if boot_id is not None and scoped_events:
+        event_filters.append("(e.boot_id = ? OR e.boot_id IS NULL)")
+        event_params.append(boot_id)
     event_where = (" WHERE " + " AND ".join(event_filters) + " AND ") if event_filters else " WHERE "
+    sample_match = label_applies_sql(boot_scoped=scoped_labels)
+    event_match = label_applies_sql(row_alias="e", boot_scoped=scoped_labels, row_has_boot=scoped_events)
 
     summary = []
     for name, windows, open_windows, closed_duration_ms in rows:
         sample_count = conn.execute(
             "SELECT COUNT(*) FROM samples AS s" + sample_and
-            + "EXISTS (SELECT 1 FROM labels AS l WHERE l.label = ?"
-            " AND l.ts_start <= s.ts AND (l.ts_end IS NULL OR s.ts < l.ts_end))",
+            + f"EXISTS (SELECT 1 FROM labels AS l WHERE l.label = ? AND {sample_match})",
             [*sample_params, name],
         ).fetchone()[0]
         event_count = conn.execute(
             "SELECT COUNT(*) FROM events AS e" + event_where
-            + "EXISTS (SELECT 1 FROM labels AS l WHERE l.label = ?"
-            " AND l.ts_start <= e.ts AND (l.ts_end IS NULL OR e.ts < l.ts_end))",
-            [*time_params, name],
+            + f"EXISTS (SELECT 1 FROM labels AS l WHERE l.label = ? AND {event_match})",
+            [*event_params, name],
         ).fetchone()[0]
         summary.append({
             "label": name,
@@ -180,7 +202,7 @@ def _compute_label_summary(
 
 
 def analyze_dataset(
-    db: str | pathlib.Path,
+    db: SnapshotSource,
     *,
     boot_id: str | None = None,
     since: int | None = None,
@@ -204,7 +226,7 @@ def analyze_dataset(
             "samples": total_samples,
             "cadence": _compute_cadence(conn, order_col, where, params, gap_factor),
             "metrics": _compute_numeric_stats(conn, metrics, total_samples, where, params),
-            "labels": _compute_label_summary(conn, where, params, since, until),
+            "labels": _compute_label_summary(conn, where, params, since, until, boot_id),
         }
 
 
@@ -228,15 +250,13 @@ def compare_labels(
         raise ValueError("les noms de labels à comparer ne peuvent pas être vides")
     validate_time_range(since, until)
     base_where, base_params = sample_filter_sql(boot_id=boot_id, since=since, until=until, alias="s")
-    label_exists = (
-        "EXISTS (SELECT 1 FROM labels AS l WHERE l.label = ?"
-        " AND l.ts_start <= s.ts AND (l.ts_end IS NULL OR s.ts < l.ts_end))"
-    )
     prefix = (base_where + " AND ") if base_where else " WHERE "
-    single_where = prefix + label_exists
-    overlap_where = prefix + label_exists + " AND " + label_exists
 
     with read_snapshot(db) as conn:
+        label_match = label_applies_sql(boot_scoped=has_label_boot_id(conn))
+        label_exists = f"EXISTS (SELECT 1 FROM labels AS l WHERE l.label = ? AND {label_match})"
+        single_where = prefix + label_exists
+        overlap_where = prefix + label_exists + " AND " + label_exists
         metrics, _ = _numeric_metrics(conn)
         baseline_params = [*base_params, baseline_label]
         target_params = [*base_params, target_label]
@@ -258,8 +278,7 @@ def compare_labels(
     for base, target in zip(base_stats, target_stats):
         b_mean, b_std = base["mean"], base["std"]
         t_mean, t_std = target["mean"], target["std"]
-        delta = None if b_mean is None or t_mean is None else t_mean - b_mean
-        z_shift = None if delta is None or b_std is None or b_std == 0.0 else delta / b_std
+        delta, z_shift = _mean_shift(b_mean, t_mean, b_std)
         comparisons.append({
             "column": base["column"],
             "baseline_present": base["present"],
@@ -282,6 +301,62 @@ def compare_labels(
         "overlap_samples": overlap_count,
         "metrics": comparisons,
     }
+
+
+def _pearson_batch(
+    conn: sqlite3.Connection,
+    target: str,
+    columns: Sequence[str],
+    where: str,
+    params: Sequence[str | int],
+    min_pairs: int,
+) -> list[dict]:
+    pairs = []
+    p1_exprs = []
+    target_finite = _finite_condition(target)
+    for column in columns:
+        quoted = quote_identifier(column)
+        condition = f"{target_finite} AND {_finite_condition(quoted)}"
+        pairs.append((column, quoted, condition))
+        p1_exprs.append(
+            f"COUNT(CASE WHEN {condition} THEN 1 END),"
+            f" AVG(CASE WHEN {condition} THEN {target} END),"
+            f" AVG(CASE WHEN {condition} THEN {quoted} END)"
+        )
+    source = " FROM samples AS s" + where
+    p1_row = conn.execute("SELECT " + ", ".join(p1_exprs) + source, params).fetchone()
+
+    p2_exprs = []
+    p2_params: list[float] = []
+    p2_columns: list[str] = []
+    counts: dict[str, int] = {}
+    for index, (column, quoted, condition) in enumerate(pairs):
+        count, mean_x, mean_y = p1_row[index * 3 : (index + 1) * 3]
+        counts[column] = count
+        if count >= min_pairs and _is_finite_number(mean_x) and _is_finite_number(mean_y):
+            dx, dy = f"({target} - ?)", f"({quoted} - ?)"
+            p2_exprs.append(
+                f"SUM(CASE WHEN {condition} THEN {dx} * {dy} END),"
+                f" SUM(CASE WHEN {condition} THEN {dx} * {dx} END),"
+                f" SUM(CASE WHEN {condition} THEN {dy} * {dy} END)"
+            )
+            p2_params.extend((mean_x, mean_y, mean_x, mean_x, mean_y, mean_y))
+            p2_columns.append(column)
+
+    coefficients: dict[str, float | None] = {}
+    if p2_columns:
+        p2_row = conn.execute(
+            "SELECT " + ", ".join(p2_exprs) + source,
+            [*p2_params, *params],
+        ).fetchone()
+        for index, column in enumerate(p2_columns):
+            coefficients[column] = _pearson_from_sums(*p2_row[index * 3 : (index + 1) * 3])
+
+    result = []
+    for column in columns:
+        r = coefficients.get(column)
+        result.append({"column": column, "pairs": counts[column], "r": r, "r_squared": None if r is None else r * r})
+    return result
 
 
 def correlate_metric(
@@ -320,7 +395,7 @@ def correlate_metric(
             for col in others:
                 qc = quote_identifier(col)
                 rows = conn.execute(
-                    f"SELECT {qt}, {qc} FROM samples AS s{prefix}{qt} IS NOT NULL AND {qc} IS NOT NULL",
+                    f"SELECT {qt}, {qc} FROM samples AS s{prefix}{_finite_condition(qt)} AND {_finite_condition(qc)}",
                     params,
                 ).fetchall()
                 pairs = len(rows)
@@ -331,75 +406,17 @@ def correlate_metric(
                     "r": r,
                     "r_squared": None if r is None else r * r,
                 })
-            correlations.sort(
-                key=lambda item: (
-                    item["r"] is None,
-                    -(abs(item["r"]) if item["r"] is not None else 0.0),
-                    item["column"],
-                )
+        else:
+            for start in range(0, len(others), _STATS_BATCH_SIZE):
+                batch = others[start:start + _STATS_BATCH_SIZE]
+                correlations.extend(_pearson_batch(conn, qt, batch, where, params, min_pairs))
+        correlations.sort(
+            key=lambda item: (
+                item["r"] is None,
+                -(abs(item["r"]) if item["r"] is not None else 0.0),
+                item["column"],
             )
-        elif others:
-            p1_exprs = []
-            for col in others:
-                qc = quote_identifier(col)
-                cond = f"{qt} IS NOT NULL AND {qc} IS NOT NULL"
-                p1_exprs.append(
-                    f"COUNT(CASE WHEN {cond} THEN 1 END),"
-                    f" AVG(CASE WHEN {cond} THEN {qt} END),"
-                    f" AVG(CASE WHEN {cond} THEN {qc} END)"
-                )
-            p1_row = conn.execute(
-                "SELECT " + ", ".join(p1_exprs) + " FROM samples AS s" + where,
-                params,
-            ).fetchone()
-
-            p2_exprs = []
-            p2_params: list[float] = []
-            p2_cols: list[tuple[int, str, int]] = []
-            pairs_by_col: dict[str, int] = {}
-            for idx, col in enumerate(others):
-                pairs, mx, my = p1_row[idx * 3 : (idx + 1) * 3]
-                pairs_by_col[col] = pairs
-                if pairs >= min_pairs and mx is not None and my is not None:
-                    qc = quote_identifier(col)
-                    cond = f"{qt} IS NOT NULL AND {qc} IS NOT NULL"
-                    p2_exprs.append(
-                        f"SUM(CASE WHEN {cond} THEN ({qt} - ?) * ({qc} - ?) END),"
-                        f" SUM(CASE WHEN {cond} THEN ({qt} - ?) * ({qt} - ?) END),"
-                        f" SUM(CASE WHEN {cond} THEN ({qc} - ?) * ({qc} - ?) END)"
-                    )
-                    p2_params.extend((mx, my, mx, mx, my, my))
-                    p2_cols.append((len(p2_cols), col, pairs))
-
-            r_by_col: dict[str, float | None] = {}
-            if p2_exprs:
-                p2_row = conn.execute(
-                    "SELECT " + ", ".join(p2_exprs) + " FROM samples AS s" + where,
-                    [*p2_params, *params],
-                ).fetchone()
-                for pos, col, _ in p2_cols:
-                    sxy, sxx, syy = p2_row[pos * 3 : (pos + 1) * 3]
-                    if sxy is None or sxx is None or syy is None:
-                        r_by_col[col] = None
-                        continue
-                    denom = math.sqrt(max(0.0, sxx) * max(0.0, syy))
-                    r_by_col[col] = max(-1.0, min(1.0, sxy / denom)) if denom > 0.0 else None
-
-            for col in others:
-                r = r_by_col.get(col)
-                correlations.append({
-                    "column": col,
-                    "pairs": pairs_by_col[col],
-                    "r": r,
-                    "r_squared": None if r is None else r * r,
-                })
-            correlations.sort(
-                key=lambda item: (
-                    item["r"] is None,
-                    -(abs(item["r"]) if item["r"] is not None else 0.0),
-                    item["column"],
-                )
-            )
+        )
     return {
         "boot_id": boot_id,
         "window": {"since": since, "until": until},
@@ -448,7 +465,7 @@ def detect_outliers(
             values = [
                 row[0]
                 for row in conn.execute(
-                    f"SELECT {qc} FROM samples AS s{prefix}{qc} IS NOT NULL ORDER BY {qc}",
+                    f"SELECT {qc} FROM samples AS s{prefix}{_finite_condition(qc)} ORDER BY {qc}",
                     params,
                 )
             ]
@@ -464,10 +481,15 @@ def detect_outliers(
             median = _quantile(values, 0.50)
             p75 = _quantile(values, 0.75)
             iqr = p75 - p25
-            abs_devs = sorted(abs(v - median) for v in values)
-            mad = _quantile(abs_devs, 0.50)
-            if mad is not None and mad > 0.0:
-                outliers = [v for v in values if _MAD_SCALE * abs(v - median) / mad > z_threshold]
+            scale = 1.0
+            if not math.isfinite(max(median - values[0], values[-1] - median)):
+                scale = float(max(abs(values[0]), abs(values[-1])))
+            center = median / scale
+            abs_devs = sorted(abs(v / scale - center) for v in values)
+            scaled_mad = _quantile(abs_devs, 0.50)
+            mad = scaled_mad * scale
+            if scaled_mad > 0.0:
+                outliers = [v for v in values if _MAD_SCALE * abs(v / scale - center) / scaled_mad > z_threshold]
             else:
                 outliers = []
             results.append({
@@ -476,8 +498,8 @@ def detect_outliers(
                 "p25": p25,
                 "median": median,
                 "p75": p75,
-                "iqr": iqr,
-                "mad": mad,
+                "iqr": iqr if math.isfinite(iqr) else None,
+                "mad": mad if math.isfinite(mad) else None,
                 "outlier_count": len(outliers),
                 "outlier_pct": _percentage(len(outliers), present),
                 "min_outlier": outliers[0] if outliers else None,
@@ -527,7 +549,7 @@ def analyze_quantiles(
             values = [
                 float(row[0])
                 for row in conn.execute(
-                    f"SELECT {qc} FROM samples AS s{prefix}{qc} IS NOT NULL ORDER BY {qc}",
+                    f"SELECT {qc} FROM samples AS s{prefix}{_finite_condition(qc)} ORDER BY {qc}",
                     params,
                 )
             ]
@@ -546,13 +568,16 @@ def analyze_quantiles(
             p95 = _quantile(values, 0.95)
             p99 = _quantile(values, 0.99)
             skewness: float | None = None
-            if n >= 3:
-                mean = sum(values) / n
-                m2 = sum((v - mean) ** 2 for v in values) / (n - 1)
+            scale = max(abs(values[0]), abs(values[-1]))
+            if n >= 3 and scale:
+                normalized = [value / scale for value in values]
+                mean = math.fsum(normalized) / n
+                m2 = math.fsum((v - mean) ** 2 for v in normalized) / (n - 1)
                 if m2 > 0.0:
                     std = math.sqrt(m2)
-                    m3 = sum(((v - mean) / std) ** 3 for v in values)
+                    m3 = math.fsum(((v - mean) / std) ** 3 for v in normalized)
                     skewness = (n / ((n - 1) * (n - 2))) * m3
+            iqr = p75 - p25
             results.append({
                 "column": col,
                 "present": n,
@@ -562,7 +587,7 @@ def analyze_quantiles(
                 "p75": p75,
                 "p95": p95,
                 "p99": p99,
-                "iqr": p75 - p25,
+                "iqr": iqr if math.isfinite(iqr) else None,
                 "skewness": skewness,
             })
     return {
@@ -692,7 +717,7 @@ def detect_collinearity(
             qa = quote_identifier(col_a)
             for col_b in selected[i + 1 :]:
                 qb = quote_identifier(col_b)
-                cond = f"{qa} IS NOT NULL AND {qb} IS NOT NULL"
+                cond = f"{_finite_condition(qa)} AND {_finite_condition(qb)}"
                 if method == "spearman":
                     rows = conn.execute(
                         f"SELECT {qa}, {qb} FROM samples AS s{prefix}{cond}",
@@ -712,7 +737,7 @@ def detect_collinearity(
                         f" FROM samples AS s{where}",
                         params,
                     ).fetchone()
-                    if n < min_pairs or ma is None or mb is None:
+                    if n < min_pairs or not (_is_finite_number(ma) and _is_finite_number(mb)):
                         continue
                     sxy, sxx, syy = conn.execute(
                         f"SELECT SUM(CASE WHEN {cond} THEN ({qa} - ?) * ({qb} - ?) END),"
@@ -721,12 +746,9 @@ def detect_collinearity(
                         f" FROM samples AS s{where}",
                         [ma, mb, ma, ma, mb, mb, *params],
                     ).fetchone()
-                    if sxy is None or sxx is None or syy is None:
+                    r = _pearson_from_sums(sxy, sxx, syy)
+                    if r is None:
                         continue
-                    denom = math.sqrt(max(0.0, sxx) * max(0.0, syy))
-                    if denom <= 0.0:
-                        continue
-                    r = max(-1.0, min(1.0, sxy / denom))
                 if abs(r) >= r_threshold:
                     pairs_found.append({
                         "column_a": col_a,
@@ -780,8 +802,8 @@ def format_markdown(report: dict) -> str:
     return "\n".join(lines)
 
 
-def main(argv: Sequence[str] | None = None) -> None:
-    parser = argparse.ArgumentParser(description="Analyse exploratoire du dataset AAD")
+def main(argv: Sequence[str] | None = None, *, prog: str | None = None) -> None:
+    parser = argparse.ArgumentParser(prog=prog, description="Analyse exploratoire du dataset AAD")
     parser.add_argument("--db", default="data/metrics.db", help="base SQLite existante")
     parser.add_argument("--boot", dest="boot_id", help="limiter les mesures à un boot_id")
     parser.add_argument("--latest-boot", action="store_true", help="limiter au boot le plus récent")
@@ -860,24 +882,23 @@ def main(argv: Sequence[str] | None = None) -> None:
                       help="regrouper les événements rapprochés en rafales d'incidents")
     mode.add_argument("--describe-schema", action="store_true",
                       help="produire le dictionnaire de données (types, unités, complétude)")
+    output_fmt = parser.add_mutually_exclusive_group()
+    output_fmt.add_argument("--json", action="store_true", help="sortie JSON pour les scripts")
+    output_fmt.add_argument("--markdown", action="store_true",
+                            help="sortie Markdown GFM (mode exploratoire par défaut)")
     mode.add_argument("--quantiles", action="store_true",
                       help="calculer les quantiles étendus (p05..p99), l'IQR et l'asymétrie (skewness)")
     mode.add_argument("--boot-stability", action="store_true",
                       help="comparer la variance inter-boots vs intra-boot (rapport F ANOVA)")
     mode.add_argument("--trend", action="store_true",
                       help="estimer la tendance linéaire par heure (pente/h et r²) de chaque métrique")
-    output_fmt = parser.add_mutually_exclusive_group()
-    output_fmt.add_argument("--json", action="store_true", help="sortie JSON pour les scripts")
-    output_fmt.add_argument("--markdown", action="store_true",
-                            help="sortie Markdown GFM (mode exploratoire par défaut)")
     args = parser.parse_args(argv)
     if args.markdown and any((
         args.compare, args.correlate, args.outliers, args.check_labels,
         args.drift, args.by, args.check_bounds, args.stuck_runs, args.changepoints,
         args.collinear, args.missing_blocks, args.lag_correlate, args.clipping,
         args.thermal_profile, args.compare_boots, args.event_impact, args.core_skew,
-        args.event_bursts, args.describe_schema, args.quantiles, args.boot_stability,
-        args.trend,
+        args.event_bursts, args.describe_schema, args.quantiles, args.boot_stability, args.trend,
     )):
         parser.error("--markdown s'applique uniquement au mode exploratoire par défaut")
 
@@ -972,7 +993,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             )
         elif args.event_bursts:
             result = detect_event_bursts(
-                args.db, since=since, until=until,
+                args.db, boot_id=boot_id, since=since, until=until,
                 gap_ms=args.burst_gap_ms, min_events=args.burst_min,
             )
         elif args.describe_schema:
@@ -1012,7 +1033,8 @@ def main(argv: Sequence[str] | None = None) -> None:
         print(f"Rafales d'événements (>= {result['min_events']} événements, écart <= {result['gap_ms']} ms) :")
         for b in result["bursts"]:
             kinds = ", ".join(f"{k}×{v}" for k, v in sorted(b["kinds"].items()))
-            print(f"  [{b['ts_start']}..{b['ts_end']}] n={b['count']} ({b['duration_ms']} ms) — {kinds}")
+            boot = f" boot={b['boot_id']}" if b["boot_id"] is not None else ""
+            print(f"  [{b['ts_start']}..{b['ts_end']}] n={b['count']} ({b['duration_ms']} ms){boot} — {kinds}")
         return
 
     if args.trend:
@@ -1155,6 +1177,8 @@ def main(argv: Sequence[str] | None = None) -> None:
             f"Contrôle des bornes physiques ({result['checked_metrics']} sonde(s) vérifiée(s), "
             f"{result['total_violations']} violation(s)) :"
         )
+        if result["total_invalid"]:
+            print(f"  Mesures numériques invalides : {result['total_invalid']}")
         for v in result["violations"]:
             print(
                 f"  {v['column']} ({v['unit']}) : <min={v['below_min']}, >max={v['above_max']} "
@@ -1185,16 +1209,18 @@ def main(argv: Sequence[str] | None = None) -> None:
     if args.check_labels:
         print(f"Audit des annotations ({result['total_windows']} fenêtre(s)) :")
         print(f"  Fenêtres vides : {len(result['empty_windows'])}")
+        if result["single_boot_labels"]:
+            print(f"  Labels sur 1 seul boot : {', '.join(result['single_boot_labels'])}")
         print(f"  Fenêtres ouvertes : {len(result['open_windows'])}")
         print(f"  Fenêtres sans mesure : {len(result['sampleless_windows'])}")
+        if result["multi_boot_windows"]:
+            print(f"  Fenêtres couvrant plusieurs boots : {len(result['multi_boot_windows'])}")
         cross = [ov for ov in result["overlaps"] if not ov["same_label"]]
         print(
             f"  Chevauchements : {len(result['overlaps'])} "
             f"(dont {len(cross)} inter-labels, "
             f"{result['cross_label_overlap_samples']} mesure(s) multi-labels)"
         )
-        if result["single_boot_labels"]:
-            print(f"  Labels sur 1 seul boot : {', '.join(result['single_boot_labels'])}")
         return
 
     if args.outliers:

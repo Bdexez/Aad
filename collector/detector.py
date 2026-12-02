@@ -9,23 +9,33 @@ consécutifs en épisodes et identifie les capteurs contributeurs principaux.
 from __future__ import annotations
 
 import argparse
-from collections import deque
+from bisect import bisect_right
+from collections import Counter, defaultdict, deque
 from collections.abc import Sequence
+from contextlib import nullcontext
 import csv
+from hashlib import sha256
 import json
 import math
 import pathlib
 import sqlite3
+import statistics
 
-from .analysis_core import _MAD_SCALE, _numeric_metrics, _quantile
-from .database import read_snapshot, resolve_boot_id, resolve_last_minutes, sample_filter_sql, validate_time_range
+from .analysis_core import (
+    _MAD_SCALE, _attach_episode_events, _episode_metrics, _f1_metrics, _is_finite_number,
+    _numeric_metrics, _quantile, _roc_pr_auc, _sample_confusion, _score_coverage, _select_columns,
+)
+from .database import (
+    SnapshotSource, _evaluation_labels, _excluded_labels, _label_exists_clause, _normalize_label, _scoped_where,
+    exclusive_timestamp_end, has_label_boot_id, read_snapshot, resolve_boot_id, resolve_last_minutes,
+    starts_sample_segment, validate_epoch_ms, validate_time_range,
+)
+
 from .detector_model import (
     FeatureBaseline,
     _deserialize_feature,
     _directional_mag,
     _evaluate_scores_at_threshold,
-    _f1_metrics,
-    _roc_pr_auc,
     _serialize_feature,
     check_model_compatibility,
     diff_models,
@@ -33,35 +43,8 @@ from .detector_model import (
     load_baseline_model,
     save_baseline_model,
 )
-from .export import _output
+from .export import _output, _validate_output_paths
 from .storage import quote_identifier
-
-
-def _label_exists_clause(label: str) -> tuple[str, list[str]]:
-    return (
-        "EXISTS (SELECT 1 FROM labels AS l WHERE l.label = ?"
-        " AND l.ts_start <= s.ts AND (l.ts_end IS NULL OR s.ts < l.ts_end))",
-        [label],
-    )
-
-
-def _scoped_where(
-    *,
-    boot_id: str | None = None,
-    exclude_boot: str | None = None,
-    since: int | None = None,
-    until: int | None = None,
-    label: str | None = None,
-) -> tuple[str, list[str | int]]:
-    where, params = sample_filter_sql(boot_id=boot_id, since=since, until=until, alias="s")
-    if exclude_boot is not None:
-        where = (where + " AND s.boot_id != ?") if where else " WHERE s.boot_id != ?"
-        params.append(exclude_boot)
-    if label is not None:
-        clause, l_params = _label_exists_clause(label)
-        where = (where + " AND " + clause) if where else (" WHERE " + clause)
-        params.extend(l_params)
-    return where, params
 
 
 def _robust_center_scale(values: list[float]) -> tuple[float, float, str] | None:
@@ -69,16 +52,24 @@ def _robust_center_scale(values: list[float]) -> tuple[float, float, str] | None
     if n < 2:
         return None
     ordered = sorted(values)
+    if ordered[0] == ordered[-1]:
+        return None
     median = _quantile(ordered, 0.50)
     abs_devs = sorted(abs(v - median) for v in ordered)
     mad = _quantile(abs_devs, 0.50)
     if mad is not None and mad > 0.0:
-        return median, mad / _MAD_SCALE, "mad"
-    mean = sum(ordered) / n
-    var = sum((v - mean) ** 2 for v in ordered) / (n - 1)
-    std = math.sqrt(max(0.0, var))
+        scale = mad / _MAD_SCALE
+        if math.isfinite(scale):
+            return median, scale, "mad"
+    _, exponent = math.frexp(max(abs(ordered[0]), abs(ordered[-1])))
+    try:
+        # Python 3.10 calcule la variance flottante avant d'en prendre la racine.
+        bounded_std = statistics.stdev(math.ldexp(value, -exponent) for value in ordered)
+        std = math.ldexp(bounded_std, exponent)
+    except OverflowError:
+        return None
     if std > 0.0:
-        return mean, std, "std"
+        return float(statistics.mean(ordered)), std, "std"
     return None
 
 
@@ -107,6 +98,7 @@ def _fit_baseline(
                     f"SELECT {qc} FROM samples AS s{prefix}{qc} IS NOT NULL",
                     params,
                 )
+                if _is_finite_number(row[0])
             ]
             stats = _robust_center_scale(values)
             if stats is None:
@@ -115,10 +107,13 @@ def _fit_baseline(
                 center, scale, method = stats
                 fitted.append(FeatureBaseline(col, center, scale, method, len(values)))
         else:
-            pairs = conn.execute(
-                f"SELECT {qx}, {qc} FROM samples AS s{prefix}{qx} IS NOT NULL AND {qc} IS NOT NULL",
-                params,
-            ).fetchall()
+            pairs = [
+                (x, y) for x, y in conn.execute(
+                    f"SELECT {qx}, {qc} FROM samples AS s{prefix}{qx} IS NOT NULL AND {qc} IS NOT NULL",
+                    params,
+                )
+                if _is_finite_number(x) and _is_finite_number(y)
+            ]
             n = len(pairs)
             if n < 3:
                 skipped.append(col)
@@ -132,7 +127,7 @@ def _fit_baseline(
             slope = sum((x - mx) * (y - my) for x, y in pairs) / sxx
             intercept = my - slope * mx
             residuals = [y - (intercept + slope * x) for x, y in pairs]
-            stats = _robust_center_scale(residuals)
+            stats = _robust_center_scale(residuals) if all(map(math.isfinite, residuals)) else None
             if stats is None:
                 skipped.append(col)
             else:
@@ -143,19 +138,106 @@ def _fit_baseline(
     return total, fitted, skipped
 
 
+def _fit_grouped_baseline(
+    conn: sqlite3.Connection,
+    selected: Sequence[str],
+    where: str,
+    params: Sequence[str | int],
+    control_for: str | None,
+    group_by: str | None,
+) -> tuple[int, list[FeatureBaseline], list[str], dict[str, list[FeatureBaseline]]]:
+    fit_cols = [col for col in selected if col != group_by]
+    count, fitted, skipped = _fit_baseline(conn, fit_cols, where, params, control_for=control_for)
+    grouped: dict[str, list[FeatureBaseline]] = {}
+    if group_by is not None:
+        column = quote_identifier(group_by)
+        prefix = (where + " AND ") if where else " WHERE "
+        values = conn.execute(
+            f"SELECT DISTINCT s.{column} FROM samples AS s{prefix}s.{column} IS NOT NULL", params,
+        ).fetchall()
+        for (value,) in values:
+            try:
+                _, features, _ = _fit_baseline(
+                    conn, fit_cols, f"{prefix}s.{column} = ?", [*params, value], control_for=control_for,
+                )
+            except ValueError:
+                continue
+            grouped[str(value)] = features
+    return count, fitted, skipped, grouped
+
+
+def _score_sample(
+    fitted: Sequence[FeatureBaseline],
+    values: tuple,
+    *,
+    active_group: dict[str, FeatureBaseline] | None,
+    control_value: float | None,
+    direction: str,
+    contributions: list[tuple[str, float, float, float, float]] | None = None,
+    signed_residuals: list[float | None] | None = None,
+) -> tuple[float, float, str] | None:
+    max_abs = scaled_squares = 0.0
+    top_sensor = ""
+    n_obs = 0
+    for index, (base_fb, value) in enumerate(zip(fitted, values)):
+        if not _is_finite_number(value):
+            continue
+        fb = active_group.get(base_fb.column, base_fb) if active_group is not None else base_fb
+        expected = fb.center
+        if fb.intercept is not None:
+            if not _is_finite_number(control_value):
+                continue
+            expected += fb.intercept + fb.slope * control_value
+        delta = value - expected
+        if math.isinf(delta) and math.isfinite(expected):
+            z = value / fb.scale - expected / fb.scale
+        else:
+            z = delta / fb.scale
+        if not math.isfinite(z):
+            continue
+        if signed_residuals is not None:
+            signed_residuals[index] = z
+        magnitude = _directional_mag(z, direction)
+        if magnitude > max_abs:
+            # Accumule les carrés à l'échelle du plus grand z pour éviter le débordement.
+            ratio = max_abs / magnitude
+            scaled_squares = 1.0 + scaled_squares * ratio * ratio
+            max_abs = magnitude
+            top_sensor = fb.column
+        elif max_abs:
+            ratio = magnitude / max_abs
+            scaled_squares += ratio * ratio
+        n_obs += 1
+        if contributions is not None and magnitude > 0.0:
+            contributions.append((fb.column, magnitude, z, value, expected))
+    if not n_obs:
+        return None
+    return max_abs, max_abs * math.sqrt(min(1.0, scaled_squares / n_obs)), top_sensor
+
+
+def _mean_score(scores: deque[float]) -> float:
+    total = sum(scores)
+    if math.isfinite(total):
+        return total / len(scores)
+    peak = max(scores)
+    return peak * min(1.0, sum(score / peak for score in scores) / len(scores))
+
+
 def detect_anomalies(
-    db: str | pathlib.Path,
+    db: SnapshotSource,
     *,
     baseline_label: str | None = None,
     baseline_boot: str | None = None,
     baseline_exclude_boot: str | None = None,
     baseline_since: int | None = None,
     baseline_until: int | None = None,
+    exclude_labels: Sequence[str] = (),
     boot_id: str | None = None,
     since: int | None = None,
     until: int | None = None,
     target_label: str | None = None,
     eval_label: str | None = None,
+    negative_label: str | None = None,
     columns: Sequence[str] | None = None,
     exclude_columns: Sequence[str] | None = None,
     control_for: str | None = None,
@@ -163,6 +245,7 @@ def detect_anomalies(
     score_mode: str = "max",
     direction: str = "both",
     smooth: int = 1,
+    max_gap_ms: int | None = None,
     threshold: float = 4.0,
     min_samples: int = 3,
     top_contributors: int = 3,
@@ -170,20 +253,25 @@ def detect_anomalies(
     load_model: str | pathlib.Path | None = None,
     save_model: str | pathlib.Path | None = None,
     export_scores: str | pathlib.Path | None = None,
+    include_residuals: bool = False,
     export_labels: str | pathlib.Path | None = None,
     label_name: str = "candidate_anomaly",
+    by_boot: bool = False,
+    respect_baseline_end: bool = False,
 ) -> dict:
     """Ajuste ou charge une référence robuste et détecte les épisodes anormaux."""
-    if columns is not None and exclude_columns is not None:
-        raise ValueError("--columns et --exclude-columns sont mutuellement exclusifs")
     if score_mode not in ("max", "rms"):
         raise ValueError("--score-mode doit valoir 'max' ou 'rms'")
     if direction not in ("both", "high", "low"):
         raise ValueError("--direction doit valoir 'both', 'high' ou 'low'")
     if smooth < 1:
         raise ValueError("--smooth doit être >= 1")
+    if max_gap_ms is not None and max_gap_ms < 1:
+        raise ValueError("--max-gap-ms doit être >= 1")
     if export_labels is not None and not label_name.strip():
         raise ValueError("--label-name ne peut pas être vide")
+    if include_residuals and export_scores is None:
+        raise ValueError("--include-residuals nécessite --export-scores")
     if not math.isfinite(threshold) or threshold <= 0:
         raise ValueError("--threshold doit être un nombre fini > 0")
     if min_samples < 1:
@@ -194,49 +282,49 @@ def detect_anomalies(
         raise ValueError("--event-margin-ms doit être >= 0")
     if load_model is not None and save_model is not None:
         raise ValueError("--load-model et --save-model sont mutuellement exclusifs")
+    _validate_output_paths(save_model, export_scores, export_labels)
     validate_time_range(baseline_since, baseline_until)
     validate_time_range(since, until)
-    if baseline_label is not None:
-        baseline_label = baseline_label.strip()
-        if not baseline_label:
-            raise ValueError("--baseline-label ne peut pas être vide")
-    if target_label is not None:
-        target_label = target_label.strip()
-        if not target_label:
-            raise ValueError("--target-label ne peut pas être vide")
-    if eval_label is not None:
-        eval_label = eval_label.strip()
-        if not eval_label:
-            raise ValueError("--eval-label ne peut pas être vide")
+    baseline_label = _normalize_label(baseline_label, "--baseline-label")
+    target_label = _normalize_label(target_label, "--target-label")
+    eval_label, negative_label = _evaluation_labels(eval_label, negative_label)
+    exclude_labels = _excluded_labels(exclude_labels)
+    if baseline_label in exclude_labels:
+        raise ValueError("le label de référence ne peut pas faire partie de --exclude-label")
+    if load_model is not None and exclude_labels:
+        raise ValueError("--exclude-label s'applique à l'ajustement d'une nouvelle référence")
 
-    base_where, base_params = _scoped_where(
-        boot_id=baseline_boot, exclude_boot=baseline_exclude_boot,
-        since=baseline_since, until=baseline_until, label=baseline_label,
-    )
-    target_where, target_params = _scoped_where(
-        boot_id=boot_id, since=since, until=until, label=target_label,
-    )
-
+    scoring_mask = sha256()
+    mask_chunk = bytearray()
+    boot_counts: defaultdict[str, Counter[str]] = defaultdict(Counter)
+    boot_confusion: defaultdict[str, Counter[tuple[int, int | None]]] = defaultdict(Counter)
     with read_snapshot(db) as conn:
+        scoped_labels = has_label_boot_id(conn)
+        base_where, base_params = _scoped_where(
+            boot_id=baseline_boot, exclude_boot=baseline_exclude_boot, since=baseline_since, until=baseline_until, label=baseline_label,
+            boot_scoped=scoped_labels, exclude_labels=exclude_labels,
+        )
         metrics, order_col = _numeric_metrics(conn)
         numeric_names = [name for name, _ in metrics]
         all_cols = {f[1] for f in conn.execute("PRAGMA table_info(samples)").fetchall()}
-        if columns is not None:
-            selected = list(columns)
-            if not selected:
-                raise ValueError("aucune colonne sélectionnée")
-            unknown = set(selected) - set(numeric_names)
-            if unknown:
-                raise ValueError(f"métriques numériques introuvables: {', '.join(sorted(unknown))}")
-        else:
-            excluded = set(exclude_columns or ())
-            selected = [c for c in numeric_names if c not in excluded]
-            if not selected and excluded:
-                raise ValueError("toutes les colonnes numériques ont été exclues")
+        selected = _select_columns(numeric_names, columns, exclude_columns)
 
         grouped_fitted: dict[str, dict[str, FeatureBaseline]] = {}
         if load_model is not None:
             loaded_meta, loaded_features, loaded_grouped = load_baseline_model(load_model)
+            if respect_baseline_end:
+                window = loaded_meta.get("window")
+                fitting_end = window.get("until") if isinstance(window, dict) else None
+                last_sample_ts = loaded_meta.get("last_sample_ts")
+                limits = [value for value in (since, fitting_end) if type(value) is int]
+                if type(last_sample_ts) is int:
+                    validate_epoch_ms(last_sample_ts, "dernier horodatage de la référence")
+                    next_ts = exclusive_timestamp_end(last_sample_ts)
+                    if next_ts is None:
+                        raise ValueError("aucune fenêtre d'évaluation après le dernier échantillon de référence")
+                    limits.append(next_ts)
+                since = max(limits, default=None)
+                validate_time_range(since, until)
             control_for = loaded_meta.get("control_for")
             group_by = loaded_meta.get("group_by")
             if control_for is not None and control_for not in numeric_names:
@@ -261,32 +349,13 @@ def detect_anomalies(
                 raise ValueError(f"colonne de contrôle introuvable: {control_for!r}")
             if group_by is not None and group_by not in all_cols:
                 raise ValueError(f"colonne de régime introuvable: {group_by!r}")
-            fit_cols = [c for c in selected if c != group_by]
-            baseline_count, fitted, skipped = _fit_baseline(
-                conn, fit_cols, base_where, base_params, control_for=control_for,
+            baseline_count, fitted, skipped, grouped_lists = _fit_grouped_baseline(
+                conn, selected, base_where, base_params, control_for, group_by,
             )
-            grouped_lists: dict[str, list[FeatureBaseline]] = {}
-            if group_by is not None:
-                qg = quote_identifier(group_by)
-                g_prefix = (base_where + " AND ") if base_where else " WHERE "
-                g_vals = [
-                    r[0]
-                    for r in conn.execute(
-                        f"SELECT DISTINCT s.{qg} FROM samples AS s{g_prefix}s.{qg} IS NOT NULL",
-                        base_params,
-                    )
-                ]
-                for g_val in g_vals:
-                    gw = f"{g_prefix}s.{qg} = ?"
-                    gp = [*base_params, g_val]
-                    try:
-                        _, gf, _ = _fit_baseline(conn, fit_cols, gw, gp, control_for=control_for)
-                    except ValueError:
-                        continue
-                    grouped_lists[str(g_val)] = gf
-                    grouped_fitted[str(g_val)] = {fb.column: fb for fb in gf}
+            grouped_fitted = {key: {fb.column: fb for fb in columns} for key, columns in grouped_lists.items()}
             baseline_meta = {
                 "label": baseline_label,
+                "excluded_labels": list(exclude_labels),
                 "boot_id": baseline_boot,
                 "window": {"since": baseline_since, "until": baseline_until},
                 "control_for": control_for,
@@ -297,53 +366,78 @@ def detect_anomalies(
                 "features_skipped": skipped,
             }
             if save_model is not None:
+                (baseline_meta["last_sample_ts"],) = conn.execute(
+                    "SELECT MAX(s.ts) FROM samples AS s" + base_where, base_params,
+                ).fetchone()
                 save_baseline_model(save_model, baseline_meta, fitted, grouped_lists or None)
 
+        target_where, target_params = _scoped_where(
+            boot_id=boot_id, since=since, until=until, label=target_label, boot_scoped=scoped_labels,
+        )
         projection = ", ".join(f"s.{quote_identifier(fb.column)}" for fb in fitted)
         control_select = f", s.{quote_identifier(control_for)}" if control_for is not None else ""
         group_select = f", s.{quote_identifier(group_by)}" if group_by is not None else ""
         eval_select = ""
         query_params: list[str | int] = []
         if eval_label is not None:
-            clause, e_params = _label_exists_clause(eval_label)
+            clause, e_params = _label_exists_clause(eval_label, boot_scoped=scoped_labels)
             eval_select = f", ({clause}) AS is_eval_positive"
             query_params.extend(e_params)
+        if negative_label is not None:
+            clause, e_params = _label_exists_clause(negative_label, boot_scoped=scoped_labels)
+            eval_select += f", ({clause}) AS is_eval_negative"
+            query_params.extend(e_params)
         query_params.extend(target_params)
+        sample_select = ""
+        if export_scores is not None or eval_label is not None:
+            sample_select = f", s.{quote_identifier(order_col)}"
 
         cursor = conn.execute(
-            f"SELECT s.boot_id, s.ts, {projection}{control_select}{group_select}{eval_select}"
+            f"SELECT s.boot_id, s.ts, {projection}{control_select}{group_select}{eval_select}{sample_select}"
             f" FROM samples AS s{target_where}"
             f" ORDER BY s.boot_id, s.{quote_identifier(order_col)}",
             query_params,
         )
 
         episodes: list[dict] = []
-        total_scored = 0
+        total_samples = scored_samples = unscored_positives = unscored_negatives = 0
+        unlabelled = conflicting = evaluated_episodes = 0
         anomalous_samples = 0
         # Pour l'évaluation : on attend la fin de chaque run pour savoir s'il atteint min_samples.
         tp = fp = fn = tn = 0
         eval_scores: list[tuple[float, bool]] = []
+        positive_runs: list[tuple[str, int, int]] = []
 
-        run_boot: str | None = None
-        run_ts_start: int | None = None
-        run_ts_end: int | None = None
+        run_boot = ""
+        run_ts_start = run_ts_end = 0
+        run_key_start = run_key_end = 0
         run_len = 0
         run_peak = 0.0
-        run_rms_sum = 0.0
+        run_rms_mean = 0.0
         run_eval_pos = 0
+        run_eval_neg = 0
         # column -> (peak_abs_z, signed_peak_z, observed_at_peak, baseline_center)
         run_contrib: dict[str, tuple[float, float, float, float]] = {}
 
         def flush_run() -> None:
-            nonlocal run_boot, run_ts_start, run_ts_end, run_len, run_peak, run_rms_sum
-            nonlocal run_eval_pos, run_contrib, anomalous_samples, tp, fp, fn, tn
+            nonlocal run_len, run_peak, run_rms_mean
+            nonlocal run_eval_pos, run_eval_neg, run_contrib, anomalous_samples, evaluated_episodes, tp, fp, fn, tn
             if run_len == 0:
                 return
-            if run_len >= min_samples:
+            accepted = run_len >= min_samples
+            if by_boot and eval_label is not None:
+                boot_confusion[run_boot][1, int(accepted)] += run_eval_pos
+                boot_confusion[run_boot][0, int(accepted)] += run_eval_neg
+            if accepted:
                 anomalous_samples += run_len
+                if by_boot:
+                    boot_counts[run_boot]["anomalous"] += run_len
                 if eval_label is not None:
                     tp += run_eval_pos
-                    fp += run_len - run_eval_pos
+                    fp += run_eval_neg
+                    evaluated_episodes += int(bool(run_eval_pos or run_eval_neg))
+                    if run_eval_pos:
+                        positive_runs.append((run_boot, run_key_start, run_key_end))
                 ranked = sorted(
                     run_contrib.items(),
                     key=lambda kv: (-kv[1][0], kv[0]),
@@ -354,7 +448,7 @@ def detect_anomalies(
                     "ts_end": run_ts_end,
                     "sample_count": run_len,
                     "peak_score": run_peak,
-                    "mean_rms_z": run_rms_sum / run_len,
+                    "mean_rms_z": run_rms_mean,
                     "top_contributors": [
                         {
                             "column": col,
@@ -368,14 +462,12 @@ def detect_anomalies(
             elif eval_label is not None:
                 # Run trop court -> prédit négatif.
                 fn += run_eval_pos
-                tn += run_len - run_eval_pos
-            run_boot = None
-            run_ts_start = None
-            run_ts_end = None
+                tn += run_eval_neg
             run_len = 0
             run_peak = 0.0
-            run_rms_sum = 0.0
+            run_rms_mean = 0.0
             run_eval_pos = 0
+            run_eval_neg = 0
             run_contrib = {}
 
         n_feat = len(fitted)
@@ -383,16 +475,19 @@ def detect_anomalies(
         has_group = group_by is not None
 
         scores_path = pathlib.Path(export_scores) if export_scores is not None else None
-        scores_stream = scores_path.open("x", encoding="utf-8", newline="") if scores_path is not None else None
-        scores_writer = csv.writer(scores_stream, lineterminator="\n") if scores_stream is not None else None
-        if scores_writer is not None:
-            scores_writer.writerow(["ts", "boot_id", "score", "max_abs_z", "rms_z", "top_sensor", "exceeds_threshold"])
-        smooth_window: deque[float] = deque(maxlen=smooth)
-        last_boot: str | None = None
-        try:
+        with _output(scores_path) if scores_path is not None else nullcontext() as scores_stream:
+            scores_writer = csv.writer(scores_stream, lineterminator="\n") if scores_stream is not None else None
+            if scores_writer is not None:
+                header = [
+                    "ts", "boot_id", "score", "max_abs_z", "rms_z", "top_sensor", "exceeds_threshold", "sample_id",
+                ]
+                if include_residuals:
+                    header.extend(f"residual_{feature.column}" for feature in fitted)
+                scores_writer.writerow(header)
+            smooth_window: deque[float] = deque(maxlen=smooth)
+            previous: tuple[str, int] | None = None
             for row in cursor:
-                boot = row[0]
-                ts = row[1]
+                boot, ts = row[:2]
                 values = row[2 : 2 + n_feat]
                 idx = 2 + n_feat
                 ctrl_val = row[idx] if has_control else None
@@ -401,151 +496,103 @@ def detect_anomalies(
                 grp_val = row[idx] if has_group else None
                 if has_group:
                     idx += 1
-                is_pos = bool(row[idx]) if eval_label is not None else False
-                total_scored += 1
+                truth = bool(row[idx]) if eval_label is not None else None
+                if negative_label is not None and truth == bool(row[idx + 1]):
+                    conflicting += int(truth is True)
+                    unlabelled += int(truth is False)
+                    truth = None
+                sample_key = row[-1] if sample_select else ts
+                total_samples += 1
 
-                if boot != last_boot:
+                if starts_sample_segment(previous, boot, ts, max_gap_ms):
                     smooth_window.clear()
-                    last_boot = boot
-                if run_len > 0 and boot != run_boot:
                     flush_run()
+                previous = boot, ts
 
                 active_group = grouped_fitted.get(str(grp_val)) if (has_group and grp_val is not None) else None
-                max_abs = 0.0
-                top_sensor = ""
-                sq_sum = 0.0
-                n_obs = 0
-                z_obs: list[tuple[FeatureBaseline, float, float, float]] = []
-                for base_fb, val in zip(fitted, values):
-                    if val is None:
-                        continue
-                    fb = active_group.get(base_fb.column, base_fb) if active_group is not None else base_fb
-                    if fb.intercept is not None:
-                        if ctrl_val is None:
-                            continue
-                        expected = fb.intercept + fb.slope * ctrl_val + fb.center
-                    else:
-                        expected = fb.center
-                    z = (val - expected) / fb.scale
-                    az = _directional_mag(z, direction)
-                    if az > max_abs:
-                        max_abs = az
-                        top_sensor = fb.column
-                    sq_sum += az * az
-                    n_obs += 1
-                    z_obs.append((fb, z, val, expected))
-
-                if n_obs > 0:
-                    rms_z = math.sqrt(sq_sum / n_obs)
+                z_obs: list[tuple[str, float, float, float, float]] = []
+                signed_residuals: list[float | None] | None = [None] * n_feat if include_residuals else None
+                sample = _score_sample(
+                    fitted, values, active_group=active_group, control_value=ctrl_val,
+                    direction=direction, contributions=z_obs, signed_residuals=signed_residuals,
+                )
+                mask_chunk.append(sample is not None)
+                if len(mask_chunk) == 4096:
+                    scoring_mask.update(mask_chunk)
+                    mask_chunk.clear()
+                if sample is not None:
+                    scored_samples += 1
+                    max_abs, rms_z, top_sensor = sample
                     raw_score = rms_z if score_mode == "rms" else max_abs
                     smooth_window.append(raw_score)
-                    sample_score = sum(smooth_window) / len(smooth_window)
-                    if eval_label is not None:
-                        eval_scores.append((sample_score, is_pos))
+                    sample_score = _mean_score(smooth_window)
+                    if truth is not None:
+                        eval_scores.append((sample_score, truth))
                 else:
-                    rms_z = 0.0
-                    sample_score = 0.0
+                    smooth_window.clear()
+                    unscored_positives += int(truth is True)
+                    unscored_negatives += int(truth is False)
+                    max_abs = rms_z = sample_score = 0.0
+                    top_sensor = ""
 
-                exceeds = n_obs > 0 and sample_score >= threshold
+                exceeds = sample is not None and sample_score >= threshold
+                if by_boot:
+                    boot_counts[boot]["samples"] += 1
+                    boot_counts[boot]["scored"] += int(sample is not None)
+                    if not exceeds and truth is not None:
+                        prediction = None if sample is None else 0
+                        boot_confusion[boot][int(truth), prediction] += 1
                 if scores_writer is not None:
-                    scores_writer.writerow([
+                    record = [
                         ts,
                         boot,
-                        f"{sample_score:.6f}" if n_obs > 0 else "",
-                        f"{max_abs:.6f}" if n_obs > 0 else "",
-                        f"{rms_z:.6f}" if n_obs > 0 else "",
+                        f"{sample_score:.6f}" if sample is not None else "",
+                        f"{max_abs:.6f}" if sample is not None else "",
+                        f"{rms_z:.6f}" if sample is not None else "",
                         top_sensor,
                         int(exceeds),
-                    ])
+                        sample_key if order_col == "sample_id" else None,
+                    ]
+                    if signed_residuals is not None:
+                        record.extend(signed_residuals)
+                    scores_writer.writerow(record)
 
                 if exceeds:
                     if run_len == 0:
                         run_boot = boot
                         run_ts_start = ts
+                        run_key_start = sample_key
                     run_ts_end = ts
+                    run_key_end = sample_key
                     run_len += 1
                     if sample_score > run_peak:
                         run_peak = sample_score
-                    run_rms_sum += rms_z
-                    if is_pos:
+                    run_rms_mean += (rms_z - run_rms_mean) / run_len
+                    if truth is True:
                         run_eval_pos += 1
-                    for fb, z, val, expected in z_obs:
-                        az = _directional_mag(z, direction)
-                        prev = run_contrib.get(fb.column)
-                        if prev is None or az > prev[0]:
-                            run_contrib[fb.column] = (az, z, val, expected)
+                    elif truth is False:
+                        run_eval_neg += 1
+                    for column, magnitude, z, val, expected in z_obs:
+                        prev = run_contrib.get(column)
+                        if prev is None or magnitude > prev[0]:
+                            run_contrib[column] = (magnitude, z, val, expected)
                 else:
                     flush_run()
-                    if eval_label is not None:
-                        if is_pos:
-                            fn += 1
-                        else:
-                            tn += 1
-        except BaseException:
-            if scores_stream is not None:
-                scores_stream.close()
-            if scores_path is not None:
-                scores_path.unlink(missing_ok=True)
-            raise
-        if scores_stream is not None:
-            scores_stream.close()
-
+                    if truth is True:
+                        fn += 1
+                    elif truth is False:
+                        tn += 1
         flush_run()
 
-        has_events = bool(
-            conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'events'").fetchone()
-        )
-        for ep in episodes:
-            if has_events:
-                ev_rows = conn.execute(
-                    "SELECT ts, source, kind, severity, message FROM events"
-                    " WHERE ts >= ? AND ts <= ? ORDER BY ts, id",
-                    (ep["ts_start"] - event_margin_ms, ep["ts_end"] + event_margin_ms),
-                ).fetchall()
-                ep["events"] = [
-                    {"ts": r[0], "source": r[1], "kind": r[2], "severity": r[3], "message": r[4]}
-                    for r in ev_rows
-                ]
-            else:
-                ep["events"] = []
+        _attach_episode_events(conn, episodes, event_margin_ms)
 
         episode_eval = None
         if eval_label is not None:
-            t_prefix = (target_where + " AND ") if target_where else " WHERE "
-            gt_rows = conn.execute(
-                "SELECT l.id, l.ts_start, l.ts_end FROM labels AS l WHERE l.label = ?"
-                " AND (l.ts_end IS NULL OR l.ts_start < l.ts_end)"
-                f" AND EXISTS (SELECT 1 FROM samples AS s{t_prefix}"
-                "l.ts_start <= s.ts AND (l.ts_end IS NULL OR s.ts < l.ts_end))"
-                " ORDER BY l.ts_start, l.id",
-                [eval_label, *target_params],
-            ).fetchall()
-            matched_gt: set[int] = set()
-            matched_ep = 0
-            for ep in episodes:
-                hit = False
-                for gt_id, gt_start, gt_end in gt_rows:
-                    if gt_start <= ep["ts_end"] and (gt_end is None or ep["ts_start"] < gt_end):
-                        matched_gt.add(gt_id)
-                        hit = True
-                if hit:
-                    matched_ep += 1
-            ep_prec = matched_ep / len(episodes) if episodes else None
-            ep_rec = len(matched_gt) / len(gt_rows) if gt_rows else None
-            ep_f1 = (
-                2 * ep_prec * ep_rec / (ep_prec + ep_rec)
-                if ep_prec is not None and ep_rec is not None and (ep_prec + ep_rec) > 0
-                else None
+            episode_eval = _episode_metrics(
+                conn, eval_label=eval_label, negative_label=negative_label,
+                target_where=target_where, target_params=target_params, order_column=order_col,
+                positive_runs=positive_runs, detected_episodes=len(episodes), evaluated_episodes=evaluated_episodes,
             )
-            episode_eval = {
-                "gt_windows": len(gt_rows),
-                "detected_episodes": len(episodes),
-                "matched_gt_windows": len(matched_gt),
-                "matched_episodes": matched_ep,
-                "episode_precision": ep_prec,
-                "episode_recall": ep_rec,
-                "episode_f1": ep_f1,
-            }
 
     if export_labels is not None:
         lbl_path = pathlib.Path(export_labels)
@@ -553,8 +600,9 @@ def detect_anomalies(
         candidates = [
             {
                 "ts_start": ep["ts_start"],
-                "ts_end": ep["ts_end"] + 1,
+                "ts_end": exclusive_timestamp_end(ep["ts_end"]),
                 "label": clean_name,
+                "boot_id": ep["boot_id"],
                 "notes": (
                     f"peak={ep['peak_score']:.2f}, n={ep['sample_count']}, "
                     + ", ".join(f"{c['column']}(z={c['peak_z']:+.1f})" for c in ep["top_contributors"])
@@ -562,37 +610,50 @@ def detect_anomalies(
             }
             for ep in episodes
         ]
-        stream = lbl_path.open("x", encoding="utf-8")
-        try:
-            with stream:
-                json.dump(candidates, stream, ensure_ascii=False, indent=2)
-                stream.write("\n")
-        except BaseException:
-            lbl_path.unlink(missing_ok=True)
-            raise
+        with _output(lbl_path) as stream:
+            json.dump(candidates, stream, ensure_ascii=False, indent=2)
+            stream.write("\n")
 
+    scoring_mask.update(mask_chunk)
     result = {
         "baseline": baseline_meta,
+        "columns": [feature.column for feature in fitted],
+        "scored_mask_sha256": scoring_mask.hexdigest(),
         "target": {
             "label": target_label,
             "boot_id": boot_id,
             "window": {"since": since, "until": until},
-            "samples": total_scored,
+            "samples": total_samples,
+            "scored_samples": scored_samples,
+            "unscored_samples": total_samples - scored_samples,
             "anomalous_samples": anomalous_samples,
-            "anomalous_pct": (anomalous_samples / total_scored * 100.0) if total_scored else None,
+            "anomalous_pct": (anomalous_samples / total_samples * 100.0) if total_samples else None,
         },
         "score_mode": score_mode,
         "direction": direction,
         "smooth": smooth,
+        "max_gap_ms": max_gap_ms,
         "threshold": threshold,
         "min_samples": min_samples,
         "episodes": episodes,
     }
+    if by_boot:
+        result["boots"] = []
+        for boot, counts in sorted(boot_counts.items(), key=lambda item: str(item[0])):
+            details = {"boot_id": boot, **_score_coverage(counts["samples"], counts["scored"], counts["anomalous"])}
+            if eval_label is not None:
+                details["evaluation"] = _sample_confusion(boot_confusion[boot])
+            result["boots"].append(details)
     if eval_label is not None:
         roc_auc, pr_auc = _roc_pr_auc(eval_scores)
         result["evaluation"] = {
             "label": eval_label,
+            "negative_label": negative_label,
+            "unlabelled_samples": unlabelled,
+            "conflicting_samples": conflicting,
+            "unscored_positives": unscored_positives,
             **_f1_metrics(tp, fp, fn, tn),
+            "scored_only": _f1_metrics(tp, fp, fn - unscored_positives, tn - unscored_negatives),
             "roc_auc": roc_auc,
             "pr_auc": pr_auc,
             **(episode_eval or {}),
@@ -604,65 +665,97 @@ _DEFAULT_TUNE_THRESHOLDS = (2.0, 2.5, 3.0, 3.5, 4.0, 4.5, 5.0, 6.0, 7.0, 8.0)
 
 
 def tune_threshold(
-    db: str | pathlib.Path,
+    db: SnapshotSource,
     *,
-    eval_label: str,
+    eval_label: str | None = None,
+    negative_label: str | None = None,
+    calibration_quantile: float | None = None,
+    max_false_positive_rate: float | None = None,
     baseline_label: str | None = None,
     baseline_boot: str | None = None,
     baseline_exclude_boot: str | None = None,
     baseline_since: int | None = None,
     baseline_until: int | None = None,
+    exclude_labels: Sequence[str] = (),
     boot_id: str | None = None,
     since: int | None = None,
     until: int | None = None,
     target_label: str | None = None,
     columns: Sequence[str] | None = None,
+    exclude_columns: Sequence[str] | None = None,
     control_for: str | None = None,
     group_by: str | None = None,
     score_mode: str = "max",
     direction: str = "both",
     smooth: int = 1,
+    max_gap_ms: int | None = None,
     thresholds: Sequence[float] | None = None,
     min_samples: int = 3,
     load_model: str | pathlib.Path | None = None,
     export_curve: str | pathlib.Path | None = None,
 ) -> dict:
-    """Évalue une grille de seuils z en une passe et sélectionne le meilleur F1."""
+    """Ajuste un seuil par F1 sur des labels ou par quantile sur une cible normale."""
     if score_mode not in ("max", "rms"):
         raise ValueError("--score-mode doit valoir 'max' ou 'rms'")
     if direction not in ("both", "high", "low"):
         raise ValueError("--direction doit valoir 'both', 'high' ou 'low'")
     if smooth < 1:
         raise ValueError("--smooth doit être >= 1")
-    eval_label = eval_label.strip()
-    if not eval_label:
-        raise ValueError("--eval-label ne peut pas être vide")
+    if max_gap_ms is not None and max_gap_ms < 1:
+        raise ValueError("--max-gap-ms doit être >= 1")
+    baseline_label = _normalize_label(baseline_label, "--baseline-label")
+    target_label = _normalize_label(target_label, "--target-label")
+    eval_label, negative_label = _evaluation_labels(eval_label, negative_label)
+    exclude_labels = _excluded_labels(exclude_labels)
+    if baseline_label in exclude_labels or (calibration_quantile is not None and target_label in exclude_labels):
+        raise ValueError("un label sélectionné pour la référence ou la calibration figure aussi dans --exclude-label")
+    if calibration_quantile is None:
+        if eval_label is None:
+            raise ValueError("renseignez --eval-label pour calibrer par F1")
+        if load_model is not None and exclude_labels:
+            raise ValueError("--exclude-label nécessite une nouvelle référence ou une calibration par quantile")
+    else:
+        if not 0 < calibration_quantile <= 1:
+            raise ValueError("--calibrate-quantile doit être compris dans ]0, 1]")
+        if eval_label is not None or thresholds is not None or export_curve is not None:
+            raise ValueError("--calibrate-quantile exclut --eval-label, --thresholds et --export-curve")
+        if target_label is None and (since is None or until is None):
+            raise ValueError("spécifiez --target-label ou une fenêtre --since/--until normale pour la calibration")
     if min_samples < 1:
         raise ValueError("--min-samples doit être >= 1")
+    if max_false_positive_rate is not None:
+        if not 0 <= max_false_positive_rate <= 1:
+            raise ValueError("--max-fpr doit être compris entre 0 et 1")
+        if calibration_quantile is not None:
+            raise ValueError("--max-fpr s'applique à la calibration par F1")
     grid = list(_DEFAULT_TUNE_THRESHOLDS if thresholds is None else thresholds)
     if not grid or any(not math.isfinite(t) or t <= 0 for t in grid):
         raise ValueError("--thresholds doit contenir des nombres finis > 0")
     validate_time_range(baseline_since, baseline_until)
     validate_time_range(since, until)
 
-    base_where, base_params = _scoped_where(
-        boot_id=baseline_boot, exclude_boot=baseline_exclude_boot,
-        since=baseline_since, until=baseline_until, label=baseline_label,
-    )
-    target_where, target_params = _scoped_where(
-        boot_id=boot_id, since=since, until=until, label=target_label,
-    )
-
     with read_snapshot(db) as conn:
+        scoped_labels = has_label_boot_id(conn)
+        base_where, base_params = _scoped_where(
+            boot_id=baseline_boot, exclude_boot=baseline_exclude_boot, since=baseline_since, until=baseline_until, label=baseline_label,
+            boot_scoped=scoped_labels, exclude_labels=exclude_labels,
+        )
+        target_where, target_params = _scoped_where(
+            boot_id=boot_id, since=since, until=until, label=target_label, boot_scoped=scoped_labels,
+            exclude_labels=exclude_labels if calibration_quantile is not None else (),
+        )
         metrics, order_col = _numeric_metrics(conn)
         numeric_names = [name for name, _ in metrics]
         all_cols = {f[1] for f in conn.execute("PRAGMA table_info(samples)").fetchall()}
-        if columns is not None:
-            selected = list(columns)
-            if not selected or (set(selected) - set(numeric_names)):
-                raise ValueError("colonnes sélectionnées invalides")
-        else:
-            selected = numeric_names
+        selected = _select_columns(numeric_names, columns, exclude_columns)
+
+        if calibration_quantile is not None and load_model is None:
+            filters = [scope.removeprefix(" WHERE ") for scope in (base_where, target_where) if scope]
+            overlap = " WHERE " + " AND ".join(filters) if filters else ""
+            if conn.execute(
+                f"SELECT 1 FROM samples AS s{overlap} LIMIT 1", [*base_params, *target_params],
+            ).fetchone():
+                raise ValueError("les fenêtres de référence et de calibration partagent des mesures")
 
         grouped_fitted: dict[str, dict[str, FeatureBaseline]] = {}
         if load_model is not None:
@@ -684,117 +777,133 @@ def tune_threshold(
                 raise ValueError(f"colonne de contrôle introuvable: {control_for!r}")
             if group_by is not None and group_by not in all_cols:
                 raise ValueError(f"colonne de régime introuvable: {group_by!r}")
-            fit_cols = [c for c in selected if c != group_by]
-            _, fitted, _ = _fit_baseline(conn, fit_cols, base_where, base_params, control_for=control_for)
-            if group_by is not None:
-                qg = quote_identifier(group_by)
-                g_prefix = (base_where + " AND ") if base_where else " WHERE "
-                g_vals = [
-                    r[0]
-                    for r in conn.execute(
-                        f"SELECT DISTINCT s.{qg} FROM samples AS s{g_prefix}s.{qg} IS NOT NULL",
-                        base_params,
-                    )
-                ]
-                for g_val in g_vals:
-                    try:
-                        _, gf, _ = _fit_baseline(
-                            conn, fit_cols, f"{g_prefix}s.{qg} = ?", [*base_params, g_val], control_for=control_for,
-                        )
-                    except ValueError:
-                        continue
-                    grouped_fitted[str(g_val)] = {fb.column: fb for fb in gf}
+            _, fitted, _, grouped_lists = _fit_grouped_baseline(
+                conn, selected, base_where, base_params, control_for, group_by,
+            )
+            grouped_fitted = {key: {fb.column: fb for fb in columns} for key, columns in grouped_lists.items()}
 
         projection = ", ".join(f"s.{quote_identifier(fb.column)}" for fb in fitted)
         control_select = f", s.{quote_identifier(control_for)}" if control_for is not None else ""
         group_select = f", s.{quote_identifier(group_by)}" if group_by is not None else ""
-        clause, e_params = _label_exists_clause(eval_label)
+        eval_sql, e_params = ("0", []) if eval_label is None else _label_exists_clause(eval_label, boot_scoped=scoped_labels)
+        negative_sql, negative_params = ("0", [])
+        if negative_label is not None:
+            negative_sql, negative_params = _label_exists_clause(negative_label, boot_scoped=scoped_labels)
         cursor = conn.execute(
-            f"SELECT s.boot_id, {projection}{control_select}{group_select}, ({clause})"
+            f"SELECT s.boot_id, s.ts, {projection}{control_select}{group_select}, ({eval_sql}), ({negative_sql})"
             f" FROM samples AS s{target_where}"
             f" ORDER BY s.boot_id, s.{quote_identifier(order_col)}",
-            [*e_params, *target_params],
+            [*e_params, *negative_params, *target_params],
         )
         n_feat = len(fitted)
         has_control = control_for is not None
         has_group = group_by is not None
-        scored: list[tuple[str, float | None, bool]] = []
+        scored: list[tuple[bool, float | None, bool | None]] = []
+        unlabelled = conflicting = 0
         smooth_window: deque[float] = deque(maxlen=smooth)
-        last_boot: str | None = None
+        previous: tuple[str, int] | None = None
         for row in cursor:
-            boot = row[0]
-            if boot != last_boot:
+            boot, ts = row[:2]
+            starts_segment = starts_sample_segment(previous, boot, ts, max_gap_ms)
+            if starts_segment:
                 smooth_window.clear()
-                last_boot = boot
-            values = row[1 : 1 + n_feat]
-            idx = 1 + n_feat
+            previous = boot, ts
+            values = row[2 : 2 + n_feat]
+            idx = 2 + n_feat
             ctrl_val = row[idx] if has_control else None
             if has_control:
                 idx += 1
             grp_val = row[idx] if has_group else None
             if has_group:
                 idx += 1
-            is_pos = bool(row[idx])
+            truth = bool(row[idx]) if eval_label is not None else None
+            if negative_label is not None and truth == bool(row[idx + 1]):
+                conflicting += int(truth is True)
+                unlabelled += int(truth is False)
+                truth = None
             active_group = grouped_fitted.get(str(grp_val)) if (has_group and grp_val is not None) else None
-            max_abs = 0.0
-            sq_sum = 0.0
-            n_obs = 0
-            for base_fb, val in zip(fitted, values):
-                if val is None:
-                    continue
-                fb = active_group.get(base_fb.column, base_fb) if active_group is not None else base_fb
-                if fb.intercept is not None:
-                    if ctrl_val is None:
-                        continue
-                    expected = fb.intercept + fb.slope * ctrl_val + fb.center
-                else:
-                    expected = fb.center
-                z = (val - expected) / fb.scale
-                az = _directional_mag(z, direction)
-                if az > max_abs:
-                    max_abs = az
-                sq_sum += az * az
-                n_obs += 1
-            if n_obs > 0:
-                raw_score = math.sqrt(sq_sum / n_obs) if score_mode == "rms" else max_abs
+            sample = _score_sample(fitted, values, active_group=active_group, control_value=ctrl_val, direction=direction)
+            if sample is not None:
+                max_abs, rms_z, _ = sample
+                raw_score = rms_z if score_mode == "rms" else max_abs
                 smooth_window.append(raw_score)
-                sample_score: float | None = sum(smooth_window) / len(smooth_window)
+                sample_score: float | None = _mean_score(smooth_window)
             else:
+                smooth_window.clear()
                 sample_score = None
-            scored.append((boot, sample_score, is_pos))
+            scored.append((starts_segment, sample_score, truth))
+
+    if calibration_quantile is not None:
+        ordered_scores = sorted(score for _, score, _ in scored if score is not None)
+        if not ordered_scores:
+            raise ValueError("aucune mesure de calibration n'a reçu de score")
+        rank = math.ceil(calibration_quantile * len(ordered_scores))
+        calibration_score = ordered_scores[rank - 1]
+        threshold = math.nextafter(calibration_score, math.inf)
+        if not math.isfinite(threshold):
+            raise ValueError("les scores de calibration dépassent les valeurs de seuil représentables")
+        calibration_alerts = len(ordered_scores) - bisect_right(ordered_scores, calibration_score)
+        return {
+            "target": {"label": target_label, "boot_id": boot_id, "since": since, "until": until},
+            "quantile": calibration_quantile,
+            "excluded_labels": list(exclude_labels),
+            "quantile_score": calibration_score,
+            "threshold": threshold,
+            "calibration_alerts": calibration_alerts,
+            "calibration_alert_rate": calibration_alerts / len(ordered_scores),
+            "samples": len(scored),
+            "scored_samples": len(ordered_scores),
+            "unscored_samples": len(scored) - len(ordered_scores),
+            "score_mode": score_mode,
+            "direction": direction,
+            "smooth": smooth,
+            "max_gap_ms": max_gap_ms,
+        }
 
     results = [_evaluate_scores_at_threshold(scored, t, min_samples) for t in sorted(set(grid))]
+    feasible = [
+        row for row in results
+        if max_false_positive_rate is None
+        or (row["false_positive_rate"] is not None and row["false_positive_rate"] <= max_false_positive_rate)
+    ]
     best = max(
-        results,
+        feasible,
         key=lambda r: (
             r["f1"] if r["f1"] is not None else -1.0,
             r["precision"] if r["precision"] is not None else -1.0,
             r["threshold"],
         ),
+        default=None,
     )
-    roc_auc, pr_auc = _roc_pr_auc([(s, p) for _, s, p in scored if s is not None])
+    scored_samples = sum(score is not None for _, score, _ in scored)
+    eval_scores = [(score, pos) for _, score, pos in scored if score is not None and pos is not None]
+    roc_auc, pr_auc = _roc_pr_auc(eval_scores)
     if export_curve is not None:
         curve_path = pathlib.Path(export_curve)
-        stream = curve_path.open("x", encoding="utf-8", newline="")
-        try:
-            with stream:
-                writer = csv.writer(stream, lineterminator="\n")
-                writer.writerow(["threshold", "episodes", "tp", "fp", "fn", "tn", "tpr", "fpr", "precision", "recall", "f1"])
-                for r in results:
-                    tpr = r["tp"] / (r["tp"] + r["fn"]) if (r["tp"] + r["fn"]) else None
-                    fpr = r["fp"] / (r["fp"] + r["tn"]) if (r["fp"] + r["tn"]) else None
-                    fmt_opt = lambda v: "" if v is None else f"{v:.6f}"
-                    writer.writerow([
-                        r["threshold"], r["episodes"], r["tp"], r["fp"], r["fn"], r["tn"],
-                        fmt_opt(tpr), fmt_opt(fpr), fmt_opt(r["precision"]), fmt_opt(r["recall"]), fmt_opt(r["f1"]),
-                    ])
-        except BaseException:
-            curve_path.unlink(missing_ok=True)
-            raise
+        with _output(curve_path) as stream:
+            writer = csv.writer(stream, lineterminator="\n")
+            writer.writerow(["threshold", "episodes", "tp", "fp", "fn", "tn", "tpr", "fpr", "precision", "recall", "f1"])
+            for r in results:
+                fmt_opt = lambda v: "" if v is None else f"{v:.6f}"
+                writer.writerow([
+                    r["threshold"], r["episodes"], r["tp"], r["fp"], r["fn"], r["tn"],
+                    fmt_opt(r["recall"]), fmt_opt(r["false_positive_rate"]), fmt_opt(r["precision"]),
+                    fmt_opt(r["recall"]), fmt_opt(r["f1"]),
+                ])
     return {
         "eval_label": eval_label,
+        "negative_label": negative_label,
+        "max_false_positive_rate": max_false_positive_rate,
+        "feasible_thresholds": len(feasible),
+        "excluded_labels": list(exclude_labels),
         "samples": len(scored),
+        "scored_samples": scored_samples,
+        "unscored_samples": len(scored) - scored_samples,
+        "unscored_positives": sum(score is None and positive is True for _, score, positive in scored),
+        "unlabelled_samples": unlabelled,
+        "conflicting_samples": conflicting,
         "min_samples": min_samples,
+        "max_gap_ms": max_gap_ms,
         "roc_auc": roc_auc,
         "pr_auc": pr_auc,
         "best": best,
@@ -806,24 +915,33 @@ def benchmark_configs(
     db: str | pathlib.Path,
     *,
     eval_label: str,
+    negative_label: str | None = None,
+    max_false_positive_rate: float | None = None,
     baseline_label: str | None = None,
     baseline_boot: str | None = None,
     baseline_exclude_boot: str | None = None,
     baseline_since: int | None = None,
     baseline_until: int | None = None,
+    exclude_labels: Sequence[str] = (),
     boot_id: str | None = None,
     since: int | None = None,
     until: int | None = None,
     target_label: str | None = None,
     columns: Sequence[str] | None = None,
+    exclude_columns: Sequence[str] | None = None,
     control_for: str | None = None,
     group_by: str | None = None,
     direction: str = "both",
     smooth: int = 1,
+    max_gap_ms: int | None = None,
     thresholds: Sequence[float] | None = None,
     min_samples: int = 3,
 ) -> dict:
     """Compare plusieurs stratégies de détection sur un même dataset labellisé."""
+    eval_label, negative_label = _evaluation_labels(eval_label, negative_label)
+    if eval_label is None:
+        raise ValueError("renseignez --eval-label pour comparer les configurations")
+    exclude_labels = _excluded_labels(exclude_labels)
     variants: list[tuple[str, str | None, str | None]] = [("raw", None, None)]
     if control_for is not None:
         variants.append((f"control({control_for})", control_for, None))
@@ -833,43 +951,57 @@ def benchmark_configs(
         variants.append((f"control({control_for})+group({group_by})", control_for, group_by))
 
     runs: list[dict] = []
-    for name, ctrl, grp in variants:
-        for mode in ("max", "rms"):
-            tuned = tune_threshold(
-                db,
-                eval_label=eval_label,
-                baseline_label=baseline_label,
-                baseline_boot=baseline_boot,
-                baseline_since=baseline_since,
-                baseline_until=baseline_until,
-                boot_id=boot_id,
-                since=since,
-                until=until,
-                target_label=target_label,
-                columns=columns,
-                control_for=ctrl,
-                group_by=grp,
-                score_mode=mode,
-                direction=direction,
-                smooth=smooth,
-                thresholds=thresholds,
-                min_samples=min_samples,
-            )
-            runs.append({
-                "name": f"{name}/{mode}",
-                "control_for": ctrl,
-                "group_by": grp,
-                "score_mode": mode,
-                "roc_auc": tuned["roc_auc"],
-                "pr_auc": tuned["pr_auc"],
-                "best_threshold": tuned["best"]["threshold"],
-                "best_f1": tuned["best"]["f1"],
-                "best_precision": tuned["best"]["precision"],
-                "best_recall": tuned["best"]["recall"],
-            })
+    with read_snapshot(db) as conn:
+        for name, ctrl, grp in variants:
+            for mode in ("max", "rms"):
+                tuned = tune_threshold(
+                    conn,
+                    eval_label=eval_label,
+                    negative_label=negative_label,
+                    max_false_positive_rate=max_false_positive_rate,
+                    baseline_label=baseline_label,
+                    baseline_boot=baseline_boot,
+                    baseline_exclude_boot=baseline_exclude_boot,
+                    baseline_since=baseline_since,
+                    baseline_until=baseline_until,
+                    exclude_labels=exclude_labels,
+                    boot_id=boot_id,
+                    since=since,
+                    until=until,
+                    target_label=target_label,
+                    columns=columns,
+                    exclude_columns=exclude_columns,
+                    control_for=ctrl,
+                    group_by=grp,
+                    score_mode=mode,
+                    direction=direction,
+                    smooth=smooth,
+                    max_gap_ms=max_gap_ms,
+                    thresholds=thresholds,
+                    min_samples=min_samples,
+                )
+                best = tuned["best"] or {}
+                runs.append({
+                    "name": f"{name}/{mode}",
+                    "control_for": ctrl,
+                    "group_by": grp,
+                    "score_mode": mode,
+                    "scored_samples": tuned["scored_samples"],
+                    "unscored_samples": tuned["unscored_samples"],
+                    "unlabelled_samples": tuned["unlabelled_samples"],
+                    "conflicting_samples": tuned["conflicting_samples"],
+                    "roc_auc": tuned["roc_auc"],
+                    "pr_auc": tuned["pr_auc"],
+                    "best_threshold": best.get("threshold"),
+                    "best_f1": best.get("f1"),
+                    "best_precision": best.get("precision"),
+                    "best_recall": best.get("recall"),
+                    "best_false_positive_rate": best.get("false_positive_rate"),
+                })
 
     runs.sort(
         key=lambda r: (
+            r["best_threshold"] is None,
             -(r["pr_auc"] if r["pr_auc"] is not None else -1.0),
             -(r["roc_auc"] if r["roc_auc"] is not None else -1.0),
             -(r["best_f1"] if r["best_f1"] is not None else -1.0),
@@ -878,8 +1010,12 @@ def benchmark_configs(
     )
     return {
         "eval_label": eval_label,
+        "negative_label": negative_label,
+        "max_false_positive_rate": max_false_positive_rate,
+        "excluded_labels": list(exclude_labels),
         "min_samples": min_samples,
-        "best": runs[0] if runs else None,
+        "max_gap_ms": max_gap_ms,
+        "best": runs[0] if runs and runs[0]["best_threshold"] is not None else None,
         "runs": runs,
     }
 
@@ -889,6 +1025,8 @@ def leave_one_boot_out(
     *,
     baseline_label: str,
     eval_label: str,
+    negative_label: str | None = None,
+    exclude_labels: Sequence[str] = (),
     columns: Sequence[str] | None = None,
     exclude_columns: Sequence[str] | None = None,
     control_for: str | None = None,
@@ -896,6 +1034,7 @@ def leave_one_boot_out(
     score_mode: str = "max",
     direction: str = "both",
     smooth: int = 1,
+    max_gap_ms: int | None = None,
     threshold: float = 4.0,
     min_samples: int = 3,
 ) -> dict:
@@ -906,7 +1045,7 @@ def leave_one_boot_out(
     boot `b` face à `eval_label`.
     """
     baseline_label = baseline_label.strip()
-    eval_label = eval_label.strip()
+    eval_label, negative_label = _evaluation_labels(eval_label, negative_label)
     if not baseline_label or not eval_label:
         raise ValueError("--baseline-label et --eval-label sont requis pour --leave-one-boot-out")
     with read_snapshot(db) as conn:
@@ -914,42 +1053,45 @@ def leave_one_boot_out(
             r[0]
             for r in conn.execute("SELECT DISTINCT boot_id FROM samples ORDER BY boot_id")
         ]
-    folds: list[dict] = []
-    skipped_boots: list[str] = []
-    for test_boot in boots:
-        try:
-            res = detect_anomalies(
-                db,
-                baseline_label=baseline_label,
-                baseline_exclude_boot=test_boot,
-                boot_id=test_boot,
-                eval_label=eval_label,
-                columns=columns,
-                exclude_columns=exclude_columns,
-                control_for=control_for,
-                group_by=group_by,
-                score_mode=score_mode,
-                direction=direction,
-                smooth=smooth,
-                threshold=threshold,
-                min_samples=min_samples,
-            )
-        except ValueError:
-            skipped_boots.append(test_boot)
-            continue
-        ev = res.get("evaluation") or {}
-        folds.append({
-            "boot_id": test_boot,
-            "baseline_samples": res["baseline"]["samples"],
-            "target_samples": res["target"]["samples"],
-            "episodes": len(res["episodes"]),
-            "precision": ev.get("precision"),
-            "recall": ev.get("recall"),
-            "f1": ev.get("f1"),
-            "episode_f1": ev.get("episode_f1"),
-            "roc_auc": ev.get("roc_auc"),
-            "pr_auc": ev.get("pr_auc"),
-        })
+        folds: list[dict] = []
+        skipped_boots: list[str] = []
+        for test_boot in boots:
+            try:
+                res = detect_anomalies(
+                    conn,
+                    baseline_label=baseline_label,
+                    baseline_exclude_boot=test_boot,
+                    boot_id=test_boot,
+                    eval_label=eval_label,
+                    negative_label=negative_label,
+                    exclude_labels=exclude_labels,
+                    columns=columns,
+                    exclude_columns=exclude_columns,
+                    control_for=control_for,
+                    group_by=group_by,
+                    score_mode=score_mode,
+                    direction=direction,
+                    smooth=smooth,
+                    max_gap_ms=max_gap_ms,
+                    threshold=threshold,
+                    min_samples=min_samples,
+                )
+            except ValueError:
+                skipped_boots.append(test_boot)
+                continue
+            ev = res.get("evaluation") or {}
+            folds.append({
+                "boot_id": test_boot,
+                "baseline_samples": res["baseline"]["samples"],
+                "target_samples": res["target"]["samples"],
+                "episodes": len(res["episodes"]),
+                "precision": ev.get("precision"),
+                "recall": ev.get("recall"),
+                "f1": ev.get("f1"),
+                "episode_f1": ev.get("episode_f1"),
+                "roc_auc": ev.get("roc_auc"),
+                "pr_auc": ev.get("pr_auc"),
+            })
 
     def _mean_key(key: str) -> float | None:
         vals = [f[key] for f in folds if f[key] is not None]
@@ -972,8 +1114,9 @@ def leave_one_boot_out(
     }
 
 
-def main(argv: Sequence[str] | None = None) -> None:
+def main(argv: Sequence[str] | None = None, *, prog: str | None = None) -> None:
     parser = argparse.ArgumentParser(
+        prog=prog,
         description="Détecteur statistique d'anomalies AAD (z-score robuste / MAD)"
     )
     parser.add_argument("--db", default="data/metrics.db", help="base SQLite existante")
@@ -981,6 +1124,8 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser.add_argument("--baseline-boot", help="boot_id de référence")
     parser.add_argument("--baseline-since", type=int, help="début référence (epoch ms inclusif)")
     parser.add_argument("--baseline-until", type=int, help="fin référence (epoch ms exclusif)")
+    parser.add_argument("--exclude-label", action="append", default=[],
+                        help="retirer un label de la référence et de la calibration normale, option répétable")
     parser.add_argument("--boot", dest="boot_id", help="limiter la cible à un boot_id")
     parser.add_argument("--latest-boot", action="store_true", help="limiter la cible au boot le plus récent")
     parser.add_argument("--since", type=int, help="début cible (epoch ms inclusif)")
@@ -988,6 +1133,8 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser.add_argument("--last-minutes", type=float, help="limiter la cible aux N dernières minutes")
     parser.add_argument("--target-label", help="limiter la cible à un label")
     parser.add_argument("--eval-label", help="évaluer précision/rappel/F1 face à un label terrain")
+    parser.add_argument("--negative-label", help="limiter l'évaluation aux mesures portant un des deux labels")
+    parser.add_argument("--by-boot", action="store_true", help="détailler la couverture et le taux d'alertes par boot")
     parser.add_argument("--columns", nargs="+", help="sous-ensemble de métriques numériques")
     parser.add_argument("--exclude-columns", nargs="+", help="métriques numériques à exclure du scoring")
     parser.add_argument("--control-for", help="métrique de charge/contexte utilisée pour le scoring par résidus")
@@ -998,6 +1145,8 @@ def main(argv: Sequence[str] | None = None) -> None:
                         help="direction des dérives scorées : both (défaut), high (z>0) ou low (z<0)")
     parser.add_argument("--smooth", type=int, default=1,
                         help="lissage par moyenne mobile sur N ticks du score (défaut : 1)")
+    parser.add_argument("--max-gap-ms", type=int,
+                        help="couper les épisodes et le lissage après une interruption plus longue (ms)")
     parser.add_argument("--threshold", type=float, default=4.0,
                         help="seuil de z-score absolu (défaut : 4.0)")
     parser.add_argument("--min-samples", type=int, default=3,
@@ -1008,33 +1157,39 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser.add_argument("--load-model", type=pathlib.Path, help="charger un modèle JSON existant")
     parser.add_argument("--export-scores", type=pathlib.Path,
                         help="exporter les scores d'anomalie par échantillon en CSV")
+    parser.add_argument("--include-residuals", action="store_true", help="ajouter les z-scores signés par capteur au CSV")
     parser.add_argument("--export-curve", type=pathlib.Path,
                         help="exporter la courbe ROC/PR par seuil en CSV (avec --tune-threshold)")
     parser.add_argument("--export-labels", type=pathlib.Path,
                         help="exporter les épisodes détectés en JSON compatible `label import`")
     parser.add_argument("--label-name", default="candidate_anomaly",
                         help="nom de label pour --export-labels (défaut : candidate_anomaly)")
-    parser.add_argument("--tune-threshold", action="store_true",
+    calibration = parser.add_mutually_exclusive_group()
+    calibration.add_argument("--tune-threshold", action="store_true",
                         help="calibrer le seuil optimal (F1) sur --eval-label")
-    parser.add_argument("--benchmark", action="store_true",
+    calibration.add_argument("--calibrate-quantile", type=float,
+                             help="calibrer le seuil par quantile sur une fenêtre normale distincte")
+    calibration.add_argument("--benchmark", action="store_true",
                         help="comparer plusieurs stratégies (raw/control-for/group-by × max/rms) sur --eval-label")
-    parser.add_argument("--leave-one-boot-out", action="store_true",
-                        help="validation croisée leave-one-boot-out (nécessite --baseline-label et --eval-label)")
-    parser.add_argument("--check-model", action="store_true",
+    calibration.add_argument("--check-model", action="store_true",
                         help="vérifier la compatibilité de --load-model avec la base cible")
-    parser.add_argument("--inspect-model", action="store_true",
+    calibration.add_argument("--inspect-model", action="store_true",
                         help="afficher les paramètres appris de --load-model sans ouvrir de base")
-    parser.add_argument("--diff-models", nargs=2, type=pathlib.Path, metavar=("MODEL_A", "MODEL_B"),
-                        help="comparer deux modèles JSON sauvegardés sans ouvrir de base")
     parser.add_argument("--thresholds", nargs="+", type=float,
                         help="grille de seuils personnalisée pour --tune-threshold")
+    parser.add_argument("--max-fpr", type=float, help="plafond du taux de faux positifs lors de la calibration par F1")
     parser.add_argument("--output", default="-",
                         help="nouveau fichier de sortie, ou - pour stdout (défaut)")
+    parser.add_argument("--leave-one-boot-out", action="store_true",
+                        help="validation croisée leave-one-boot-out (nécessite --baseline-label et --eval-label)")
+    parser.add_argument("--diff-models", nargs=2, type=pathlib.Path, metavar=("MODEL_A", "MODEL_B"),
+                        help="comparer deux modèles JSON sauvegardés sans ouvrir de base")
     fmt_group = parser.add_mutually_exclusive_group()
     fmt_group.add_argument("--json", action="store_true", help="sortie JSON pour les scripts")
     fmt_group.add_argument("--markdown", action="store_true",
                            help="sortie Markdown GFM (pour --benchmark et --leave-one-boot-out)")
     args = parser.parse_args(argv)
+
     if args.markdown and not (args.benchmark or args.leave_one_boot_out):
         parser.error("--markdown s'applique uniquement à --benchmark ou --leave-one-boot-out")
 
@@ -1047,18 +1202,36 @@ def main(argv: Sequence[str] | None = None) -> None:
         parser.error("spécifiez une référence (--baseline-label, --baseline-boot, --baseline-since/--baseline-until ou --load-model)")
     if (args.check_model or args.inspect_model) and args.load_model is None:
         parser.error("--check-model et --inspect-model nécessitent --load-model")
-    if args.tune_threshold and args.benchmark:
-        parser.error("--tune-threshold et --benchmark sont mutuellement exclusifs")
+    if (args.tune_threshold or args.benchmark) and not args.eval_label:
+        parser.error("--tune-threshold et --benchmark nécessitent --eval-label")
+    if args.negative_label is not None and not args.eval_label:
+        parser.error("--negative-label nécessite --eval-label")
+    if args.benchmark and args.load_model is not None:
+        parser.error("--benchmark nécessite une référence --baseline-* (pas --load-model)")
+    if args.export_curve is not None and not args.tune_threshold:
+        parser.error("--export-curve nécessite --tune-threshold")
+    if args.include_residuals and args.export_scores is None:
+        parser.error("--include-residuals nécessite --export-scores")
+    if args.thresholds is not None and not (args.tune_threshold or args.benchmark):
+        parser.error("--thresholds nécessite --tune-threshold ou --benchmark")
+    if args.max_fpr is not None and not (args.tune_threshold or args.benchmark):
+        parser.error("--max-fpr nécessite --tune-threshold ou --benchmark")
     if args.leave_one_boot_out and (args.tune_threshold or args.benchmark or args.load_model is not None):
         parser.error("--leave-one-boot-out ne se combine pas avec --tune-threshold, --benchmark ou --load-model")
     if args.leave_one_boot_out and (not args.baseline_label or not args.eval_label):
         parser.error("--leave-one-boot-out nécessite --baseline-label et --eval-label")
-    if (args.tune_threshold or args.benchmark) and not args.eval_label:
-        parser.error("--tune-threshold et --benchmark nécessitent --eval-label")
-    if args.benchmark and args.load_model is not None:
-        parser.error("--benchmark nécessite une référence --baseline-* (pas --load-model)")
+
+    score_only_options = args.save_model, args.export_scores, args.export_labels
+    alternate_mode = any((
+        args.tune_threshold, args.benchmark, args.calibrate_quantile is not None,
+        args.check_model, args.inspect_model, args.leave_one_boot_out, args.diff_models is not None,
+    ))
+    if alternate_mode and (args.by_boot or any(option is not None for option in score_only_options)):
+        parser.error("--by-boot, --save-model, --export-scores et --export-labels s'appliquent au mode détection")
 
     try:
+        if args.output != "-":
+            _validate_output_paths(args.output, args.save_model, args.export_scores, args.export_labels, args.export_curve)
         since, until = resolve_last_minutes(args.last_minutes, args.since, args.until)
         boot_id = (
             None
@@ -1066,7 +1239,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             else resolve_boot_id(args.db, boot_id=args.boot_id, latest_boot=args.latest_boot)
         )
         if args.diff_models is not None:
-            result = diff_models(args.diff_models[0], args.diff_models[1])
+            result = diff_models(*args.diff_models)
         elif args.inspect_model:
             result = inspect_model(args.load_model)
         elif args.check_model:
@@ -1078,6 +1251,8 @@ def main(argv: Sequence[str] | None = None) -> None:
                 args.db,
                 baseline_label=args.baseline_label,
                 eval_label=args.eval_label,
+                negative_label=args.negative_label,
+                exclude_labels=args.exclude_label,
                 columns=args.columns,
                 exclude_columns=args.exclude_columns,
                 control_for=args.control_for,
@@ -1085,6 +1260,7 @@ def main(argv: Sequence[str] | None = None) -> None:
                 score_mode=args.score_mode,
                 direction=args.direction,
                 smooth=args.smooth,
+                max_gap_ms=args.max_gap_ms,
                 threshold=args.threshold,
                 min_samples=args.min_samples,
             )
@@ -1092,40 +1268,51 @@ def main(argv: Sequence[str] | None = None) -> None:
             result = benchmark_configs(
                 args.db,
                 eval_label=args.eval_label,
+                negative_label=args.negative_label,
+                max_false_positive_rate=args.max_fpr,
                 baseline_label=args.baseline_label,
                 baseline_boot=args.baseline_boot,
                 baseline_since=args.baseline_since,
                 baseline_until=args.baseline_until,
+                exclude_labels=args.exclude_label,
                 boot_id=boot_id,
                 since=since,
                 until=until,
                 target_label=args.target_label,
                 columns=args.columns,
+                exclude_columns=args.exclude_columns,
                 control_for=args.control_for,
                 group_by=args.group_by,
                 direction=args.direction,
                 smooth=args.smooth,
+                max_gap_ms=args.max_gap_ms,
                 thresholds=args.thresholds,
                 min_samples=args.min_samples,
             )
-        elif args.tune_threshold:
+        elif args.tune_threshold or args.calibrate_quantile is not None:
             result = tune_threshold(
                 args.db,
                 eval_label=args.eval_label,
+                negative_label=args.negative_label,
+                calibration_quantile=args.calibrate_quantile,
+                max_false_positive_rate=args.max_fpr,
                 baseline_label=args.baseline_label,
                 baseline_boot=args.baseline_boot,
                 baseline_since=args.baseline_since,
                 baseline_until=args.baseline_until,
+                exclude_labels=args.exclude_label,
                 boot_id=boot_id,
                 since=since,
                 until=until,
                 target_label=args.target_label,
                 columns=args.columns,
+                exclude_columns=args.exclude_columns,
                 control_for=args.control_for,
                 group_by=args.group_by,
                 score_mode=args.score_mode,
                 direction=args.direction,
                 smooth=args.smooth,
+                max_gap_ms=args.max_gap_ms,
                 thresholds=args.thresholds,
                 min_samples=args.min_samples,
                 load_model=args.load_model,
@@ -1138,11 +1325,13 @@ def main(argv: Sequence[str] | None = None) -> None:
                 baseline_boot=args.baseline_boot,
                 baseline_since=args.baseline_since,
                 baseline_until=args.baseline_until,
+                exclude_labels=args.exclude_label,
                 boot_id=boot_id,
                 since=since,
                 until=until,
                 target_label=args.target_label,
                 eval_label=args.eval_label,
+                negative_label=args.negative_label,
                 columns=args.columns,
                 exclude_columns=args.exclude_columns,
                 control_for=args.control_for,
@@ -1150,14 +1339,17 @@ def main(argv: Sequence[str] | None = None) -> None:
                 score_mode=args.score_mode,
                 direction=args.direction,
                 smooth=args.smooth,
+                max_gap_ms=args.max_gap_ms,
                 threshold=args.threshold,
                 min_samples=args.min_samples,
                 event_margin_ms=args.event_margin_ms,
                 load_model=args.load_model,
                 save_model=args.save_model,
                 export_scores=args.export_scores,
+                include_residuals=args.include_residuals,
                 export_labels=args.export_labels,
                 label_name=args.label_name,
+                by_boot=args.by_boot,
             )
     except (ValueError, OSError, sqlite3.Error) as exc:
         parser.error(str(exc))
@@ -1208,6 +1400,9 @@ def main(argv: Sequence[str] | None = None) -> None:
             )
             if result["unseen_groups"]:
                 print(f"  régimes non vus à l'apprentissage : {', '.join(result['unseen_groups'])}", file=stream)
+            if result["features_without_observations"]:
+                empty = ", ".join(result["features_without_observations"])
+                print(f"  métriques sans mesure utilisable sur la cible : {empty}", file=stream)
             return
 
         if args.leave_one_boot_out:
@@ -1263,22 +1458,35 @@ def main(argv: Sequence[str] | None = None) -> None:
                 return
             print(f"Benchmark ({result['eval_label']}, {len(result['runs'])} configurations) :", file=stream)
             for row in result["runs"]:
+                cutoff = row["best_threshold"]
+                threshold_text = f"z>={cutoff}" if cutoff is not None else "aucun seuil admissible"
                 print(
                     f"  {row['name']:34} pr_auc={fmt(row['pr_auc'])} roc_auc={fmt(row['roc_auc'])} "
-                    f"best_f1={fmt(row['best_f1'])} (z>={row['best_threshold']})",
+                    f"best_f1={fmt(row['best_f1'])} ({threshold_text})",
                     file=stream,
                 )
+            return
+
+        if args.calibrate_quantile is not None:
+            print(
+                f"Calibration au quantile {result['quantile']:g} "
+                f"({result['scored_samples']}/{result['samples']} mesures scorées) — seuil : {result['threshold']!r}",
+                file=stream,
+            )
             return
 
         if args.tune_threshold:
             fmt = lambda v: "n/a" if v is None else f"{v:.3f}"
             best = result["best"]
-            print(
-                f"Calibration ({result['eval_label']}, {result['samples']} mesures) — "
-                f"meilleur seuil : z >= {best['threshold']} (f1={fmt(best['f1'])}, "
-                f"precision={fmt(best['precision'])}, recall={fmt(best['recall'])})",
-                file=stream,
-            )
+            headline = f"Calibration ({result['eval_label']}, {result['samples']} mesures)"
+            if best is None:
+                print(f"{headline} — aucun seuil admissible au plafond de faux positifs", file=stream)
+            else:
+                print(
+                    f"{headline} — meilleur seuil : z >= {best['threshold']} (f1={fmt(best['f1'])}, "
+                    f"precision={fmt(best['precision'])}, recall={fmt(best['recall'])})",
+                    file=stream,
+                )
             for row in result["grid"]:
                 print(
                     f"  z >= {row['threshold']:4.1f} : episodes={row['episodes']}, "
@@ -1292,6 +1500,15 @@ def main(argv: Sequence[str] | None = None) -> None:
         pct = "indéfinie" if tgt["anomalous_pct"] is None else f"{tgt['anomalous_pct']:.1f} %"
         print(f"Référence : {base['samples']} mesures, {base['features_used']} métrique(s) active(s)", file=stream)
         print(f"Cible     : {tgt['samples']} mesures, {tgt['anomalous_samples']} anormale(s) ({pct})", file=stream)
+        if tgt["unscored_samples"]:
+            print(f"            {tgt['unscored_samples']} mesure(s) sans score", file=stream)
+        for boot in result.get("boots", []):
+            rate = "n/a" if boot["alert_rate"] is None else f"{boot['alert_rate']:.1%}"
+            print(
+                f"  boot={boot['boot_id']} couverture={boot['scored_samples']}/{boot['samples']} "
+                f"alertes={boot['anomalous_samples']} ({rate})",
+                file=stream,
+            )
         print(f"Épisodes  : {len(result['episodes'])} (seuil z >= {result['threshold']}, min {result['min_samples']} mesures)", file=stream)
         for idx, ep in enumerate(result["episodes"], 1):
             contribs = ", ".join(

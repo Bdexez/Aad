@@ -19,9 +19,8 @@ anomaly detector on it.**
 Targets: clogged heatsink, fan curve set too low, blocked airflow, unstable
 overclock.
 
-This repository contains the **collection stage**. Without clean, contextualised
-data, the model stage has nothing to learn from — so that is the one we take care
-of first.
+AAD collects and annotates hardware telemetry, checks dataset quality, and
+scores recordings with a statistical baseline or an optional neural autoencoder.
 
 <details>
 <summary><b>📑 Contents</b></summary>
@@ -182,6 +181,11 @@ rebuild a table from an outdated list of sensor columns.
 | `events`    | discrete events: WHEA, MCE, OOM, GPU reset, reader failure                |
 | `labels`    | hand-annotated experiment windows                                         |
 
+New events carry the collector's `boot_id`. During migration, historical events
+keep an empty boot field. Boot-scoped reports and event impact analyses retain
+the timestamp-based fallback for those historical rows. The event export can
+filter explicitly recorded provenance with `--events --boot BOOT_ID`.
+
 > 💡 **SQLite and not PostgreSQL** — a single writer, local, no network, no
 > concurrency. In WAL mode, SQLite handles 1 Hz without breaking a sweat and the
 > backup API can produce a standalone copy while collection continues. Postgres
@@ -323,7 +327,8 @@ database:
   numeric metric.
 - **Label quality audit (`--check-labels`)**: lists empty windows, open windows,
   windows with zero matching samples, window overlaps (distinguishing same-label
-  from cross-label overlaps) and multi-label sample counts.
+  from cross-label overlaps) and multi-label sample counts. The JSON report
+  identifies labels that apply to samples from multiple boots in the selected window.
 - **Temporal drift (`--drift`)**: splits the observed time span into `--slices`
   equal windows (default 2) and ranks numeric metrics by standardized shift
   between the first and last slices.
@@ -353,20 +358,130 @@ python -m collector.detector --load-model baseline.json --inspect-model
 `collector.detector` fits a per-metric robust reference (`median` / `MAD`,
 falling back to `mean` / `std`, skipping constant sensors) on a baseline label
 or time/boot window, streams target samples from a read-only snapshot, and
-groups consecutive excursions (`--threshold`, `--min-samples`, `--score-mode
-{max,rms}`, `--direction {both,high,low}`, optional moving-average `--smooth N`)
-into episodes annotated with their top contributing sensors and nearby `events`
-within `--event-margin-ms` (default 5000 ms). Passing `--control-for COLUMN`
-fits a linear baseline per sensor against the selected workload/context metric
-and scores residuals instead of raw values; `--group-by COLUMN` conditions on a
-discrete context regime. Models can be saved, reused, audited and inspected via
-`--save-model`, `--load-model`, `--check-model` and `--inspect-model`. Passing
-`--eval-label` computes sample-level and episode-level precision/recall/F1 plus
-threshold-free `roc_auc` and `pr_auc`; `--tune-threshold` calibrates the optimal
-threshold, `--benchmark` compares conditioning strategies,
-`--leave-one-boot-out` evaluates cross-boot generalization (both support
-`--markdown`), and `--export-scores`, `--export-curve` and `--export-labels`
-export diagnostics without mutating the DB.
+groups consecutive excursions (`max |z| >= --threshold` for at least
+`--min-samples` ticks) into episodes annotated with their top contributing
+sensors and nearby `events` within `--event-margin-ms` (default 5000 ms).
+Boot changes, clock regressions and unscored ticks break episodes and reset score smoothing.
+Use `--max-gap-ms` to apply the same boundary after a long sampling gap in
+detection, threshold tuning and benchmarks.
+Passing `--control-for COLUMN` fits a linear baseline per sensor against the
+selected workload/context metric and scores residuals instead of raw values.
+Models can be saved and reused via `--save-model` / `--load-model`. Passing
+`--eval-label` computes sample-level `tp`, `fp`, `fn`, `tn`, `precision`,
+`recall` and `f1`. The JSON report counts measurements that received a score
+and reports unscored positives. Top-level F1 uses the full target, treating
+unscored rows as negative predictions. `scored_only` reports the confusion
+metrics for rows with scores. ROC-AUC and average precision use scored rows.
+`false_positive_rate` is the fraction of evaluated negatives that raised an alert.
+`--max-fpr 0.01` limits F1-based threshold selection and benchmarking to
+thresholds with at most 1% false positives. The full grid remains available
+when every tested threshold exceeds the limit or the target has no evaluated negatives.
+With `--negative-label`, detection, threshold tuning and benchmarks evaluate
+rows carrying exactly one of the positive and negative labels. The reports
+count unlabelled and conflicting rows separately.
+`--exclude-label` removes matching rows from a newly fitted reference and from
+normal quantile calibration. Standard detection still scores the full target.
+An episode matches a ground-truth window when a sample in that episode carries
+the evaluation label for that window.
+Candidate annotations written by `--export-labels` retain the detected episode's boot.
+`--export-scores` includes `sample_id` for joining scores to the original measurements.
+`--include-residuals` adds signed per-sensor z-scores to that CSV, including
+measurements whose direction contributes zero to the aggregate score.
+`--check-model` reports schema compatibility and finite observation counts in the target window.
+Detection reports list the fitted sensors and fingerprint the scoring mask in
+acquisition order within each boot.
+Use `--by-boot` for coverage and alert rates for each boot. JSON evaluation
+includes sample classification metrics for each boot.
+
+### Neural autoencoder
+
+The optional `ml` extra supplies NumPy for `aad autoencoder`. The model
+standardizes each selected metric using training data and reconstructs the
+standardized vector through a dense `tanh` bottleneck and linear output.
+The score is the root mean square reconstruction error. A score strictly
+above the calibration threshold is marked anomalous.
+`--activation linear` fits a principal-component projection with the same
+bottleneck width, normalization, calibration and scoring protocol.
+With `--activation tanh`, `--decoder-width N` adds a hidden `tanh` layer of
+width N to the decoder. This lets the reconstructed sensor vectors follow
+curved relationships in the standardized feature space.
+
+`train` uses complete rows carrying `--normal-label` in two disjoint windows.
+Each `--exclude-label` removes matching rows from both windows. This supports
+overlapping annotations that mark exceptions inside a normal window.
+The training window ends at `--train-until`. The calibration window starts
+there and ends at `--calibration-until`. `--quantile` selects the empirical
+threshold from the calibration scores using the nearest rank, with `0.99` by
+default. A quantile of `1` uses the highest calibration score. `--sample-limit`
+caps each window's in-memory sample, and `--seed`
+controls uniform reservoir sampling and initialization. The versioned JSON
+model stores the selected metrics, parameters, training metadata and threshold.
+The training summary includes the median reconstruction error in each window.
+It also reports the observed alert rate at the chosen calibration threshold.
+The training summary records SHA-256 digests of the sampled matrices in row order as
+little-endian float64, so repeated runs can verify their inputs.
+Separate digests record which observations were sampled using timestamp, boot
+and sample key.
+Training and scoring summaries report missing or invalid readings per input metric.
+
+`score` defaults to measurements at or after the model's calibration cutoff.
+`--eval-label` reports precision, recall and F1 both across the full target
+and under `scored_only`. ROC-AUC and average precision use scored rows.
+The summary counts incomplete inputs, including how many carry the evaluation label.
+It also counts rows whose finite inputs produce a nonfinite reconstruction error.
+For scored rows it reports the alert rate and the minimum, mean and maximum
+reconstruction error.
+Pass `--by-boot` to `score` or `compare` for coverage and alert rates for
+each boot. With `--eval-label`, each boot also has its own confusion counts,
+precision, recall, F1 and false-positive rate.
+`--include-residuals` adds one column per sensor to `--export-scores`. These
+columns contain the standardized reading minus its reconstruction.
+Use `--negative-label normal` with `--eval-label` to evaluate confirmed
+negatives. The report counts rows carrying neither label or both labels
+outside the confusion metrics.
+
+`--min-samples N` groups at least N consecutive anomalous measurements per
+boot in acquisition order. Normal or unscored measurements and backward clock
+steps end an episode. `--max-gap-ms` also splits episodes after a longer gap.
+An evaluated episode must contain at least one measurement with a known class.
+Episode recall counts annotated windows that contain at least one target
+measurement, and matching uses the samples that make up each episode.
+The evaluation also reports `episode_gated_samples`, a second set of sample
+metrics where a positive prediction must belong to a qualifying episode.
+
+`--event-margin-ms` includes hardware and kernel events near each episode.
+`--export-labels FILE` produces boot-scoped candidate annotations for
+`aad label import`. Exporting candidates enables grouping with a default of
+three measurements per episode. `--label-name` sets the annotation label.
+`compare` scores multiple models on one database snapshot. It uses the most
+recent calibration cutoff as the default start and reports whether the models
+used the same input sensors, values and observation keys. It also checks whether they
+scored the same rows within the target, using a fingerprint of the ordered
+scoring mask. To compare episode metrics, pass the same grouping options to
+`compare`.
+
+Use `--statistical-model` with a baseline saved by `aad detect --save-model`
+to include it in the same comparison. Mixed comparisons default to one
+measurement per episode and report sample metrics after grouping under
+`evaluation.episode_gated_samples` for every model. The saved statistical
+profile defines its sensors and any workload or regime conditioning.
+Set its score aggregation, direction, smoothing and threshold with the
+`--statistical-*` options. By default, the shared test period starts after
+the latest recorded fitting or calibration period. Older statistical models
+may lack a fitting cutoff. Use `--since` and `--until` to set the shared
+test period explicitly.
+
+`calibrate` takes a saved model and writes a new model with the same weights
+and an updated threshold. Its calibration window defaults to the previous
+cutoff through the new `--calibration-until` value, exclusive. Pass
+`--calibration-since` to choose another start at or beyond the end of training.
+The new artifact records the calibration window and label scope, the sampled
+data fingerprint, and the observed alert rate.
+By default, recalibration uses the model's recorded normal label, exclusions
+and quantile. Pass `--normal-label`, `--exclude-label` or `--quantile` to
+override those settings. `--clear-excluded-labels` clears the recorded list.
+
+See the [README command examples](../README.md#neural-anomaly-detection).
 
 ### Campaign summary, HTML report, feature export & maintenance
 
@@ -395,8 +510,8 @@ python -m collector.backup --db data/metrics.db --output data/metrics-backup.db 
 
 The backup uses SQLite's online backup API and includes committed transactions
 from the active WAL. It never migrates or modifies the source. The destination
-must be a new file; after `quick_check`, its journal mode is changed to DELETE
-so the resulting database is self-contained, with no WAL sidecars to copy.
+must be a new file. A staged copy passes `quick_check` and switches to DELETE
+journal mode before publication, producing a self-contained database.
 It can be opened by the collector, exporter or report tool.
 
 The copying deadline defaults to 30 seconds and must be finite and positive.
@@ -669,3 +784,4 @@ Saying them beats pretending.
 None required: `/proc`, `/sys` and the standard library (`sqlite3` included) are
 enough. `nvidia-ml-py` is optional and only matters on NVIDIA machines — without
 it, `NvmlReader` disables itself cleanly at startup.
+The optional `ml` extra installs NumPy for neural training and scoring.

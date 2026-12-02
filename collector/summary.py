@@ -13,9 +13,10 @@ import json
 import pathlib
 import sqlite3
 
-from .analyze import analyze_dataset, audit_labels, check_physical_bounds
+from .analysis_core import _numeric_metrics
+from .analyze import _compute_cadence, audit_labels, check_physical_bounds
 from .backup import verify_database
-from .database import resolve_boot_id, resolve_last_minutes
+from .database import read_snapshot, resolve_boot_id, resolve_last_minutes, sample_filter_sql
 from .report import dataset_report
 
 
@@ -27,13 +28,16 @@ def campaign_summary(
     until: int | None = None,
 ) -> dict:
     """Agrège les indicateurs clés d'intégrité, de qualité et de projection disque."""
-    integrity = verify_database(db)
-    rep = dataset_report(db, boot_id=boot_id, since=since, until=until)
-    ana = analyze_dataset(db, boot_id=boot_id, since=since, until=until)
-    bounds = check_physical_bounds(db, boot_id=boot_id, since=since, until=until)
-    labels = audit_labels(db, boot_id=boot_id, since=since, until=until)
+    where, params = sample_filter_sql(boot_id=boot_id, since=since, until=until, alias="s")
+    with read_snapshot(db) as conn:
+        integrity = verify_database(db, snapshot=conn)
+        rep = dataset_report(conn, boot_id=boot_id, since=since, until=until)
+        _, order_column = _numeric_metrics(conn)
+        cadence = _compute_cadence(conn, order_column, where, params, gap_factor=2.0)
+        bounds = check_physical_bounds(conn, boot_id=boot_id, since=since, until=until)
+        labels = audit_labels(conn, boot_id=boot_id, since=since, until=until)
 
-    medians = [b["median_dt_ms"] for b in ana["cadence"] if b["median_dt_ms"] and b["median_dt_ms"] > 0]
+    medians = [b["median_dt_ms"] for b in cadence if b["median_dt_ms"] is not None]
     median_dt_ms = (sum(medians) / len(medians)) if medians else None
     bps = integrity["size"]["bytes_per_sample"]
     mib_per_day = None
@@ -43,7 +47,9 @@ def campaign_summary(
 
     healthy = (
         integrity["ok"]
+        and not integrity["invalid_indexes"]
         and bounds["total_violations"] == 0
+        and bounds["total_invalid"] == 0
         and len(labels["empty_windows"]) == 0
     )
     return {
@@ -63,12 +69,14 @@ def campaign_summary(
         "physical_bounds": {
             "checked_metrics": bounds["checked_metrics"],
             "total_violations": bounds["total_violations"],
+            "total_invalid": bounds["total_invalid"],
         },
         "labels_audit": {
             "total_windows": labels["total_windows"],
             "open_windows": len(labels["open_windows"]),
             "empty_windows": len(labels["empty_windows"]),
             "sampleless_windows": len(labels["sampleless_windows"]),
+            "multi_boot_windows": len(labels["multi_boot_windows"]),
             "cross_label_overlap_samples": labels["cross_label_overlap_samples"],
             "single_boot_labels": labels["single_boot_labels"],
         },
@@ -101,14 +109,20 @@ def format_summary_markdown(result: dict) -> str:
     ]
     if missing_idx:
         lines.append(f"| Index manquants | {', '.join(f'`{i}`' for i in missing_idx)} |")
+    invalid_idx = result["integrity"].get("invalid_indexes")
+    if invalid_idx:
+        lines.append(f"| Index non conformes | {', '.join(f'`{i}`' for i in invalid_idx)} |")
+    invalid_measurements = result["physical_bounds"].get("total_invalid", 0)
+    if invalid_measurements:
+        lines.append(f"| Mesures numériques invalides | {invalid_measurements} |")
     single_boot = result["labels_audit"].get("single_boot_labels") or []
     if single_boot:
         lines.append(f"| Labels mono-boot | {', '.join(f'`{l}`' for l in single_boot)} |")
     return "\n".join(lines)
 
 
-def main(argv: Sequence[str] | None = None) -> None:
-    parser = argparse.ArgumentParser(description="Synthèse de santé globale d'une base AAD")
+def main(argv: Sequence[str] | None = None, *, prog: str | None = None) -> None:
+    parser = argparse.ArgumentParser(prog=prog, description="Synthèse de santé globale d'une base AAD")
     parser.add_argument("--db", default="data/metrics.db", help="base SQLite existante")
     parser.add_argument("--boot", dest="boot_id", help="limiter à un boot_id")
     parser.add_argument("--latest-boot", action="store_true", help="limiter au boot le plus récent")
@@ -144,6 +158,8 @@ def main(argv: Sequence[str] | None = None) -> None:
           f"({result['labels_audit']['open_windows']} ouv., {result['labels_audit']['cross_label_overlap_samples']} multi-labels)")
     print(f"Bornes      : {result['physical_bounds']['total_violations']} violation(s) sur "
           f"{result['physical_bounds']['checked_metrics']} sonde(s)")
+    if result["physical_bounds"]["total_invalid"]:
+        print(f"Mesures numériques invalides : {result['physical_bounds']['total_invalid']}")
     proj = result["storage_projection"]
     if proj["estimated_mib_per_day"] is not None:
         print(
@@ -154,6 +170,8 @@ def main(argv: Sequence[str] | None = None) -> None:
     missing_idx = result["integrity"].get("missing_indexes") or []
     if missing_idx:
         print(f"Index manq. : {', '.join(missing_idx)}")
+    if integrity["invalid_indexes"]:
+        print(f"Index non conformes : {', '.join(integrity['invalid_indexes'])}")
     single_boot = result["labels_audit"].get("single_boot_labels") or []
     if single_boot:
         print(f"Mono-boot   : {', '.join(single_boot)}")
